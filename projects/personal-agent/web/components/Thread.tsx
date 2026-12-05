@@ -220,7 +220,7 @@ export function Thread({ channel, messages, runs, targets, targetId, onTarget, c
   const yesterday = now.toDateString();
 
   return (
-    <section className="thread" aria-label="Channel thread" hidden={hidden}>
+    <section id="channel-thread" className="thread" aria-label="Channel thread" hidden={hidden}>
       <div className="feed">
         <div className="message-scroll" ref={scroller} onScroll={event => updateScroll(event.currentTarget)}>
           <div className="message-list" ref={list}>

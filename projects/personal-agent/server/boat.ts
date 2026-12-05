@@ -1,6 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import { setTimeout as delay } from 'node:timers/promises';
-import type { Data, Note, RemoteRunHandle, Run, RunEvent, Target, UiBlock } from '../shared/domain.js';
+import type { Data, RemoteRunHandle, Run, RunEvent, Target, UiBlock } from '../shared/domain.js';
 export type { RemoteRunHandle } from '../shared/domain.js';
 
 export interface AdapterEvent {
@@ -11,10 +11,7 @@ export interface AdapterEvent {
 export interface HarnessInput {
   prompt: string;
   correlationToken: string;
-  instructions: string;
   conversationId?: string;
-  document?: string;
-  notes: Pick<Note, 'title' | 'body'>[];
 }
 
 export interface HarnessStatus {
@@ -156,15 +153,7 @@ function errorText(value: unknown): string | undefined {
 }
 
 function formatPrompt(input: HarnessInput) {
-  const section = (title: string, value?: string) => value?.trim() ? `${title}\n${value.trim()}` : '';
-  return [
-    section('Channel instructions', input.instructions),
-    section('Channel document', input.document),
-    section('Workspace and channel notes', input.notes.flatMap(({ title, body }) =>
-      body.trim() ? [`- ${title.trim()}: ${body.trim()}`] : []).join('\n')),
-    marker(input.correlationToken),
-    input.prompt,
-  ].filter(Boolean).join('\n\n');
+  return `${marker(input.correlationToken)}\n\n${input.prompt}`;
 }
 
 function turnEvents(events: BoatEvent[], promptId: string) {

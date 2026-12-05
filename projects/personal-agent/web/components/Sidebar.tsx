@@ -40,7 +40,7 @@ export function Sidebar({ channels, current, onChannel, targets, targetId, onTar
   }
 
   return (
-    <aside className="sidebar" hidden={hidden}>
+    <aside id="workspace-sidebar" className="sidebar" hidden={hidden}>
       <nav className="navigation" aria-label="Workspace navigation">
         <div className="navigation-heading">
           <h2>Channels</h2>
@@ -50,7 +50,7 @@ export function Sidebar({ channels, current, onChannel, targets, targetId, onTar
           </Button>
         </div>
         {creating && (
-          <form className="editor-form channel-form" onSubmit={submit}>
+          <form className="form-stack channel-form" onSubmit={submit}>
             <Input className="w-full" aria-label="Channel name" placeholder="Channel name" value={name}
               onChange={(event: React.ChangeEvent<HTMLInputElement>) => setName(event.target.value)} maxLength={100} />
             <Button type="submit" disabled={busy || !name.trim()}>Create channel</Button>

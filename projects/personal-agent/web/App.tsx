@@ -1,10 +1,10 @@
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type FormEvent } from 'react';
 import { Button } from '@jasonkeung/design-system/button';
 import { Input } from '@jasonkeung/design-system/input';
-import { ChevronLeft, Hash, House, MessageCircle, NotebookPen, PanelLeft, PanelRight, Sparkles } from 'lucide-react';
-import type { Channel, Message, Note, Run, Target } from '../shared/domain.js';
+import { ChevronLeft, GitBranch, Hash, House, MessageCircle, PanelLeft, PanelRight, Sparkles } from 'lucide-react';
+import type { Channel, Message, Run, Target } from '../shared/domain.js';
 import { ApiError, createClient, errorMessage } from './api.js';
-import { Brain } from './components/Brain.js';
+import { RunsPanel } from './components/RunsPanel.js';
 import { Sidebar } from './components/Sidebar.js';
 import { Thread } from './components/Thread.js';
 
@@ -16,7 +16,7 @@ function TokenForm({ onToken }: { onToken: (token: string) => void }) {
   }
   return (
     <main className="workspace-gate">
-      <form className="editor-form" onSubmit={submit}>
+      <form className="form-stack" onSubmit={submit}>
         <Brand />
         <h1>Unlock your workspace</h1>
         <Input className="w-full" type="password" aria-label="Workspace token" placeholder="Workspace token"
@@ -37,7 +37,6 @@ interface WorkspaceData {
   messages: Message[];
   targets: Target[];
   runs: Run[];
-  notes: Note[];
 }
 
 const tokenKey = 'personal-agent-token';
@@ -56,14 +55,14 @@ function readToken() {
   return localStorage.getItem(tokenKey) ?? '';
 }
 
-const emptyWorkspace: WorkspaceData = { channels: [], messages: [], targets: [], runs: [], notes: [] };
+const emptyWorkspace: WorkspaceData = { channels: [], messages: [], targets: [], runs: [] };
 
-type MobileView = 'home' | 'thread' | 'brain';
+type MobileView = 'home' | 'thread' | 'runs';
 const mobileQuery = '(width < 768px)';
 const mobileTabs = [
   { view: 'home', title: 'Home', Icon: House },
   { view: 'thread', title: 'Chat', Icon: MessageCircle },
-  { view: 'brain', title: 'Brain', Icon: NotebookPen },
+  { view: 'runs', title: 'Runs', Icon: GitBranch },
 ] as const;
 
 export function App() {
@@ -76,7 +75,7 @@ export function App() {
   const [requestedTarget, setRequestedTarget] = useState('main-personal-agent');
   const [revision, setRevision] = useState(0);
   const [sidebar, setSidebar] = useState(true);
-  const [brain, setBrain] = useState(true);
+  const [showRuns, setShowRuns] = useState(true);
   const [mobile, setMobile] = useState(() => window.matchMedia?.(mobileQuery).matches ?? false);
   const [mobileView, setMobileView] = useState<MobileView>('thread');
   const workspace = useRef<HTMLDivElement>(null);
@@ -140,12 +139,11 @@ export function App() {
         ]);
         const channelId = channels.find(channel => channel.id === requestedChannel)?.id
           ?? channels.find(channel => channel.slug === 'inbox')?.id ?? channels[0]?.id;
-        const [messages, notes] = channelId ? await Promise.all([
-          client.request<Message[]>(`/channels/${channelId}/messages`, 'GET', undefined, signal),
-          client.request<Note[]>(`/notes?channelId=${encodeURIComponent(channelId)}`, 'GET', undefined, signal),
-        ]) : [[], []];
+        const messages = channelId
+          ? await client.request<Message[]>(`/channels/${channelId}/messages`, 'GET', undefined, signal)
+          : [];
         if (!signal.aborted) {
-          setData({ channelId, channels, messages, targets, runs, notes });
+          setData({ channelId, channels, messages, targets, runs });
           setError('');
         }
       } catch (failure) {
@@ -172,7 +170,7 @@ export function App() {
 
   const channel = data.channels.find(item => item.id === requestedChannel)
     ?? data.channels.find(item => item.id === data.channelId);
-  const open = channel?.id === data.channelId;
+  const open = Boolean(channel && channel.id === data.channelId);
   const targetId = data.targets.find(item => item.id === requestedTarget && item.enabled)?.id
     ?? data.targets.find(item => item.enabled)?.id ?? '';
   const target = data.targets.find(item => item.id === targetId);
@@ -183,7 +181,7 @@ export function App() {
     onTarget: setRequestedTarget,
     onSignOut: token ? signOut : undefined,
     onCreate: async (name: string) => {
-      const created = await client.request<Channel>('/channels', 'POST', { name, surfaceType: 'doc' });
+      const created = await client.request<Channel>('/channels', 'POST', { name });
       setData(current => ({ ...current, channels: [...current.channels, created] }));
       setRequestedChannel(created.id);
       setMobileView('thread');
@@ -191,7 +189,7 @@ export function App() {
   };
 
   return (
-    <div className="workspace" ref={workspace} data-sidebar={sidebar} data-brain={brain} data-mobile-view={mobileView}>
+    <div className="workspace" ref={workspace} data-sidebar={sidebar} data-runs={showRuns}>
       {mobile ? <header className="mobile-bar" data-view={mobileView}>
         {mobileView === 'home' ? (
           <div className="mobile-home-title">
@@ -201,25 +199,26 @@ export function App() {
         ) : (
           <>
             <Button type="button" className="mobile-bar-action" size="icon" variant="ghost"
-              aria-label={mobileView === 'brain' ? 'Back to chat' : 'Back to channels'}
-              onClick={() => setMobileView(mobileView === 'brain' ? 'thread' : 'home')}>
+              aria-label={mobileView === 'runs' ? 'Back to chat' : 'Back to channels'}
+              aria-controls={mobileView === 'runs' ? (open ? 'channel-thread' : undefined) : 'workspace-sidebar'}
+              onClick={() => setMobileView(mobileView === 'runs' ? 'thread' : 'home')}>
               <ChevronLeft aria-hidden="true" />
             </Button>
             <div className="mobile-channel">
               <h1 ref={mobileHeading} tabIndex={-1}><Hash aria-hidden="true" />
-                <span>{channel?.name ?? 'Workspace'}{mobileView === 'brain' && ' · Brain'}</span>
+                <span>{channel?.name ?? 'Workspace'}{mobileView === 'runs' && ' · Runs'}</span>
               </h1>
               {mobileView === 'thread' && target && <p>{target.name} · {target.harness}</p>}
             </div>
             {mobileView === 'thread' && (
-              <Button type="button" className="mobile-bar-action" variant="ghost" size="icon" aria-label="Open channel brain"
-                disabled={!channel} onClick={() => setMobileView('brain')}><NotebookPen aria-hidden="true" /></Button>
+              <Button type="button" className="mobile-bar-action" variant="ghost" size="icon" aria-label="Open runs"
+                aria-controls={open ? 'channel-runs' : undefined} disabled={!channel} onClick={() => setMobileView('runs')}><GitBranch aria-hidden="true" /></Button>
             )}
           </>
         )}
       </header> : <header className="workspace-bar">
         <div className="workspace-brand">
-          <Button className="desktop-toggle" variant="ghost" size="icon" aria-label={sidebar ? 'Hide navigation' : 'Show navigation'} aria-expanded={sidebar}
+          <Button className="desktop-toggle" variant="ghost" size="icon" aria-label={sidebar ? 'Hide navigation' : 'Show navigation'} aria-expanded={sidebar} aria-controls="workspace-sidebar"
             onClick={() => setSidebar(!sidebar)}><PanelLeft aria-hidden="true" /></Button>
           <Brand />
         </div>
@@ -228,8 +227,9 @@ export function App() {
           <h1>{channel?.name ?? 'Workspace'}</h1>
         </div>
         <div className="workspace-actions">
-          <Button className="desktop-toggle" variant="ghost" size="icon" aria-label={brain ? 'Close channel brain' : 'Open channel brain'} aria-expanded={brain}
-            onClick={() => setBrain(!brain)}><PanelRight aria-hidden="true" /></Button>
+          <Button className="desktop-toggle" variant="ghost" size="icon" aria-label={showRuns ? 'Toggle runs panel' : 'Open runs'}
+            aria-expanded={showRuns} aria-controls={open ? 'channel-runs' : undefined} disabled={!open}
+            onClick={() => setShowRuns(!showRuns)}><PanelRight aria-hidden="true" /></Button>
         </div>
       </header>}
       {error && <div className="workspace-error" role="alert">{error} <Button size="sm" variant="outline" onClick={refresh}>Retry</Button></div>}
@@ -239,27 +239,20 @@ export function App() {
           <>
             <Thread key={`thread-${channel.id}`} channel={channel} messages={data.messages} runs={runs} targets={data.targets} targetId={targetId}
               onTarget={setRequestedTarget} client={client} refresh={refresh} mobile={mobile} hidden={mobile && mobileView !== 'thread'} />
-            <Brain key={`brain-${channel.id}`} channel={channel} notes={data.notes} runs={runs} lineage={data.runs} targets={data.targets} client={client} refresh={refresh}
-              onClose={mobile ? undefined : () => setBrain(false)}
-              hidden={mobile ? mobileView !== 'brain' : !brain}
-              onChannelSaved={saved => setData(current => ({
-                ...current, channels: current.channels.map(item => item.id === saved.id ? saved : item),
-              }))}
-              onNoteSaved={saved => setData(current => {
-                if (current.channelId !== channel.id) return current;
-                const notes = current.notes.some(note => note.id === saved.id)
-                  ? current.notes.map(note => note.id === saved.id ? saved : note) : [...current.notes, saved];
-                return { ...current, notes };
-              })}
+            <RunsPanel key={`runs-${channel.id}`} runs={runs} lineage={data.runs} targets={data.targets} client={client}
+              onClose={mobile ? undefined : () => setShowRuns(false)}
+              hidden={mobile ? mobileView !== 'runs' : !showRuns}
             />
           </>
         ) : (!mobile || mobileView !== 'home') && <main className="workspace-placeholder" role="status">{error ? 'Workspace unavailable' : 'Opening workspace…'}</main>}
       </div>
-      {mobile && mobileView !== 'thread' && (
+      {mobile && (
         <nav className="mobile-tabs" aria-label="Workspace views">
           {mobileTabs.map(({ view, title, Icon }) => (
             <Button key={view} type="button" variant="ghost" aria-current={mobileView === view ? 'page' : undefined}
-              disabled={view === 'brain' && !channel} onClick={() => setMobileView(view)}>
+              aria-controls={view === 'home' ? 'workspace-sidebar'
+                : open ? (view === 'thread' ? 'channel-thread' : 'channel-runs') : undefined}
+              disabled={view === 'runs' && !channel} onClick={() => setMobileView(view)}>
               <Icon aria-hidden="true" />{title}
             </Button>
           ))}

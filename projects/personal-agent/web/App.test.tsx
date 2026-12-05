@@ -18,10 +18,9 @@ afterEach(() => {
 
 it('loads channels and submits a prompt through the named controls', async () => {
   const timestamps = { createdAt: new Date().toISOString(), updatedAt: new Date().toISOString() };
-  const fields = { ...timestamps, instructions: '', surfaceType: 'doc', surfaceState: {} };
   const channels = [
-    { ...fields, id: 'inbox', name: 'Inbox', slug: 'inbox', description: 'A place to start anything.' },
-    { ...fields, id: 'research', name: 'Research', slug: 'research', description: 'Collect findings.' },
+    { ...timestamps, id: 'inbox', name: 'Inbox', slug: 'inbox', description: 'A place to start anything.' },
+    { ...timestamps, id: 'research', name: 'Research', slug: 'research', description: 'Collect findings.' },
   ];
   let sent: Record<string, unknown> | undefined;
   const fetcher = vi.fn(async (path: string, options?: RequestInit) => {
@@ -63,11 +62,19 @@ it('loads channels and submits a prompt through the named controls', async () =>
   expect(await screen.findByText('Local run complete')).toBeVisible();
   expect(screen.getByText('Prompt received')).toBeVisible();
   expect(fresh).toHaveAttribute('aria-pressed', 'false');
+  const panel = screen.getByRole('complementary', { name: 'Channel runs' });
+  fireEvent.click(within(panel).getByRole('button', { name: 'Hide runs' }));
+  expect(panel).not.toBeVisible();
+  fireEvent.click(screen.getByRole('button', { name: 'Open runs' }));
+  expect(panel).toBeVisible();
+  fireEvent.click(screen.getByRole('button', { name: 'Toggle runs panel' }));
+  expect(panel).not.toBeVisible();
+  expect(fetcher.mock.calls.every(([path]) => !path.startsWith('/api/notes'))).toBe(true);
 });
 
 it('signs in using the hash, persists across remounts, and signs out', async () => {
   const secret = 'phone+token/with=encoding';
-  const channel = { id: 'inbox', name: 'Inbox', slug: 'inbox', surfaceType: 'none', surfaceState: {} };
+  const channel = { id: 'inbox', name: 'Inbox', slug: 'inbox' };
   const fetcher = vi.fn(async (path: string, options?: RequestInit) => {
     if (new Headers(options?.headers).get('authorization') !== `Bearer ${secret}`) return Response.json({}, { status: 401 });
     return Response.json(path === '/api/channels' ? [channel] : []);
@@ -94,7 +101,7 @@ it('signs in using the hash, persists across remounts, and signs out', async () 
   expect(localStorage.getItem('personal-agent-token')).toBe(secret);
 });
 
-it('navigates Home, Chat and Brain on mobile and sends with composer options', async () => {
+it('navigates Home, Chat and Runs on mobile and sends with composer options', async () => {
   vi.stubGlobal('matchMedia', (media: string) => ({
     media, matches: media === '(width < 768px)', addEventListener: vi.fn(), removeEventListener: vi.fn(),
   }));
@@ -105,21 +112,28 @@ it('navigates Home, Chat and Brain on mobile and sends with composer options', a
     unobserve() {}
     disconnect() {}
   });
-  const fields = { surfaceType: 'doc', surfaceState: {}, instructions: '' };
   const channels = [
-    { ...fields, id: 'research', name: 'Research', slug: 'research', description: 'Collect findings.' },
-    { ...fields, id: 'inbox', name: 'Inbox', slug: 'inbox', description: 'A place to start anything.' },
+    { id: 'research', name: 'Research', slug: 'research', description: 'Collect findings.' },
+    { id: 'inbox', name: 'Inbox', slug: 'inbox', description: 'A place to start anything.' },
   ];
   const targets = [
     { id: 'main-personal-agent', name: 'Personal agent', enabled: true, harness: 'codex', adapter: 'fake' },
     { id: 'writer', name: 'Writer', enabled: true, harness: 'claude', adapter: 'boat' },
     { id: 'offline', name: 'Offline', enabled: false, harness: 'codex', adapter: 'boat' },
   ];
+  const timestamp = new Date().toISOString();
+  const runFields = { status: 'completed', targetId: 'writer', harness: 'claude', createdAt: timestamp, updatedAt: timestamp };
+  const runs = [
+    { ...runFields, id: 'parent', channelId: 'research', input: 'Collect sources', depth: 0 },
+    { ...runFields, id: 'child', channelId: 'research', input: 'Compare findings', depth: 1, parentRunId: 'parent',
+      remoteRun: { conversationId: 'remote-conversation' } },
+    { ...runFields, id: 'unrelated', channelId: 'inbox', input: 'Inbox prompt', depth: 0 },
+  ];
   let sent: Record<string, unknown> | undefined;
-  vi.stubGlobal('fetch', vi.fn(async (path: string, options?: RequestInit) => {
+  const fetcher = vi.fn(async (path: string, options?: RequestInit) => {
     if (path === '/api/channels' && options?.method === 'POST') {
       const { name } = JSON.parse(String(options.body));
-      const channel = { ...fields, id: 'project', slug: 'project', name, description: '' };
+      const channel = { id: 'project', slug: 'project', name, description: '' };
       channels.push(channel);
       return Response.json(channel, { status: 201 });
     }
@@ -129,35 +143,73 @@ it('navigates Home, Chat and Brain on mobile and sends with composer options', a
       sent = JSON.parse(String(options.body));
       return Response.json({ id: 'run' }, { status: 202 });
     }
+    if (path === '/api/runs') return Response.json(runs);
+    if (path === '/api/runs/child/events') return Response.json([
+      { id: 'child-event', seq: 1, kind: 'progress', payload: { message: 'Sources compared' }, createdAt: timestamp },
+    ]);
+    if (path === '/api/runs/parent/events') return Response.json([
+      { id: 'parent-event', seq: 1, kind: 'progress', payload: { message: 'Sources collected' }, createdAt: timestamp },
+    ]);
     return Response.json([]);
-  }));
-  render(<App />);
+  });
+  vi.stubGlobal('fetch', fetcher);
+  // jsdom keeps native popovers hidden even after the UI SDK opens them.
+  render(<><style>{'[popover][data-open] { display: block !important }'}</style><App /></>);
 
   expect(await screen.findByRole('textbox', { name: 'Message Inbox' })).toHaveAttribute('rows', '1');
-  expect(screen.queryByRole('navigation', { name: 'Workspace views' })).not.toBeInTheDocument();
-  fireEvent.click(screen.getByRole('button', { name: 'Back to channels' }));
-  const home = screen.getByRole('navigation', { name: 'Workspace navigation' });
   const tabs = screen.getByRole('navigation', { name: 'Workspace views' });
-  expect(within(tabs).getByRole('button', { name: 'Home' })).toHaveAttribute('aria-current', 'page');
+  const tab = (name: string) => within(tabs).getByRole('button', { name });
+  expect(within(tabs).getAllByRole('button')).toHaveLength(3);
+  expect(tab('Chat')).toHaveAttribute('aria-current', 'page');
+  fireEvent.click(tab('Home'));
+  const home = screen.getByRole('navigation', { name: 'Workspace navigation' });
+  expect(tab('Home')).toHaveAttribute('aria-current', 'page');
   expect(within(home).getByRole('button', { name: 'Inbox' })).toHaveAccessibleDescription('A place to start anything.');
   expect(within(home).getByRole('button', { name: /Offline/ })).toBeDisabled();
   fireEvent.click(within(home).getByRole('button', { name: 'Research' }));
   await screen.findByRole('textbox', { name: 'Message Research' });
 
-  fireEvent.click(screen.getByRole('button', { name: 'Open channel brain' }));
-  expect(screen.getByRole('heading', { name: 'Research · Brain' })).toHaveFocus();
-  expect(screen.getByRole('tab', { name: 'Live doc' })).toHaveAttribute('aria-selected', 'true');
-  fireEvent.click(screen.getByRole('tab', { name: 'Memory' }));
-  expect(await screen.findByRole('textbox', { name: 'Channel instructions' })).toBeVisible();
+  fireEvent.click(screen.getByRole('button', { name: 'Open runs' }));
+  expect(screen.getByRole('heading', { name: 'Research · Runs' })).toHaveFocus();
+  expect(tab('Runs')).toHaveAttribute('aria-current', 'page');
+  const panel = within(screen.getByRole('complementary', { name: 'Channel runs' }));
+  const selector = panel.getByRole('combobox', { name: 'Inspect run' });
+  expect(selector).toHaveTextContent('Compare findings');
+  expect(panel.getByText('completed')).toBeVisible();
+  expect(panel.getByText('Writer')).toBeVisible();
+  expect(panel.getByText('claude')).toBeVisible();
+  expect(panel.getByText('1')).toBeVisible();
+  expect(panel.getByText('child', { selector: 'code' })).toBeVisible();
+  expect(panel.getByText('remote-conversation')).toBeVisible();
+  expect(await panel.findByText('Sources compared')).toBeVisible();
+
+  fireEvent.click(panel.getByRole('button', { name: 'Collect sources' }));
+  expect(selector).toHaveTextContent('Collect sources');
+  expect(await panel.findByText('Sources collected')).toBeVisible();
+  expect(panel.queryByText('Sources compared')).not.toBeInTheDocument();
+  fireEvent.click(panel.getByRole('button', { name: 'Compare findings' }));
+  expect(await panel.findByText('Sources compared')).toBeVisible();
+
+  fireEvent.keyDown(selector, { key: 'ArrowDown' });
+  const picker = await screen.findByRole('listbox');
+  expect(within(picker).getAllByRole('option')).toHaveLength(2);
+  fireEvent.click(within(picker).getByRole('option', { name: 'Collect sources' }));
+  await waitFor(() => expect(selector).toHaveTextContent('Collect sources'));
+
   fireEvent.click(screen.getByRole('button', { name: 'Back to chat' }));
   expect(screen.getByRole('textbox', { name: 'Message Research' })).toBeVisible();
-  fireEvent.click(screen.getByRole('button', { name: 'Open channel brain' }));
-  fireEvent.click(screen.getByRole('button', { name: 'Home' }));
+  fireEvent.click(tab('Runs'));
+  expect(screen.getByRole('heading', { name: 'Research · Runs' })).toBeVisible();
+  fireEvent.click(tab('Chat'));
+  expect(screen.getByRole('textbox', { name: 'Message Research' })).toBeVisible();
+  fireEvent.click(tab('Home'));
   fireEvent.click(screen.getByRole('button', { name: 'New channel' }));
   fireEvent.change(screen.getByRole('textbox', { name: 'Channel name' }), { target: { value: 'Project' } });
   fireEvent.click(screen.getByRole('button', { name: 'Create channel' }));
 
   const composer = await screen.findByRole('textbox', { name: 'Message Project' });
+  const [, createRequest] = fetcher.mock.calls.find(([path, options]) => path === '/api/channels' && options?.method === 'POST')!;
+  expect(JSON.parse(String(createRequest?.body))).toEqual({ name: 'Project' });
   const options = screen.getByRole('button', { name: 'Composer options' });
   fireEvent.click(options);
   let sheet = await screen.findByRole('dialog', { name: 'Composer options' });
@@ -204,10 +256,11 @@ it('groups adjacent messages within five minutes and separates dates and active 
   }
   vi.stubGlobal('fetch', vi.fn(async (path: string) => {
     if (path === '/api/channels') return Response.json([
-      { id: 'inbox', name: 'Inbox', slug: 'inbox', surfaceType: 'none', surfaceState: {} },
+      { id: 'inbox', name: 'Inbox', slug: 'inbox' },
     ]);
-    if (path === '/api/runs') return Response.json([{ id: 'live', channelId: 'inbox', status: 'running' }]);
-    if (path.startsWith('/api/runs/live/events')) return new Response('event: run-end\n\n');
+    if (path === '/api/runs') return Response.json([{ id: 'live', channelId: 'inbox', status: 'running', input: 'With run' }]);
+    if (path === '/api/runs/live/events') return Response.json([]);
+    if (path.startsWith('/api/runs/live/events?')) return new Response('event: run-end\n\n');
     if (path === '/api/channels/inbox/messages') return Response.json([
       message('Older', older), message('Just before midnight', yesterday, 23 * 60 + 58), message('First today', today),
       message('Grouped', today, 5), message('Gap', today, 11),

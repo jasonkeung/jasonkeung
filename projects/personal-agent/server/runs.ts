@@ -197,11 +197,10 @@ export class RunService {
   }
 
   private async dispatch(run: Run) {
-    const { target, channel, notes, waiting } = await this.store.read(state => ({
+    const { target, channel, waiting } = await this.store.read(state => ({
       waiting: boatTurnInFlight(state, run),
       target: state.targets.find(item => item.id === run.targetId && item.workspaceId === run.workspaceId && item.enabled),
       channel: state.channels.find(item => item.id === run.channelId && owns(run, item)),
-      notes: state.notes.filter(note => owns(run, note) && (!note.channelId || note.channelId === run.channelId)),
     }));
     const adapter = this.adapters[run.adapter];
     const fail = (status: 'failed' | 'indeterminate', error: unknown) => this.store.transact(state => {
@@ -239,10 +238,8 @@ export class RunService {
     let remoteRun;
     try {
       remoteRun = await adapter.submit({ ...target, sandboxId }, {
-        prompt: run.input, correlationToken: run.correlationToken, instructions: channel.instructions,
+        prompt: run.input, correlationToken: run.correlationToken,
         conversationId: dispatch.conversationId,
-        document: channel.surfaceType === 'doc' && typeof channel.surfaceState.text === 'string' ? channel.surfaceState.text : undefined,
-        notes: notes.map(({ title, body }) => ({ title, body })),
       });
       if (!remoteRun.sandboxId || !remoteRun.conversationId || !remoteRun.promptId) {
         throw new Error('Harness returned an incomplete remote run handle.');
