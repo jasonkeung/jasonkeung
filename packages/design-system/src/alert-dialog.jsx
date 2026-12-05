@@ -11,7 +11,7 @@ function AlertDialogOverlay({ className, ...props }) {
     <Primitive.AlertDialogBackdrop
       data-slot="alert-dialog-backdrop"
       className={cn(
-        "fixed inset-0 bg-black/50 transition-opacity data-starting-style:opacity-0 data-ending-style:opacity-0 motion-reduce:transition-none",
+        "fixed inset-0 bg-[var(--backdrop)] backdrop-blur-[2px] transition-opacity duration-[var(--duration-base)] ease-[var(--ease-out)] data-starting-style:opacity-0 data-ending-style:opacity-0 motion-reduce:transition-none",
         className
       )}
       {...props}
@@ -26,7 +26,8 @@ function AlertDialogContent({ className, ...props }) {
       <Primitive.AlertDialogContent
         data-slot="alert-dialog-content"
         className={cn(
-          "fixed inset-0 m-auto grid h-fit max-h-[calc(var(--visual-viewport-height,100dvh)-2rem)] w-[calc(100%-2rem)] max-w-md gap-4 overflow-y-auto rounded-xl border border-border bg-popover p-6 text-popover-foreground shadow-lg outline-none transition-opacity data-starting-style:opacity-0 data-ending-style:opacity-0 motion-reduce:transition-none",
+          "fixed inset-0 m-auto grid h-fit max-h-[calc(var(--visual-viewport-height,100dvh)-2rem)] w-[calc(100%-2rem)] max-w-md gap-4 overflow-y-auto overscroll-contain rounded-[var(--radius-xl)] border border-border bg-popover p-5 text-popover-foreground shadow-[var(--shadow-lg)] outline-none",
+          "transition-[opacity,transform] duration-[var(--duration-base)] ease-[var(--ease-out)] data-starting-style:opacity-0 data-ending-style:opacity-0 motion-reduce:transition-none data-starting-style:[transform:scale(0.97)] data-ending-style:[transform:scale(0.97)]",
           className
         )}
         {...props}
@@ -47,14 +48,14 @@ function AlertDialogMedia({ className, ...props }) {
   return (
     <div
       data-slot="alert-dialog-media"
-      className={cn("mb-2 grid size-11 place-items-center rounded-lg bg-muted [&_svg:not([class*='size-'])]:size-5", className)}
+      className={cn("mb-2 grid size-11 place-items-center rounded-[var(--radius-md)] bg-muted [&_svg:not([class*='size-'])]:size-5", className)}
       {...props}
     />
   )
 }
 
 function AlertDialogTitle({ className, ...props }) {
-  return <Primitive.AlertDialogTitle data-slot="alert-dialog-title" className={cn("text-lg leading-tight font-semibold", className)} {...props} />
+  return <Primitive.AlertDialogTitle data-slot="alert-dialog-title" className={cn("font-[family-name:var(--font-display)] text-xl leading-tight font-bold uppercase tracking-[var(--tracking-display-xs)]", className)} {...props} />
 }
 
 function AlertDialogDescription({ className, ...props }) {

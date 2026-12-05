@@ -351,9 +351,10 @@ it('navigates Home, Chat and Runs on mobile and sends with composer options', as
   fireEvent.click(within(sheet).getByRole('button', { name: 'New conversation' }));
   fireEvent.click(within(sheet).getByRole('button', { name: 'Done' }));
   await waitFor(() => expect(screen.queryByRole('dialog')).not.toBeInTheDocument());
-  expect(options).toHaveTextContent('Writer · claude');
+  expect(within(options).getByText('Writer · claude').closest('[data-slot="badge"]')).toBeVisible();
   expect(within(options).getByText('New')).toBeVisible();
   fireEvent.click(screen.getByRole('button', { name: 'Remove new conversation' }));
+  expect(options).toHaveFocus();
   expect(within(options).queryByText('New')).not.toBeInTheDocument();
   fireEvent.click(options);
   sheet = await screen.findByRole('dialog', { name: 'Composer options' });

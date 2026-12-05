@@ -25,8 +25,8 @@ function Toast({ className, ...props }) {
     <Primitive.Toast
       data-slot="toast"
       className={cn(
-        "pointer-events-auto rounded-xl border border-border bg-popover text-sm text-popover-foreground shadow-lg outline-none select-none focus-visible:ring-3 focus-visible:ring-ring/50 data-[type=error]:border-destructive/50",
-        "[translate:var(--toast-swipe-x,0px)_var(--toast-swipe-y,0px)] transition-[translate,opacity] data-starting-style:opacity-0 data-ending-style:opacity-0 data-swiping:transition-none motion-reduce:transition-none",
+        "pointer-events-auto rounded-[var(--radius-lg)] border border-border bg-popover text-sm text-popover-foreground shadow-[var(--shadow-lg)] outline-none select-none focus-visible:ring-2 focus-visible:ring-ring data-[type=error]:border-[color:var(--danger-text,var(--destructive))]",
+        "[translate:var(--toast-swipe-x,0px)_var(--toast-swipe-y,0px)] transition-[translate,opacity] duration-[var(--duration-base)] ease-[var(--ease-out)] data-starting-style:opacity-0 data-ending-style:opacity-0 data-swiping:transition-none motion-reduce:transition-none",
         className
       )}
       {...props}

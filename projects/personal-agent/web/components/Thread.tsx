@@ -1,5 +1,6 @@
 import { Fragment, useEffect, useLayoutEffect, useRef, useState, type FormEvent } from 'react';
-import { Button, buttonVariants } from '@jasonkeung/design-system/button';
+import { Badge } from '@jasonkeung/design-system/badge';
+import { Button } from '@jasonkeung/design-system/button';
 import { Card } from '@jasonkeung/design-system/card';
 import { Dialog, DialogClose, DialogContent, DialogTitle, DialogTrigger } from '@jasonkeung/design-system/dialog';
 import { Input } from '@jasonkeung/design-system/input';
@@ -11,6 +12,7 @@ import remarkGfm from 'remark-gfm';
 import { isActive, type Channel, type Message, type Run, type RunEvent, type Agent, type UiBlock } from '../../shared/domain.js';
 import { errorMessage, type Client } from '../api.js';
 import { Choice } from './Choice.js';
+import { RunStatusBadge } from './RunStatusBadge.js';
 
 const clockTime = new Intl.DateTimeFormat(undefined, { hour: 'numeric', minute: '2-digit' });
 const shortDate = new Intl.DateTimeFormat(undefined, { month: 'short', day: 'numeric' });
@@ -84,17 +86,16 @@ function RunActivity({ run, client, refresh }: { run: Run; client: Client; refre
 
   if (run.status === 'completed') return null;
   return (
-    <div className="run-activity">
+    <Card className="run-activity">
       <div className="run-status" role="status">
-        <span className="run-dot" data-active={active} />
-        <strong>{run.status}</strong>
+        <RunStatusBadge run={run} />
         {active && typeof event?.payload.message === 'string' && <span>{event.payload.message}</span>}
       </div>
       {(error || run.error) && <p role="alert">{error || run.error}</p>}
       {active && (
         <div className="run-actions">
-          <Button type="button" className="compact-button" variant="ghost" disabled={busy || run.status !== 'running'} aria-expanded={steering} onClick={() => setSteering(!steering)}>Steer</Button>
-          <Button type="button" className="compact-button" variant="ghost" aria-label="Cancel run" disabled={busy || run.status === 'dispatching'} onClick={() => void act('cancel')}>Cancel</Button>
+          <Button type="button" size="sm" variant="outline" disabled={busy || run.status !== 'running'} aria-expanded={steering} onClick={() => setSteering(!steering)}>Steer</Button>
+          <Button type="button" size="sm" variant="ghost" aria-label="Cancel run" disabled={busy || run.status === 'dispatching'} onClick={() => void act('cancel')}>Cancel</Button>
         </div>
       )}
       {active && steering && (
@@ -103,7 +104,7 @@ function RunActivity({ run, client, refresh }: { run: Run; client: Client; refre
           <Button type="submit" disabled={busy || !message.trim()}>Send steering</Button>
         </form>
       )}
-    </div>
+    </Card>
   );
 }
 
@@ -112,7 +113,7 @@ function ComposerOptions({ agents, agentId, onAgent, newConversation, onNewConve
   onNewConversation: (value: boolean) => void;
 }) {
   return (
-    <DialogContent className="composer-sheet" showCloseButton={false}>
+    <DialogContent showCloseButton={false}>
       <DialogTitle>Composer options</DialogTitle>
       <div>
         <h3 className="sheet-heading">Agent</h3>
@@ -122,7 +123,7 @@ function ComposerOptions({ agents, agentId, onAgent, newConversation, onNewConve
               <Button className="sheet-agent" type="button" variant="ghost"
                 aria-pressed={item.id === agentId} onClick={() => onAgent(item.id)}>
                 <Box aria-hidden="true" />
-                <span>{item.name}<small className="technical">{item.harness}</small></span>
+                <span className="sheet-agent-details">{item.name}<Badge>{item.harness}</Badge></span>
                 {item.id === agentId && <Check className="agent-check" aria-hidden="true" />}
               </Button>
             </li>
@@ -130,8 +131,8 @@ function ComposerOptions({ agents, agentId, onAgent, newConversation, onNewConve
           {!agents.length && <li className="sheet-empty">No agents available</li>}
         </ul>
       </div>
-      <Toggle className="sheet-conversation" variant="default" size="sm" pressed={newConversation} onPressedChange={onNewConversation}>
-        New conversation <span aria-hidden="true" />
+      <Toggle className="sheet-conversation" variant="outline" pressed={newConversation} onPressedChange={onNewConversation}>
+        New conversation {newConversation && <Check aria-hidden="true" />}
       </Toggle>
       <DialogClose className="w-full" type="button" variant="default" size="default">Done</DialogClose>
     </DialogContent>
@@ -148,14 +149,17 @@ export function Thread({ channel, messages, runs, agents, agentId, onAgent, clie
   const [error, setError] = useState('');
   const [awayFromBottom, setAwayFromBottom] = useState(false);
   const retry = useRef<{ input: string; agent: string; newConversation: boolean; key: string } | null>(null);
+  const composerOptions = useRef<HTMLButtonElement>(null);
   const scroller = useRef<HTMLDivElement>(null);
   const list = useRef<HTMLDivElement>(null);
   const follow = useRef(true);
   const runsById = new Map(runs.map(run => [run.id, run]));
-  const options = agents.filter(agent => agent.enabled).map(agent => ({
+  const enabledAgents = agents.filter(agent => agent.enabled);
+  const options = enabledAgents.map(agent => ({
     value: agent.id, label: `${agent.name} · ${agent.harness}`,
   }));
   const agentLabel = options.find(option => option.value === agentId)?.label ?? 'Choose agent';
+  const agentBadge = <Badge><span className="truncate">{agentLabel}</span></Badge>;
 
   function updateScroll(element: HTMLDivElement) {
     const { scrollHeight, scrollTop, clientHeight } = element;
@@ -279,8 +283,11 @@ export function Thread({ channel, messages, runs, agents, agentId, onAgent, clie
           <form className="composer" onSubmit={submit}>
             {mobile && newConversation && (
               <Button className="conversation-chip" type="button" variant="ghost" size="sm" aria-label="Remove new conversation"
-                onClick={() => setNewConversation(false)} disabled={busy}>
-                New conversation <X aria-hidden="true" />
+                onClick={() => {
+                  setNewConversation(false);
+                  composerOptions.current?.focus();
+                }} disabled={busy}>
+                <Badge variant="accent">New conversation <X aria-hidden="true" /></Badge>
               </Button>
             )}
             <Textarea className="composer-input" aria-label={`Message ${channel.name}`} placeholder={`Message #${channel.slug}`}
@@ -288,16 +295,17 @@ export function Thread({ channel, messages, runs, agents, agentId, onAgent, clie
               value={input} disabled={busy} onValueChange={setInput} />
             <div className="composer-bar">
               {mobile ? (
-                <DialogTrigger type="button" className={`${buttonVariants({ variant: 'ghost', size: 'sm' })} composer-agent`}
+                <DialogTrigger ref={composerOptions} type="button" className="composer-agent" render={<Button variant="ghost" size="sm" />}
                   aria-label="Composer options" aria-description={newConversation ? `${agentLabel}, new conversation` : agentLabel} disabled={busy}>
                   <Box aria-hidden="true" />
-                  <span className="composer-agent-name">{agentLabel}</span>
-                  {newConversation && <span className="new-indicator">New</span>}
+                  {agentBadge}
+                  {newConversation && <Badge variant="accent">New</Badge>}
                   <ChevronDown aria-hidden="true" />
                 </DialogTrigger>
               ) : (
                 <>
-                  <Choice label="Agent" value={agentId || null} options={options} onChange={onAgent} disabled={busy || !options.length} />
+                  <Choice label="Agent" value={agentId || null} options={options} onChange={onAgent}
+                    disabled={busy || !options.length} valueContent={agentBadge} />
                   <Toggle className="new-conversation" variant="default" size="sm" pressed={newConversation} onPressedChange={setNewConversation} disabled={busy}>
                     New conversation
                   </Toggle>
@@ -308,7 +316,7 @@ export function Thread({ channel, messages, runs, agents, agentId, onAgent, clie
               </Button>
             </div>
           </form>
-          {mobile && <ComposerOptions agents={agents.filter(agent => agent.enabled)} agentId={agentId} onAgent={onAgent}
+          {mobile && <ComposerOptions agents={enabledAgents} agentId={agentId} onAgent={onAgent}
             newConversation={newConversation} onNewConversation={setNewConversation} />}
         </Dialog>
         {error && <p className="composer-error" role="alert"><CornerDownRight size={16} aria-hidden="true" />{error}</p>}

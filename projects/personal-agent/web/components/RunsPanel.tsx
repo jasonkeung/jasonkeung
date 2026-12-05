@@ -1,9 +1,11 @@
 import { useEffect, useState } from 'react';
+import { Badge } from '@jasonkeung/design-system/badge';
 import { Button } from '@jasonkeung/design-system/button';
 import { PanelRightClose } from 'lucide-react';
 import type { Run, RunEvent, Agent } from '../../shared/domain.js';
 import { errorMessage, type Client } from '../api.js';
 import { Choice } from './Choice.js';
+import { RunStatusBadge } from './RunStatusBadge.js';
 
 const eventTime = new Intl.DateTimeFormat(undefined, { hour: 'numeric', minute: '2-digit', second: '2-digit' });
 
@@ -44,9 +46,9 @@ export function RunsPanel({ runs, lineage, agents, client, onClose, hidden }: {
           <Choice label="Inspect run" value={run.id} options={options} onChange={select} />
           <p className="inspector-prompt">{run.input}</p>
           <dl>
-            <dt>Status</dt><dd>{run.status}</dd>
+            <dt>Status</dt><dd><RunStatusBadge run={run} /></dd>
             <dt>Agent</dt><dd>{agents.find(agent => agent.id === run.targetId)?.name ?? <code>{run.targetId}</code>}</dd>
-            <dt>Harness</dt><dd className="technical">{run.harness}</dd>
+            <dt>Harness</dt><dd><Badge>{run.harness}</Badge></dd>
             <dt>Depth</dt><dd>{run.depth}</dd>
             <dt>Run ID</dt><dd><code>{run.id}</code></dd>
             {run.remoteRun?.conversationId && <><dt>Conversation ID</dt><dd><code>{run.remoteRun.conversationId}</code></dd></>}

@@ -6,6 +6,7 @@
   "exports": {
     "./agent": "./src/agent.js",
     "./alert-dialog": "./src/alert-dialog.jsx",
+    "./badge": "./src/badge.jsx",
     "./button": "./src/button.jsx",
     "./card": "./src/card.jsx",
     "./checkbox": "./src/checkbox.jsx",

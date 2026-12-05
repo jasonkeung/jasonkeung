@@ -8,7 +8,7 @@ function Card({
     <div
       data-slot="card"
       className={cn(
-        "bg-card text-card-foreground flex flex-col gap-6 rounded-xl border-border border py-6 shadow-sm",
+        "flex flex-col gap-6 rounded-[var(--radius-lg)] border border-border bg-card py-6 text-card-foreground shadow-[var(--shadow-sm)]",
         className
       )}
       {...props} />
@@ -37,7 +37,7 @@ function CardTitle({
   return (
     <div
       data-slot="card-title"
-      className={cn("leading-none font-semibold", className)}
+      className={cn("font-semibold leading-tight tracking-tight", className)}
       {...props} />
   );
 }

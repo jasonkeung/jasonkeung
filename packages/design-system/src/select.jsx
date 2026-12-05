@@ -11,7 +11,7 @@ function SelectTrigger({ className, children, ...props }) {
     <Primitive.SelectTrigger
       data-slot="select-trigger"
       className={cn(
-        "flex min-h-11 w-fit items-center justify-between gap-2 rounded-lg border border-input bg-background px-3 text-sm whitespace-nowrap outline-none transition-colors focus-visible:border-ring focus-visible:ring-3 focus-visible:ring-ring/50 data-disabled:opacity-50 data-placeholder:text-muted-foreground aria-invalid:border-destructive",
+        "flex min-h-11 w-fit items-center justify-between gap-2 rounded-[var(--radius-md)] border border-input bg-card px-3 text-sm whitespace-nowrap outline-none shadow-[var(--shadow-xs)] transition-[border-color,box-shadow,background-color] duration-[var(--duration-fast)] ease-[var(--ease-standard)] motion-reduce:transition-none focus-visible:border-ring focus-visible:ring-2 focus-visible:ring-ring/35 data-disabled:opacity-50 data-placeholder:text-muted-foreground aria-invalid:border-[color:var(--danger-text,var(--destructive))] [@media(hover:hover)]:hover:border-foreground/60",
         className
       )}
       {...props}
@@ -35,7 +35,7 @@ function SelectContent({ className, sideOffset = 4, align = "start", ...props })
       sideOffset={sideOffset}
       align={align}
       className={cn(
-        "max-h-(--available-height) w-(--anchor-width) min-w-36 origin-(--transform-origin) overflow-x-hidden overflow-y-auto rounded-lg bg-popover p-1 text-popover-foreground shadow-md ring-1 ring-foreground/10 transition-opacity data-starting-style:opacity-0 data-ending-style:opacity-0 motion-reduce:transition-none",
+        "max-h-(--available-height) w-(--anchor-width) min-w-36 origin-(--transform-origin) overflow-x-hidden overflow-y-auto rounded-[var(--radius-lg)] border border-border bg-popover p-1 text-popover-foreground shadow-[var(--shadow-md)] transition-[opacity,transform] duration-[var(--duration-fast)] ease-[var(--ease-out)] data-starting-style:opacity-0 data-ending-style:opacity-0 data-[presentation=popover]:data-starting-style:[transform:scale(0.97)] data-[presentation=popover]:data-ending-style:[transform:scale(0.97)] motion-reduce:transition-none",
         className
       )}
       {...props}
@@ -63,7 +63,7 @@ function SelectItem({ className, children, ...props }) {
     <Primitive.SelectItem
       data-slot="select-item"
       className={cn(
-        "relative flex min-h-9 w-full cursor-default items-center gap-2 rounded-md py-1 ps-2 pe-8 text-sm outline-none select-none data-highlighted:bg-accent data-highlighted:text-accent-foreground data-selected:font-medium data-disabled:opacity-50",
+        "relative flex min-h-10 w-full cursor-default items-center gap-2 rounded-[var(--radius-md)] sm:min-h-9 py-1 ps-2 pe-8 text-sm outline-none select-none data-highlighted:bg-accent data-highlighted:text-accent-foreground data-selected:font-medium data-disabled:opacity-50",
         className
       )}
       {...props}
@@ -71,7 +71,7 @@ function SelectItem({ className, children, ...props }) {
       <Primitive.SelectItemText data-slot="select-item-text" className="min-w-0 flex-1 truncate">
         {children}
       </Primitive.SelectItemText>
-      <Primitive.SelectItemIndicator data-slot="select-item-indicator" className="pointer-events-none absolute end-2">
+      <Primitive.SelectItemIndicator data-slot="select-item-indicator" className="pointer-events-none absolute end-2 text-[color:var(--accent-text,var(--foreground))]">
         <Check aria-hidden="true" className="size-4" />
       </Primitive.SelectItemIndicator>
     </Primitive.SelectItem>

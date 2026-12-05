@@ -5,6 +5,8 @@
    ============================================================ */
 
 .jk-design {
+  color-scheme: light;
+
   /* ---- Base neutrals ---- */
   --ink-950: #02020A;
   --paper-50: #F9F4EC;
@@ -64,6 +66,14 @@
   --state-warning: var(--accent-gold);
   --state-danger: var(--accent-berry);
   --state-info: var(--accent-sky);
+
+  --accent-text: var(--accent-moss-deep);
+  --danger-text: var(--accent-berry);
+  --warning-text: #735213;
+  --info-text: var(--accent-sky-deep);
+  --muted-text: var(--text-secondary);
+  --danger-hover: #823030;
+  --control-border: #8C8173;
 
   --focus-ring: var(--accent-sky);
 
@@ -133,6 +143,8 @@
   --radius-xl: 20px;
   --radius-pill: 999px;
 
+  --backdrop: rgba(2, 2, 10, 0.44);
+
   --shadow-xs: 0 1px 2px rgba(2, 2, 10, 0.06);
   --shadow-sm: 0 2px 6px rgba(2, 2, 10, 0.08);
   --shadow-md: 0 8px 24px rgba(2, 2, 10, 0.10);
@@ -162,19 +174,20 @@
   --secondary: var(--surface-sunken);
   --secondary-foreground: var(--text-primary);
   --muted: var(--surface-sunken);
-  --muted-foreground: var(--text-secondary);
+  --muted-foreground: var(--muted-text);
   --accent: var(--surface-sunken);
   --accent-foreground: var(--text-primary);
   --destructive: var(--state-danger);
   --border: var(--border-subtle);
-  --input: var(--border-default);
+  --input: var(--control-border);
   --ring: var(--focus-ring);
 }
 
 /* ---- Dark mode — toggled via data-theme="dark" on the .jk-design root ----
-   Only the tokens that are meant to flip are redeclared here; accents,
-   spacing, type, and radii stay identical in both themes. */
+   Semantic colors adapt for contrast. The base accent palette stays the same. */
 .jk-design[data-theme='dark'] {
+  color-scheme: dark;
+
   --surface-page: var(--ink-950);
   --surface-card: var(--neutral-900);
   --surface-sunken: var(--neutral-800);
@@ -186,6 +199,13 @@
   --border-subtle: var(--neutral-700);
   --border-default: var(--neutral-600);
   --border-strong: var(--neutral-300);
+
+  --accent-text: #AFD49B;
+  --danger-text: #F2A5A5;
+  --warning-text: #F5CD79;
+  --info-text: #A7C9F0;
+  --control-border: #77717D;
+  --backdrop: rgba(2, 2, 10, 0.68);
 
   --surface-strong: var(--paper-50);
   --surface-strong-hover: var(--neutral-200);
@@ -246,6 +266,15 @@
   --state-warning: var(--accent-gold);
   --state-danger: var(--accent-berry);
   --state-info: var(--accent-sky);
+
+  --accent-text: #9A0C53;
+  --danger-text: var(--accent-berry);
+  --warning-text: #87325C;
+  --info-text: #704395;
+  --muted-text: #74516F;
+  --danger-hover: #880D45;
+  --control-border: #A66C99;
+  --backdrop: rgba(42, 19, 48, 0.42);
 
   --focus-ring: var(--accent-moss);
 
