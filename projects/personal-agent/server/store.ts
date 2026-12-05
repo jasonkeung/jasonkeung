@@ -4,8 +4,8 @@ import { join } from 'node:path';
 import { isDeepStrictEqual } from 'node:util';
 import pg, { type PoolClient } from 'pg';
 import { migrate } from './migrate.mjs';
-import type { Channel, Data, Message, Note, Run, RunEvent, Scope, Target } from '../shared/domain.js';
-export type { Channel, Message, Note, Run, RunEvent, Target } from '../shared/domain.js';
+import type { Channel, Data, Message, Run, RunEvent, Scope, Target } from '../shared/domain.js';
+export type { Channel, Message, Run, RunEvent, Target } from '../shared/domain.js';
 
 export interface State {
   channels: Channel[];
@@ -13,7 +13,6 @@ export interface State {
   targets: Target[];
   runs: Run[];
   events: RunEvent[];
-  notes: Note[];
 }
 
 export interface Store {
@@ -58,7 +57,7 @@ function seed(harness: Harness, sandboxIds: SandboxIds, env: NodeJS.ProcessEnv):
       { id: 'inbox', slug: 'inbox', name: 'Inbox', description: 'A place to start anything.' },
       { id: 'research', slug: 'research', name: 'Research', description: 'Collect questions, sources, and findings.' },
     ].map(channel => ({
-      ...localOwner, ...timestamps, ...channel, instructions: '', surfaceType: 'doc', surfaceState: { text: '' },
+      ...localOwner, ...timestamps, ...channel,
     })),
     targets: [
       {
@@ -68,7 +67,7 @@ function seed(harness: Harness, sandboxIds: SandboxIds, env: NodeJS.ProcessEnv):
       boatTarget('main-personal-agent', 'Personal agent', 'Personal Boat sandbox', env.BOAT_PERSONAL_HARNESS),
       boatTarget('main-dev', 'Development', 'Development Boat sandbox', env.BOAT_DEV_HARNESS),
     ],
-    messages: [], runs: [], events: [], notes: [],
+    messages: [], runs: [], events: [],
   };
 }
 
@@ -110,7 +109,10 @@ export class FileStore implements Store {
   static async open(dir: string, harness: Harness = 'fake', sandboxIds: SandboxIds = {}, env = process.env) {
     await mkdir(dir, { recursive: true, mode: 0o700 });
     const file = join(dir, 'state.json');
-    let state: State;
+    let state: State & {
+      notes?: unknown;
+      channels: (Channel & { instructions?: unknown; surfaceType?: unknown; surfaceState?: unknown })[];
+    };
     try {
       state = JSON.parse(await readFile(file, 'utf8'));
     } catch (error) {
@@ -120,6 +122,12 @@ export class FileStore implements Store {
       return store;
     }
     const previous = structuredClone(state);
+    delete state.notes;
+    for (const channel of state.channels) {
+      delete channel.instructions;
+      delete channel.surfaceType;
+      delete channel.surfaceState;
+    }
     seedDefaults(state, harness, sandboxIds, env);
     const store = new FileStore(file, state);
     if (!isDeepStrictEqual(previous, state)) await store.persist(state);
@@ -156,7 +164,7 @@ export class FileStore implements Store {
 
 const tables = [
   { key: 'channels', name: 'channels', order: 'created_at, id',
-    columns: 'id workspace_id owner_id slug name description instructions surface_type surface_state created_at updated_at' },
+    columns: 'id workspace_id owner_id slug name description created_at updated_at' },
   { key: 'targets', name: 'targets', order: 'created_at, id',
     columns: 'id workspace_id name description adapter harness sandbox_id credential_profile max_depth enabled config created_at updated_at' },
   { key: 'runs', name: 'runs', order: 'created_at, id',
@@ -165,8 +173,6 @@ const tables = [
     columns: 'id channel_id run_id author_type author_name content ui_blocks created_at' },
   { key: 'events', name: 'run_events', order: 'run_id, seq',
     columns: 'id run_id seq kind payload created_at' },
-  { key: 'notes', name: 'notes', order: 'updated_at, id',
-    columns: 'id workspace_id owner_id channel_id title body version updated_at' },
 ] as const;
 
 const fieldName = (column: string) => column.replace(/_([a-z])/g, (_, letter: string) => letter.toUpperCase());

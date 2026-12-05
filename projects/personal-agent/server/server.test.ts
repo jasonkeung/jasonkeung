@@ -4,7 +4,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import type { AddressInfo } from 'node:net';
-import type { Channel, Message, Note, Run, RunEvent } from '../shared/domain.js';
+import type { Channel, Message, Run, RunEvent } from '../shared/domain.js';
 import { BoatHarnessAdapter, FakeHarnessAdapter } from './boat.js';
 import { createApp } from './main.js';
 import { appendEvent } from './store.js';
@@ -170,21 +170,27 @@ describe('personal agent API and worker', () => {
       .toEqual(['queued', 'dispatching', 'indeterminate']);
   });
 
-  it('persists surface, instructions, and versioned note updates', async () => {
+  it('creates and persists channels and rejects routes for retired features', async () => {
     await start();
-    const channel = await read<Channel>(await request('/api/channels', 'POST', { name: 'Field Notes' }), 201);
-    const fields = { surfaceType: 'doc', surfaceState: { text: 'First draft' }, instructions: 'Summarize sources.' };
-    expect(await read(await request(`/api/channels/${channel.id}`, 'PATCH', fields))).toMatchObject(fields);
-    const note = await read<Note>(await request('/api/notes', 'POST', { title: 'Preferences', channelId: channel.id }), 201);
-    expect(await read(await request(`/api/notes/${note.id}`, 'PATCH', { body: 'Short notes', version: 1 })))
-      .toMatchObject({ title: note.title, body: 'Short notes', version: 2 });
-    await read(await request(`/api/notes/${note.id}`, 'PATCH', { body: 'Stale update', version: 1 }), 409);
+    const channel = await read<Channel>(await request('/api/channels', 'POST', {
+      name: 'Field Research', description: 'Collect findings.',
+    }), 201);
+    expect(channel).toEqual({
+      id: expect.any(String), ownerId: 'owner', workspaceId: 'local', slug: 'field-research',
+      name: 'Field Research', description: 'Collect findings.', createdAt: expect.any(String), updatedAt: expect.any(String),
+    });
+    const minimal = await read<Channel>(await request('/api/channels', 'POST', { name: 'Minimal' }), 201);
+    expect(minimal).toMatchObject({ slug: 'minimal', description: '' });
+    await read(await request('/api/channels', 'POST', { name: 'field research' }), 409);
+    expect(await read(await request(`/api/channels/${channel.id}/messages`))).toEqual([]);
+    await read(await request(`/api/channels/${channel.id}`, 'PATCH', { instructions: 'Be brief.' }), 404);
+    await read(await request('/api/notes'), 404);
+    await read(await request('/api/notes', 'POST', { title: 'Preferences' }), 404);
+    await read(await request('/api/notes/old-note', 'PATCH', { body: 'Old content' }), 404);
 
     await stop();
     await start();
-    expect(await read(await request('/api/channels'))).toContainEqual(expect.objectContaining({ slug: 'field-notes', ...fields }));
-    expect(await read(await request(`/api/notes?channelId=${channel.id}`))).toContainEqual(expect.objectContaining({ id: note.id, version: 2 }));
-    expect(await read(await request('/api/notes?channelId=inbox'))).toEqual([]);
+    expect(await read(await request('/api/channels'))).toContainEqual(channel);
   });
 
   it('protects API routes with a bearer token and leaves health public', async () => {

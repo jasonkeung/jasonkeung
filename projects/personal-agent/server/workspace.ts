@@ -1,9 +1,9 @@
 import { randomUUID } from 'node:crypto';
-import type { Channel, Note, Scope } from '../shared/domain.js';
+import type { Channel, Scope } from '../shared/domain.js';
 import { HttpError } from './runs.js';
 import { now, owns, type State, type Store } from './store.js';
 
-type ChannelFields = Pick<Channel, 'name' | 'description' | 'instructions' | 'surfaceType' | 'surfaceState'>;
+type ChannelFields = Pick<Channel, 'name' | 'description'>;
 
 function requireChannel(state: Readonly<State>, scope: Scope, id: string) {
   const channel = state.channels.find(item => item.id === id && owns(scope, item));
@@ -32,11 +32,6 @@ export class Workspace {
     });
   }
 
-  updateChannel(scope: Scope, id: string, fields: Partial<ChannelFields>) {
-    return this.store.transact(state =>
-      Object.assign(requireChannel(state, scope, id), fields, { updatedAt: now() }));
-  }
-
   messages(scope: Scope, id: string) {
     return this.store.read(state => {
       requireChannel(state, scope, id);
@@ -46,30 +41,5 @@ export class Workspace {
 
   targets(scope: Scope) {
     return this.store.read(state => state.targets.filter(target => target.workspaceId === scope.workspaceId));
-  }
-
-  notes(scope: Scope, channelId?: string) {
-    return this.store.read(state => {
-      if (channelId) requireChannel(state, scope, channelId);
-      return state.notes.filter(note => owns(scope, note) && (!channelId || !note.channelId || note.channelId === channelId));
-    });
-  }
-
-  createNote(scope: Scope, fields: Pick<Note, 'channelId' | 'title' | 'body'>) {
-    return this.store.transact(state => {
-      if (fields.channelId) requireChannel(state, scope, fields.channelId);
-      const note: Note = { ...scope, ...fields, id: randomUUID(), version: 1, updatedAt: now() };
-      state.notes.push(note);
-      return note;
-    });
-  }
-
-  updateNote(scope: Scope, id: string, fields: Partial<Pick<Note, 'title' | 'body'>>, version?: number) {
-    return this.store.transact(state => {
-      const note = state.notes.find(item => item.id === id && owns(scope, item));
-      if (!note) throw new HttpError(404, 'Note not found.');
-      if (version !== undefined && note.version !== version) throw new HttpError(409, 'The note has changed. Reload before saving.');
-      return Object.assign(note, fields, { version: note.version + 1, updatedAt: now() });
-    });
   }
 }

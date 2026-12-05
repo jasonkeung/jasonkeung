@@ -1,14 +1,14 @@
 # Personal Agent (`@jasonkeung/personal-agent`)
 
-An owned, self-hosted personal agent orchestration platform and channel-based workspace running on **Boat (`boat.dev`) compute** and **Coolify + Postgres**.
+A self-hosted workspace for channel conversations and agent runs on Boat compute. Pick a channel and target, send a message, then inspect the run's status, lineage, and activity.
 
-Read [docs/vision-and-architecture.md](docs/vision-and-architecture.md) for the full product vision (replacing the split Meta Muse / OpenAI Dots experience, channel-based multi-agent & multiplayer chat, dynamic UI & live side-by-side surfaces, Boat subscription-first harnesses, T3 Code coexistence, and Cozy Commons portability).
+Read [the product vision and architecture](docs/vision-and-architecture.md) for the long-term roadmap.
 
 ## Architecture at a glance
 
-- **Control plane (`server/`):** Node 24 TypeScript HTTP server serving both the API and the built PWA from one origin. Owns channels, messages, durable runs, lineage, target resolution, reconciliation, and future schedules/Web Push (everything that must stay online while Boat VMs sleep).
-- **Harness runtime (`server/boat.ts`):** Narrow adapter dispatching whole turns to Boat sandboxes (`main-personal-agent`, `main-dev`, or ephemeral child boxes) via Boat's native multi-harness runner (`codex`, `claude`, `pi`, `opencode`, `antigravity`). Uses a deterministic fake harness by default in local dev/tests.
-- **Web surface (`web/`):** Desktop- and mobile-friendly React 19 + Vite PWA using `@jasonkeung/design-system`, with channel navigation, thread/run stream, structured UI block rendering, and a side-panel workspace ready for collaborative docs and whiteboards.
+- **Server (`server/`)** serves the API and built PWA from one origin. It stores channels, messages, targets, runs, and run events in PostgreSQL or a local JSON file.
+- **Harness runtime (`server/boat.ts`)** dispatches prompts and tracks their runs on configured Boat sandboxes. Local development uses a deterministic fake harness by default.
+- **Web app (`web/`)** provides channel and target navigation, a message thread with a composer, and a Runs inspector. On mobile, use Home, Chat, and Runs in the bottom bar. On desktop, the sidebar and Runs panel can be collapsed independently.
 
 ## Quick start (local dev)
 
@@ -19,7 +19,7 @@ npm ci
 npm run dev -w @jasonkeung/personal-agent
 ```
 
-Open http://localhost:5174. Vite proxies the API to the Node server on port 3030. Pick a channel and send a prompt to try the local harness. Channel documents, instructions, memory notes, runs, and messages persist under `projects/personal-agent/.data/` when using the workspace scripts.
+Open http://localhost:5174. Vite proxies the API to the Node server on port 3030. Pick a channel and send a prompt to try the local harness. Channels, messages, targets, runs, and run events persist under `projects/personal-agent/.data/` when using the workspace scripts.
 
 Set `DATABASE_URL` to use PostgreSQL. The server applies pending migrations at startup. To run migrations separately, use `DATABASE_URL=… npm run migrate -w @jasonkeung/personal-agent`. With the JSON store, run one server per data directory.
 

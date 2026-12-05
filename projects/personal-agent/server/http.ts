@@ -2,7 +2,7 @@ import { createHash, timingSafeEqual } from 'node:crypto';
 import { once } from 'node:events';
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import { setTimeout } from 'node:timers/promises';
-import { isActive, type Data, type Scope, type SurfaceType } from '../shared/domain.js';
+import { isActive, type Data, type Scope } from '../shared/domain.js';
 import { HttpError, type RunService } from './runs.js';
 import { localOwner } from './store.js';
 import type { Workspace } from './workspace.js';
@@ -72,21 +72,6 @@ function integer(value: unknown, key: string) {
   return value;
 }
 
-function channelFields(data: Data) {
-  const surfaceType = data.surfaceType;
-  if (surfaceType !== undefined && surfaceType !== 'none' && surfaceType !== 'doc' && surfaceType !== 'whiteboard') {
-    throw new HttpError(400, 'Invalid surfaceType.');
-  }
-  const fields = {
-    name: textField(data, 'name', { max: 100 }),
-    description: textField(data, 'description', { allowEmpty: true }),
-    instructions: textField(data, 'instructions', { allowEmpty: true }),
-    surfaceType: surfaceType as SurfaceType | undefined,
-    surfaceState: data.surfaceState === undefined ? undefined : object(data.surfaceState),
-  };
-  return Object.fromEntries(Object.entries(fields).filter(([, value]) => value !== undefined)) as Partial<typeof fields>;
-}
-
 async function streamEvents(
   response: ServerResponse, runs: RunService, scope: Scope, id: string, after: number,
 ) {
@@ -147,14 +132,11 @@ export function createApi(auth: AuthProvider, workspace: Workspace, runs: RunSer
         if (collection && method === 'POST') {
           const data = await body(request);
           const name = required(data, 'name', 100);
-          const slug = textField(data, 'slug', { max: 100 }) ?? name.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '');
-          if (!/^[a-z0-9]+(?:-[a-z0-9]+)*$/.test(slug)) throw new HttpError(400, 'Enter a lowercase channel slug.');
+          const slug = name.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '');
+          if (!slug) throw new HttpError(400, 'Channel name must contain a letter or number (a-z, 0-9).');
           return json(response, await workspace.createChannel(scope, slug, {
-            description: '', instructions: '', surfaceType: 'none', surfaceState: {}, ...channelFields(data), name,
+            name, description: textField(data, 'description', { allowEmpty: true }) ?? '',
           }), 201);
-        }
-        if (item && method === 'PATCH') {
-          return json(response, await workspace.updateChannel(scope, id, channelFields(await body(request))));
         }
         if (subresource && action === 'messages' && method === 'GET') {
           return json(response, await workspace.messages(scope, id));
@@ -196,26 +178,6 @@ export function createApi(auth: AuthProvider, workspace: Workspace, runs: RunSer
           const after = integer(Number(url.searchParams.get('after') ?? (streaming ? request.headers['last-event-id'] : undefined) ?? 0), 'event cursor');
           if (streaming) return streamEvents(response, runs, scope, id, after);
           return json(response, (await runs.events(scope, id, after)).events);
-        }
-        break;
-      case 'notes':
-        if (collection && method === 'GET') {
-          return json(response, await workspace.notes(scope, url.searchParams.get('channelId') ?? undefined));
-        }
-        if (collection && method === 'POST') {
-          const data = await body(request);
-          return json(response, await workspace.createNote(scope, {
-            title: required(data, 'title', 200), body: textField(data, 'body', { allowEmpty: true }) ?? '',
-            channelId: textField(data, 'channelId', { max: 100 }),
-          }), 201);
-        }
-        if (item && method === 'PATCH') {
-          const data = await body(request);
-          const title = textField(data, 'title', { max: 200 });
-          const content = textField(data, 'body', { allowEmpty: true });
-          const version = data.version === undefined ? undefined : integer(data.version, 'version');
-          const fields = { ...(title === undefined ? {} : { title }), ...(content === undefined ? {} : { body: content }) };
-          return json(response, await workspace.updateNote(scope, id, fields, version));
         }
         break;
     }

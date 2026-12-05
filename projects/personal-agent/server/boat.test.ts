@@ -9,7 +9,6 @@ import type { Target } from '../shared/domain.js';
 import { BoatHarnessAdapter, FakeHarnessAdapter, type HarnessInput } from './boat.js';
 import { RunService } from './runs.js';
 import { appendEvent, FileStore, localOwner } from './store.js';
-import { Workspace } from './workspace.js';
 
 type Call = { method: string; url: URL; body?: Record<string, unknown>; authorization?: string };
 type Reply = { status?: number; body?: unknown };
@@ -22,8 +21,7 @@ const target: Target = {
 };
 const path = `/api/v1/sandboxes/${handle.sandboxId}`;
 const input: HarnessInput = {
-  prompt: 'Summarize the tests.', instructions: 'Be concise.',
-  document: 'Live draft', notes: [{ title: 'Format', body: 'Use bullets' }, { title: 'Empty', body: ' ' }],
+  prompt: 'Summarize the tests.',
   correlationToken: 'lookup-token',
 };
 const event = (type: string, taskId: string | null, data: object, id?: string) =>
@@ -87,18 +85,18 @@ it('surfaces sandbox failures and bounds readiness polling', async () => {
     .rejects.toThrow('Timed out waiting for Boat sandbox');
 });
 
-it('starts or continues a conversation with model defaults and channel context', async () => {
+it('starts or continues a conversation with model defaults and a correlated prompt', async () => {
   const { env, calls } = await mockBoat(() => ({
     status: 202, body: { promptId: handle.promptId, conversationId: handle.conversationId, promptRun: { done: false } },
   }));
   const adapter = new BoatHarnessAdapter({ ...env, BOAT_DEFAULT_MODEL: 'default-model', BOAT_DEFAULT_REASONING_EFFORT: 'high' });
   await expect(adapter.submit({ ...target, config: { model: 'target-model' } }, input)).resolves.toEqual(handle);
   await adapter.submit(target, { ...input, conversationId: handle.conversationId });
-  await new BoatHarnessAdapter(env).submit(target, { ...input, notes: [], instructions: '', document: '' });
+  await new BoatHarnessAdapter(env).submit(target, input);
   expect(calls.map(call => call.url.pathname)).toEqual(Array(3).fill(`${path}/prompt`));
   expect(calls[0].body).toEqual({
     provider: 'codex', model: 'target-model', reasoningEffort: 'high', new: true,
-    prompt: 'Channel instructions\nBe concise.\n\nChannel document\nLive draft\n\nWorkspace and channel notes\n- Format: Use bullets\n\n[pa-run:lookup-token]\n\nSummarize the tests.',
+    prompt: '[pa-run:lookup-token]\n\nSummarize the tests.',
   });
   expect(calls[1].body).toMatchObject({ model: 'default-model', conversationId: handle.conversationId });
   expect(calls[1].body).not.toHaveProperty('new');
@@ -193,10 +191,6 @@ it('restores a dispatch after restart and uses the completed conversation for sc
   const open = () => FileStore.open(directory, 'boat', { [target.id]: handle.sandboxId }, env);
   const adapters = () => ({ boat: new BoatHarnessAdapter(env), fake: new FakeHarnessAdapter() });
   const store = await open();
-  const workspace = new Workspace(store);
-  await workspace.updateChannel(localOwner, 'inbox', { instructions: 'Channel instructions to use', surfaceState: { text: 'Live document' } });
-  await workspace.createNote(localOwner, { title: 'Workspace', body: 'Global context' });
-  await workspace.createNote(localOwner, { channelId: 'research', title: 'Other channel', body: 'Unrelated context' });
   const runs = new RunService(store, adapters());
   const stalled = await runs.submitRun(localOwner, { channelId: 'inbox', input: 'Pre-crash submission' });
   crashedToken = stalled.correlationToken;
@@ -227,10 +221,10 @@ it('restores a dispatch after restart and uses the completed conversation for sc
     await restarted.processRun(run);
   }
   const submissions = calls.filter(call => call.url.pathname.endsWith('/prompt'));
-  expect(submissions[0].body).toMatchObject({ conversationId: handle.conversationId });
-  expect(submissions[0].body?.prompt).toContain('Live document');
-  expect(submissions[0].body?.prompt).toContain('Global context');
-  expect(submissions[0].body?.prompt).not.toContain('Unrelated context');
+  expect(submissions[0].body).toMatchObject({
+    conversationId: handle.conversationId,
+    prompt: `[pa-run:${followup.correlationToken}]\n\nFollow up`,
+  });
   expect(submissions.slice(1).map(call => call.body?.new)).toEqual([true, true]);
 
   const changedSandbox = new RunService(await FileStore.open(directory, 'boat', { [target.id]: 'other-box' }, env), adapters());

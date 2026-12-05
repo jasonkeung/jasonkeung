@@ -1,5 +1,4 @@
 export type Scope = { ownerId: string; workspaceId: string };
-export type SurfaceType = 'none' | 'doc' | 'whiteboard';
 export type Data = Record<string, unknown>;
 
 export interface Channel extends Scope {
@@ -7,9 +6,6 @@ export interface Channel extends Scope {
   slug: string;
   name: string;
   description: string;
-  instructions: string;
-  surfaceType: SurfaceType;
-  surfaceState: Data;
   createdAt: string;
   updatedAt: string;
 }
@@ -83,15 +79,6 @@ export interface RunEvent {
   kind: string;
   payload: Data;
   createdAt: string;
-}
-
-export interface Note extends Scope {
-  id: string;
-  channelId?: string;
-  title: string;
-  body: string;
-  version: number;
-  updatedAt: string;
 }
 
 export const isActive = (run: Run) =>
