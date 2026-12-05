@@ -4,13 +4,13 @@ import { join } from 'node:path';
 import { isDeepStrictEqual } from 'node:util';
 import pg, { type PoolClient } from 'pg';
 import { migrate } from './migrate.mjs';
-import type { Channel, Data, Message, Run, RunEvent, Scope, Target } from '../shared/domain.js';
-export type { Channel, Message, Run, RunEvent, Target } from '../shared/domain.js';
+import type { Agent, Channel, Data, Message, Run, RunEvent, Scope } from '../shared/domain.js';
+export type { Agent, Channel, Message, Run, RunEvent } from '../shared/domain.js';
 
 export interface State {
   channels: Channel[];
   messages: Message[];
-  targets: Target[];
+  targets: StoredAgent[];
   runs: Run[];
   events: RunEvent[];
 }
@@ -19,7 +19,7 @@ export interface Store {
   readonly kind: string;
   close?(): Promise<void>;
   read<T>(select: (state: Readonly<State>) => T): Promise<T>;
-  transact<T>(change: (state: State) => T): Promise<T>;
+  transact<T>(change: (state: State) => T | Promise<T>): Promise<T>;
 }
 
 export const localOwner: Scope = { workspaceId: 'local', ownerId: 'owner' };
@@ -35,13 +35,29 @@ export function appendEvent(state: State, run: Run, kind: string, payload: Data 
   });
 }
 
-type Harness = Target['adapter'];
+export type StoredAgent = Agent & { seedOverrides?: { name?: true; description?: true; enabled?: boolean } };
+type Harness = Agent['adapter'];
 type SandboxIds = Record<string, string | undefined>;
+
+const legacyNames: Record<string, string> = {
+  'fake-local': 'Fake local',
+  'main-personal-agent': 'Personal agent',
+  'main-dev': 'Development',
+};
+const legacyDescriptions: Record<string, string> = {
+  'main-personal-agent': 'Personal Boat sandbox',
+  'main-dev': 'Development Boat sandbox',
+};
+
+export const isSeedAgent = (id: string) => Object.hasOwn(legacyNames, id);
+
+export const visibleAgent = (agent: Agent, scope: Scope, mode: Harness) =>
+  agent.workspaceId === scope.workspaceId && (mode !== 'boat' || agent.id !== 'fake-local');
 
 function seed(harness: Harness, sandboxIds: SandboxIds, env: NodeJS.ProcessEnv): State {
   const createdAt = now();
   const timestamps = { createdAt, updatedAt: createdAt };
-  const boatTarget = (id: string, name: string, description: string, provider?: string): Target => {
+  const defaultAgent = (id: string, name: string, description: string, provider?: string): Agent => {
     const sandboxId = harness === 'boat' ? sandboxIds[id] : undefined;
     const config: Data = {};
     if (env.BOAT_DEFAULT_MODEL) config.model = env.BOAT_DEFAULT_MODEL;
@@ -61,11 +77,11 @@ function seed(harness: Harness, sandboxIds: SandboxIds, env: NodeJS.ProcessEnv):
     })),
     targets: [
       {
-        ...timestamps, id: 'fake-local', name: 'Fake local', description: 'Deterministic local harness',
-        harness: 'fake', adapter: 'fake', workspaceId: localOwner.workspaceId, maxDepth: 2, enabled: true, config: {},
+        ...timestamps, id: 'fake-local', name: 'Local Agent', description: 'Deterministic local harness',
+        harness: 'fake', adapter: 'fake', workspaceId: localOwner.workspaceId, maxDepth: 2, enabled: harness === 'fake', config: {},
       },
-      boatTarget('main-personal-agent', 'Personal agent', 'Personal Boat sandbox', env.BOAT_PERSONAL_HARNESS),
-      boatTarget('main-dev', 'Development', 'Development Boat sandbox', env.BOAT_DEV_HARNESS),
+      defaultAgent('main-personal-agent', 'Main', 'Primary workspace agent', env.BOAT_PERSONAL_HARNESS),
+      defaultAgent('main-dev', 'Main Dev', 'Additional workspace agent', env.BOAT_DEV_HARNESS),
     ],
     messages: [], runs: [], events: [],
   };
@@ -79,24 +95,24 @@ function seedDefaults(state: State, harness: Harness, sandboxIds: SandboxIds, en
     }
   }
   for (const configured of defaults.targets) {
-    const target = state.targets.find(item => item.id === configured.id);
-    if (!target) {
+    const agent = state.targets.find(item => item.id === configured.id);
+    if (!agent) {
       state.targets.push(configured);
       continue;
     }
-    const next = {
-      ...target, adapter: configured.adapter, harness: configured.harness, enabled: configured.enabled,
-      config: { ...target.config },
-    };
-    delete next.sandboxId;
-    if (configured.sandboxId) next.sandboxId = configured.sandboxId;
-    if (next.id !== 'fake-local') {
-      delete next.config.model;
-      delete next.config.reasoningEffort;
-      Object.assign(next.config, configured.config);
+    const next = { ...agent, adapter: configured.adapter };
+    if (!agent.seedOverrides?.name && agent.name === legacyNames[agent.id] &&
+        !state.targets.some(item => item.workspaceId === agent.workspaceId && item.name.toLowerCase() === configured.name.toLowerCase())) {
+      next.name = configured.name;
     }
-    if (!isDeepStrictEqual(target, next)) Object.assign(target, next, { updatedAt: configured.updatedAt });
-    if (!next.sandboxId) delete target.sandboxId;
+    if (!agent.seedOverrides?.description && agent.description === legacyDescriptions[agent.id]) {
+      next.description = configured.description;
+    }
+    if (configured.sandboxId) next.sandboxId = configured.sandboxId;
+    next.enabled = agent.id === 'fake-local' && harness === 'boat'
+      ? false
+      : agent.seedOverrides?.enabled ?? (harness === 'fake' || Boolean(env.BOAT_API_KEY && next.sandboxId));
+    if (!isDeepStrictEqual(agent, next)) Object.assign(agent, next, { updatedAt: configured.updatedAt });
   }
 }
 
@@ -139,10 +155,10 @@ export class FileStore implements Store {
     return select(structuredClone(this.state));
   }
 
-  transact<T>(change: (state: State) => T): Promise<T> {
+  transact<T>(change: (state: State) => T | Promise<T>): Promise<T> {
     const operation = this.pending.then(async () => {
       const next = structuredClone(this.state);
-      const result = structuredClone(change(next));
+      const result = structuredClone(await change(next));
       await this.persist(next);
       this.state = next;
       return result;
@@ -166,7 +182,7 @@ const tables = [
   { key: 'channels', name: 'channels', order: 'created_at, id',
     columns: 'id workspace_id owner_id slug name description created_at updated_at' },
   { key: 'targets', name: 'targets', order: 'created_at, id',
-    columns: 'id workspace_id name description adapter harness sandbox_id credential_profile max_depth enabled config created_at updated_at' },
+    columns: 'id workspace_id name description adapter harness sandbox_id credential_profile max_depth enabled config created_at updated_at seed_overrides' },
   { key: 'runs', name: 'runs', order: 'created_at, id',
     columns: 'id workspace_id owner_id channel_id parent_run_id depth idempotency_key new_conversation correlation_token target_id adapter harness status input output error remote_run remote_cursor created_at updated_at completed_at' },
   { key: 'messages', name: 'messages', order: "created_at, (author_type = 'agent'), id",
@@ -266,12 +282,12 @@ export class PostgresStore implements Store {
     return this.transaction('BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY', async client => select(await loadState(client)));
   }
 
-  transact<T>(change: (state: State) => T): Promise<T> {
+  transact<T>(change: (state: State) => T | Promise<T>): Promise<T> {
     return this.transaction('BEGIN ISOLATION LEVEL READ COMMITTED', async client => {
       await client.query('SELECT pg_advisory_xact_lock(48723002)');
       const previous = await loadState(client);
       const next = structuredClone(previous);
-      const value = structuredClone(change(next));
+      const value = structuredClone(await change(next));
       await saveChanges(client, previous, next);
       return value;
     });

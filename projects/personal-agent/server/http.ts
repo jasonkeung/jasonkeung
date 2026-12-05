@@ -2,7 +2,7 @@ import { createHash, timingSafeEqual } from 'node:crypto';
 import { once } from 'node:events';
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import { setTimeout } from 'node:timers/promises';
-import { isActive, type Data, type Scope } from '../shared/domain.js';
+import { agentHarnesses, isActive, machineTypes, type AgentUpdate, type Data, type Scope } from '../shared/domain.js';
 import { HttpError, type RunService } from './runs.js';
 import { localOwner } from './store.js';
 import type { Workspace } from './workspace.js';
@@ -63,6 +63,38 @@ function required(data: Data, key: string, max?: number) {
   const value = textField(data, key, { max });
   if (value === undefined) throw new HttpError(400, `${key} is required.`);
   return value;
+}
+
+function choice<T extends string>(data: Data, key: string, values: readonly T[]): T | undefined {
+  if (data[key] === undefined) return undefined;
+  const value = values.find(option => option === data[key]);
+  if (value === undefined) throw new HttpError(400, `Invalid ${key}.`);
+  return value;
+}
+
+function agentPatch(data: Data): AgentUpdate {
+  const patch: AgentUpdate = {};
+  const name = textField(data, 'name', { max: 100 });
+  const description = textField(data, 'description', { allowEmpty: true });
+  const harness = choice(data, 'harness', agentHarnesses);
+  const sandboxId = textField(data, 'sandboxId', { max: 200 });
+  if (name !== undefined) patch.name = name;
+  if (description !== undefined) patch.description = description;
+  if (harness !== undefined) patch.harness = harness;
+  if (sandboxId !== undefined) patch.sandboxId = sandboxId;
+  if (data.enabled !== undefined) {
+    if (typeof data.enabled !== 'boolean') throw new HttpError(400, 'enabled must be a boolean.');
+    patch.enabled = data.enabled;
+  }
+  if (data.config !== undefined) {
+    const config = object(data.config);
+    patch.config = {};
+    for (const key of ['model', 'reasoningEffort'] as const) {
+      if (config[key] === undefined) continue;
+      patch.config[key] = config[key] === null ? null : textField(config, key, { max: 200 });
+    }
+  }
+  return patch;
 }
 
 function integer(value: unknown, key: string) {
@@ -143,7 +175,27 @@ export function createApi(auth: AuthProvider, workspace: Workspace, runs: RunSer
         }
         break;
       case 'targets':
-        if (collection && method === 'GET') return json(response, await workspace.targets(scope));
+      case 'agents':
+        if (collection && method === 'GET') {
+          response.setHeader('X-Agent-Mode', workspace.mode);
+          return json(response, await workspace.agents(scope));
+        }
+        if (resource === 'targets') break;
+        if (collection && method === 'POST') {
+          const data = await body(request);
+          return json(response, await workspace.createAgent(scope, {
+            name: required(data, 'name', 100),
+            harness: choice(data, 'harness', agentHarnesses),
+            description: textField(data, 'description', { allowEmpty: true }),
+            model: textField(data, 'model', { allowEmpty: true, max: 200 })?.trim(),
+            sandboxMode: choice(data, 'sandboxMode', ['new', 'existing'] as const),
+            sandboxId: textField(data, 'sandboxId', { max: 200 }),
+            machineType: choice(data, 'machineType', machineTypes),
+          }), 201);
+        }
+        if (item && method === 'PATCH') {
+          return json(response, await workspace.updateAgent(scope, id, agentPatch(await body(request))));
+        }
         break;
       case 'runs':
         if (collection && method === 'GET') {
@@ -161,7 +213,7 @@ export function createApi(auth: AuthProvider, workspace: Workspace, runs: RunSer
           return json(response, await runs.submitRun(scope, {
             newConversation: data.newConversation === true ? true : undefined,
             channelId: required(data, 'channelId', 100), input: required(data, 'input'),
-            targetId: textField(data, 'targetId', { max: 100 }),
+            agentId: textField(data, 'agentId', { max: 100 }) ?? textField(data, 'targetId', { max: 100 }),
             parentRunId: textField(data, 'parentRunId', { max: 100 }),
             idempotencyKey: textField(data, 'idempotencyKey', { max: 200 }),
           }), 202);

@@ -1,11 +1,19 @@
 // @vitest-environment jsdom
 import '@testing-library/jest-dom/vitest';
-import { cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
-import { afterEach, expect, it, vi } from 'vitest';
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
+import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import { StrictMode } from 'react';
 import { App } from './App.js';
 
 const getAnimations = Object.getOwnPropertyDescriptor(Element.prototype, 'getAnimations');
+let reactMessages: unknown[][];
+
+beforeEach(() => {
+  Object.defineProperty(Element.prototype, 'getAnimations', { configurable: true, value: () => [] });
+  reactMessages = [];
+  vi.spyOn(console, 'error').mockImplementation((...args) => reactMessages.push(args));
+  vi.spyOn(console, 'warn').mockImplementation((...args) => reactMessages.push(args));
+});
 
 afterEach(() => {
   cleanup();
@@ -14,6 +22,63 @@ afterEach(() => {
   vi.unstubAllGlobals();
   if (getAnimations) Object.defineProperty(Element.prototype, 'getAnimations', getAnimations);
   else Reflect.deleteProperty(Element.prototype, 'getAnimations');
+  vi.restoreAllMocks();
+  expect(reactMessages).toEqual([]);
+});
+
+it('creates and edits an agent, selects it, and sends a prompt to it', async () => {
+  const agents = [
+    { id: 'main-personal-agent', name: 'Main', enabled: true, harness: 'codex', adapter: 'fake', config: {}, description: '' },
+  ];
+  let finishCreation!: (response: Response) => void;
+  const creation = new Promise<Response>(resolve => { finishCreation = resolve; });
+  const fetcher = vi.fn(async (path: string, options?: RequestInit) => {
+    if (path === '/api/channels') return Response.json([{ id: 'inbox', slug: 'inbox', name: 'Inbox' }]);
+    if (path === '/api/agents' && options?.method === 'POST') return creation;
+    if (path === '/api/agents/scout' && options?.method === 'PATCH') {
+      Object.assign(agents[1], JSON.parse(String(options.body)));
+      return Response.json(agents[1]);
+    }
+    if (path === '/api/agents') return Response.json(agents);
+    if (path === '/api/runs' && options?.method === 'POST') return Response.json({ id: 'run' }, { status: 202 });
+    return Response.json([]);
+  });
+  vi.stubGlobal('fetch', fetcher);
+  render(<StrictMode><App /></StrictMode>);
+  expect(await screen.findByRole('combobox', { name: 'Agent' })).toHaveTextContent('Main · codex');
+  expect(screen.getByRole('heading', { name: 'Agents' })).toBeVisible();
+  fireEvent.click(screen.getByRole('button', { name: 'New agent' }));
+  const form = within(screen.getByRole('form', { name: 'New agent' }));
+  fireEvent.change(form.getByRole('textbox', { name: 'Agent name' }), { target: { value: 'Scout' } });
+  fireEvent.click(form.getByRole('button', { name: 'Create agent' }));
+  expect(form.getByRole('button', { name: 'Creating agent…' })).toBeDisabled();
+  const [create] = fetcher.mock.calls.filter(([path, options]) => path === '/api/agents' && options?.method === 'POST');
+  expect(JSON.parse(String(create[1]?.body))).toEqual({ name: 'Scout', harness: 'codex' });
+
+  agents.push({ ...agents[0], id: 'scout', name: 'Scout' });
+  await act(async () => finishCreation(Response.json(agents[1], { status: 201 })));
+  expect(await screen.findByRole('button', { name: 'Scout' })).toHaveAttribute('aria-pressed', 'true');
+  fireEvent.click(screen.getByRole('button', { name: 'Edit Scout' }));
+  const editor = within(screen.getByRole('form', { name: 'Edit agent' }));
+  fireEvent.change(editor.getByRole('textbox', { name: 'Agent name' }), { target: { value: 'Research Scout' } });
+  fireEvent.click(editor.getByRole('button', { name: 'Save agent' }));
+  const scout = await screen.findByRole('button', { name: 'Research Scout' });
+  fireEvent.click(screen.getByRole('button', { name: 'Main' }));
+  fireEvent.click(scout);
+  expect(screen.getByRole('combobox', { name: 'Agent' })).toHaveTextContent('Research Scout · codex');
+  fireEvent.input(screen.getByRole('textbox', { name: 'Message Inbox' }), { target: { value: 'Find the sources' } });
+  fireEvent.click(screen.getByRole('button', { name: 'Send prompt' }));
+  await waitFor(() => {
+    const submission = fetcher.mock.calls.find(([path, options]) => path === '/api/runs' && options?.method === 'POST');
+    expect(JSON.parse(String(submission?.[1]?.body))).toMatchObject({ agentId: 'scout', input: 'Find the sources' });
+  });
+  await waitFor(() => expect(screen.getByRole('textbox', { name: 'Message Inbox' })).toHaveValue(''));
+  fireEvent.click(screen.getByRole('button', { name: 'Edit Research Scout' }));
+  const disableForm = within(screen.getByRole('form', { name: 'Edit agent' }));
+  fireEvent.click(disableForm.getByRole('checkbox', { name: 'Enabled' }));
+  fireEvent.click(disableForm.getByRole('button', { name: 'Save agent' }));
+  await waitFor(() => expect(scout).toBeDisabled());
+  expect(screen.getByRole('combobox', { name: 'Agent' })).toHaveTextContent('Main · codex');
 });
 
 it('loads channels and submits a prompt through the named controls', async () => {
@@ -25,8 +90,8 @@ it('loads channels and submits a prompt through the named controls', async () =>
   let sent: Record<string, unknown> | undefined;
   const fetcher = vi.fn(async (path: string, options?: RequestInit) => {
     if (path === '/api/channels') return Response.json(channels);
-    if (path === '/api/targets') return Response.json([
-      { id: 'main-personal-agent', name: 'Personal agent', enabled: true, harness: 'codex', adapter: 'fake' },
+    if (path === '/api/agents') return Response.json([
+      { id: 'main-personal-agent', name: 'Main', enabled: true, harness: 'codex', adapter: 'fake' },
     ]);
     if (path === '/api/runs' && options?.method === 'POST') {
       sent = JSON.parse(String(options.body));
@@ -35,7 +100,7 @@ it('loads channels and submits a prompt through the named controls', async () =>
     if (path === '/api/channels/research/messages' && sent) {
       return Response.json([
         { ...timestamps, id: 'prompt', runId: 'run', authorType: 'user', authorName: 'You', content: sent.input, uiBlocks: [] },
-        { ...timestamps, id: 'answer', runId: 'run', authorType: 'agent', authorName: 'Personal agent', content: '**Local run complete**',
+        { ...timestamps, id: 'answer', runId: 'run', authorType: 'agent', authorName: 'Main', content: '**Local run complete**',
           uiBlocks: [{ type: 'checklist', title: 'Run summary', items: [{ label: 'Prompt received', done: true }] }] },
       ]);
     }
@@ -56,7 +121,7 @@ it('loads channels and submits a prompt through the named controls', async () =>
   fireEvent.input(composer, { target: { value: 'Compare the sources' } });
   fireEvent.click(button);
   await waitFor(() => expect(sent).toMatchObject({
-    channelId: 'research', targetId: 'main-personal-agent', input: 'Compare the sources',
+    channelId: 'research', agentId: 'main-personal-agent', input: 'Compare the sources',
     idempotencyKey: expect.any(String), newConversation: true,
   }));
   expect(await screen.findByText('Local run complete')).toBeVisible();
@@ -106,7 +171,6 @@ it('navigates Home, Chat and Runs on mobile and sends with composer options', as
     media, matches: media === '(width < 768px)', addEventListener: vi.fn(), removeEventListener: vi.fn(),
   }));
   vi.stubGlobal('CSS', { ...CSS, supports: (property: string, value: string) => property === 'field-sizing' && value === 'content' });
-  Object.defineProperty(Element.prototype, 'getAnimations', { configurable: true, value: () => [] });
   vi.stubGlobal('ResizeObserver', class {
     observe() {}
     unobserve() {}
@@ -116,8 +180,8 @@ it('navigates Home, Chat and Runs on mobile and sends with composer options', as
     { id: 'research', name: 'Research', slug: 'research', description: 'Collect findings.' },
     { id: 'inbox', name: 'Inbox', slug: 'inbox', description: 'A place to start anything.' },
   ];
-  const targets = [
-    { id: 'main-personal-agent', name: 'Personal agent', enabled: true, harness: 'codex', adapter: 'fake' },
+  const agents = [
+    { id: 'main-personal-agent', name: 'Main', enabled: true, harness: 'codex', adapter: 'boat' },
     { id: 'writer', name: 'Writer', enabled: true, harness: 'claude', adapter: 'boat' },
     { id: 'offline', name: 'Offline', enabled: false, harness: 'codex', adapter: 'boat' },
   ];
@@ -138,7 +202,13 @@ it('navigates Home, Chat and Runs on mobile and sends with composer options', as
       return Response.json(channel, { status: 201 });
     }
     if (path === '/api/channels') return Response.json(channels);
-    if (path === '/api/targets') return Response.json(targets);
+    if (path === '/api/agents' && options?.method === 'POST') {
+      const { name, harness, sandboxId } = JSON.parse(String(options.body));
+      const agent = { id: 'scout', name, harness, sandboxId, enabled: true, adapter: 'boat' };
+      agents.push(agent);
+      return Response.json(agent, { status: 201 });
+    }
+    if (path === '/api/agents') return Response.json(agents, { headers: { 'X-Agent-Mode': 'boat' } });
     if (path === '/api/runs' && options?.method === 'POST') {
       sent = JSON.parse(String(options.body));
       return Response.json({ id: 'run' }, { status: 202 });
@@ -157,6 +227,7 @@ it('navigates Home, Chat and Runs on mobile and sends with composer options', as
   render(<><style>{'[popover][data-open] { display: block !important }'}</style><App /></>);
 
   expect(await screen.findByRole('textbox', { name: 'Message Inbox' })).toHaveAttribute('rows', '1');
+  expect(screen.getByText('Main · codex', { selector: 'header p' })).toBeVisible();
   const tabs = screen.getByRole('navigation', { name: 'Workspace views' });
   const tab = (name: string) => within(tabs).getByRole('button', { name });
   expect(within(tabs).getAllByRole('button')).toHaveLength(3);
@@ -164,8 +235,26 @@ it('navigates Home, Chat and Runs on mobile and sends with composer options', as
   fireEvent.click(tab('Home'));
   const home = screen.getByRole('navigation', { name: 'Workspace navigation' });
   expect(tab('Home')).toHaveAttribute('aria-current', 'page');
+  expect(within(home).getByRole('heading', { name: 'Agents' })).toBeVisible();
+  fireEvent.click(within(home).getByRole('button', { name: 'New agent' }));
+  const form = within(screen.getByRole('form', { name: 'New agent' }));
+  const sandbox = form.getByRole('combobox', { name: 'Sandbox' });
+  expect(sandbox).toHaveTextContent('Create new Boat box');
+  expect(form.queryByRole('textbox', { name: 'Boat box ID' })).not.toBeInTheDocument();
+  fireEvent.keyDown(sandbox, { key: 'ArrowDown' });
+  fireEvent.click(await screen.findByRole('option', { name: 'Use existing box ID' }));
+  fireEvent.change(form.getByRole('textbox', { name: 'Boat box ID' }), { target: { value: 'bx_scout' } });
+  fireEvent.change(form.getByRole('textbox', { name: 'Agent name' }), { target: { value: 'Scout' } });
+  fireEvent.click(form.getByRole('button', { name: 'Create agent' }));
+  const scout = await within(home).findByRole('button', { name: 'Scout' });
+  expect(scout).toHaveAccessibleDescription('codex · bx_scout');
+  expect(scout).toHaveAttribute('aria-pressed', 'true');
+  const [, attachRequest] = fetcher.mock.calls.find(([path, options]) => path === '/api/agents' && options?.method === 'POST')!;
+  expect(JSON.parse(String(attachRequest?.body))).toEqual({
+    name: 'Scout', harness: 'codex', sandboxMode: 'existing', sandboxId: 'bx_scout',
+  });
   expect(within(home).getByRole('button', { name: 'Inbox' })).toHaveAccessibleDescription('A place to start anything.');
-  expect(within(home).getByRole('button', { name: /Offline/ })).toBeDisabled();
+  expect(within(home).getByRole('button', { name: 'Offline' })).toBeDisabled();
   fireEvent.click(within(home).getByRole('button', { name: 'Research' }));
   await screen.findByRole('textbox', { name: 'Message Research' });
 
@@ -176,6 +265,7 @@ it('navigates Home, Chat and Runs on mobile and sends with composer options', as
   const selector = panel.getByRole('combobox', { name: 'Inspect run' });
   expect(selector).toHaveTextContent('Compare findings');
   expect(panel.getByText('completed')).toBeVisible();
+  expect(panel.getByText('Agent', { selector: 'dt' })).toBeVisible();
   expect(panel.getByText('Writer')).toBeVisible();
   expect(panel.getByText('claude')).toBeVisible();
   expect(panel.getByText('1')).toBeVisible();
@@ -214,6 +304,8 @@ it('navigates Home, Chat and Runs on mobile and sends with composer options', as
   fireEvent.click(options);
   let sheet = await screen.findByRole('dialog', { name: 'Composer options' });
   expect(sheet).toHaveAttribute('data-presentation', 'sheet');
+  expect(within(sheet).getByRole('heading', { name: 'Agent' })).toBeVisible();
+  expect(within(sheet).queryByRole('button', { name: /Offline/ })).not.toBeInTheDocument();
   const writer = within(sheet).getByRole('button', { name: /Writer/ });
   fireEvent.click(writer);
   expect(writer).toHaveAttribute('aria-pressed', 'true');
@@ -236,7 +328,7 @@ it('navigates Home, Chat and Runs on mobile and sends with composer options', as
   expect(sent).toBeUndefined();
   fireEvent.click(screen.getByRole('button', { name: 'Send prompt' }));
   await waitFor(() => expect(sent).toMatchObject({
-    channelId: 'project', targetId: 'writer', input: 'Draft a plan', newConversation: true,
+    channelId: 'project', agentId: 'writer', input: 'Draft a plan', newConversation: true,
   }));
   await waitFor(() => expect(screen.queryByRole('button', { name: 'Remove new conversation' })).not.toBeInTheDocument());
 });

@@ -1,6 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import { setTimeout as delay } from 'node:timers/promises';
-import type { Data, RemoteRunHandle, Run, RunEvent, Target, UiBlock } from '../shared/domain.js';
+import type { Agent, Data, MachineType, RemoteRunHandle, Run, RunEvent, UiBlock } from '../shared/domain.js';
 export type { RemoteRunHandle } from '../shared/domain.js';
 
 export interface AdapterEvent {
@@ -21,14 +21,17 @@ export interface HarnessStatus {
   error?: string;
 }
 
+type SandboxOptions = { name: string; type?: MachineType; ttlSeconds?: number };
+
 export interface HarnessAdapter {
-  ensureReady(target: Target): Promise<{ sandboxId: string }>;
-  submit(target: Target, input: HarnessInput): Promise<RemoteRunHandle>;
+  createSandbox?(options: SandboxOptions): Promise<{ sandboxId: string }>;
+  ensureReady(agent: Agent): Promise<{ sandboxId: string }>;
+  submit(agent: Agent, input: HarnessInput): Promise<RemoteRunHandle>;
   status(remoteRun: RemoteRunHandle): Promise<HarnessStatus>;
   events(remoteRun: RemoteRunHandle, cursor?: number): Promise<{ events: AdapterEvent[]; nextCursor: number }>;
   steer(remoteRun: RemoteRunHandle, message: string): Promise<void>;
   interrupt(remoteRun: RemoteRunHandle): Promise<void>;
-  reconcile?(target: Target, correlationToken: string): Promise<RemoteRunHandle | undefined>;
+  reconcile?(agent: Agent, correlationToken: string): Promise<RemoteRunHandle | undefined>;
 }
 
 function requireConversation(handle: RemoteRunHandle) {
@@ -64,12 +67,12 @@ export class FakeHarnessAdapter implements HarnessAdapter {
     this.prompts.delete(handle.promptId);
   }
 
-  async ensureReady(target: Target) {
-    return { sandboxId: `fake-${target.id}` };
+  async ensureReady(agent: Agent) {
+    return { sandboxId: `fake-${agent.id}` };
   }
 
-  async submit(target: Target, input: HarnessInput) {
-    const { sandboxId } = await this.ensureReady(target);
+  async submit(agent: Agent, input: HarnessInput) {
+    const { sandboxId } = await this.ensureReady(agent);
     const conversationId = input.conversationId ?? randomUUID();
     const promptId = randomUUID();
     this.prompts.set(promptId, { conversationId, input: input.prompt, startedAt: this.clock(), steering: [] });
@@ -195,8 +198,8 @@ export class BoatHarnessAdapter implements HarnessAdapter {
   }
 
   private sandbox(sandboxId?: string) {
-    if (!this.env.BOAT_API_KEY) throw new Error('BOAT_API_KEY is required for Boat targets.');
-    if (!sandboxId?.trim()) throw new Error('An explicit sandboxId is required for Boat targets.');
+    if (!this.env.BOAT_API_KEY) throw new Error('BOAT_API_KEY is required for Boat agents.');
+    if (!sandboxId?.trim()) throw new Error('An explicit sandboxId is required for Boat agents.');
     return `/sandboxes/${encodeURIComponent(sandboxId)}`;
   }
 
@@ -219,8 +222,16 @@ export class BoatHarnessAdapter implements HarnessAdapter {
     return JSON.parse(content || 'null') as T;
   }
 
-  async ensureReady(target: Target): Promise<{ sandboxId: string }> {
-    const { sandboxId } = target;
+  async createSandbox({ name, type = 'default', ttlSeconds = 3600 }: SandboxOptions) {
+    if (!this.env.BOAT_API_KEY) throw new Error('BOAT_API_KEY is required to create a Boat sandbox.');
+    const result = await this.request<{ sandbox?: { id?: string }; id?: string } | null>('/sandboxes', { name, type, ttlSeconds });
+    const sandboxId = nonEmpty(result?.sandbox?.id ?? result?.id);
+    if (!sandboxId) throw new Error('Boat returned no sandbox ID.');
+    return { sandboxId };
+  }
+
+  async ensureReady(agent: Agent): Promise<{ sandboxId: string }> {
+    const { sandboxId } = agent;
     const path = this.sandbox(sandboxId);
     const signal = AbortSignal.timeout(this.readyTimeoutMs);
     let resumed = false;
@@ -250,17 +261,17 @@ export class BoatHarnessAdapter implements HarnessAdapter {
     }
   }
 
-  async submit(target: Target, input: HarnessInput): Promise<RemoteRunHandle> {
-    const path = this.sandbox(target.sandboxId);
+  async submit(agent: Agent, input: HarnessInput): Promise<RemoteRunHandle> {
+    const path = this.sandbox(agent.sandboxId);
     const { promptId, conversationId } = await this.request<Pick<RemoteRunHandle, 'promptId' | 'conversationId'>>(`${path}/prompt`, {
-      provider: target.harness,
-      model: nonEmpty(target.config.model) ?? nonEmpty(this.env.BOAT_DEFAULT_MODEL),
-      reasoningEffort: nonEmpty(target.config.reasoningEffort) ?? nonEmpty(this.env.BOAT_DEFAULT_REASONING_EFFORT),
+      provider: agent.harness,
+      model: nonEmpty(agent.config.model) ?? nonEmpty(this.env.BOAT_DEFAULT_MODEL),
+      reasoningEffort: nonEmpty(agent.config.reasoningEffort) ?? nonEmpty(this.env.BOAT_DEFAULT_REASONING_EFFORT),
       ...(input.conversationId ? { conversationId: input.conversationId } : { new: true }),
       prompt: formatPrompt(input),
     });
     if (!promptId || !conversationId) throw new Error('Boat returned an incomplete prompt handle.');
-    return { sandboxId: target.sandboxId!, conversationId, promptId };
+    return { sandboxId: agent.sandboxId!, conversationId, promptId };
   }
 
   private async conversationEvents(remoteRun: RemoteRunHandle, namesOnly = false) {
@@ -343,8 +354,8 @@ export class BoatHarnessAdapter implements HarnessAdapter {
     await this.control(remoteRun, 'interrupt');
   }
 
-  async reconcile(target: Target, correlationToken: string): Promise<RemoteRunHandle | undefined> {
-    const { sandboxId } = target;
+  async reconcile(agent: Agent, correlationToken: string): Promise<RemoteRunHandle | undefined> {
+    const { sandboxId } = agent;
     if (!sandboxId || !this.env.BOAT_API_KEY) return;
     try {
       const { events } = await this.request<BoatEventPage>(`${this.sandbox(sandboxId)}/events?type=prompt&limit=50&sort=desc`);

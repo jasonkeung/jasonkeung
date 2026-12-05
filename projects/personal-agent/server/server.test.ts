@@ -2,9 +2,9 @@ import { once } from 'node:events';
 import { mkdtemp, readdir, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { AddressInfo } from 'node:net';
-import type { Channel, Message, Run, RunEvent } from '../shared/domain.js';
+import type { Agent, Channel, Message, Run, RunEvent } from '../shared/domain.js';
 import { BoatHarnessAdapter, FakeHarnessAdapter } from './boat.js';
 import { createApp } from './main.js';
 import { appendEvent } from './store.js';
@@ -14,10 +14,11 @@ let app: Awaited<ReturnType<typeof createApp>> | undefined;
 let base: string;
 let clock: number;
 
-async function start(env: NodeJS.ProcessEnv = {}) {
+async function start(env: NodeJS.ProcessEnv = {}, boat?: BoatHarnessAdapter) {
   const instance = await createApp({
     env: { ...env, PERSONAL_AGENT_DATA_DIR: directory },
     fake: new FakeHarnessAdapter(20, () => clock),
+    boat,
   });
   app = instance;
   instance.server.listen(0, '127.0.0.1');
@@ -64,6 +65,81 @@ afterEach(async () => {
 });
 
 describe('personal agent API and worker', () => {
+  it('lists, creates, edits, and submits prompts with agents in fake mode', async () => {
+    await start();
+    const agents = await read<Agent[]>(await request('/api/agents'));
+    expect(agents).toEqual(expect.arrayContaining([
+      expect.objectContaining({ id: 'fake-local', name: 'Local Agent', enabled: true }),
+      expect.objectContaining({ id: 'main-personal-agent', name: 'Main', adapter: 'fake', enabled: true }),
+    ]));
+    expect(await read<Agent[]>(await request('/api/targets'))).toEqual(agents);
+    await read(await request('/api/agents', 'POST', { name: ' ' }), 400);
+    await read(await request('/api/agents', 'POST', { name: 'Scout', harness: 'unknown' }), 400);
+    const created = await read<Agent>(await request('/api/agents', 'POST', { name: ' Scout ', model: 'quick' }), 201);
+    expect(created).toMatchObject({ name: 'Scout', adapter: 'fake', harness: 'codex', enabled: true, config: { model: 'quick' } });
+    expect(created.sandboxId).toBeUndefined();
+    await read(await request('/api/agents', 'POST', { name: 'scout' }), 409);
+
+    const run = await read<Run>(await submit({ agentId: created.id, targetId: 'main-personal-agent' }), 202);
+    expect(run.targetId).toBe(created.id);
+    const path = `/api/agents/${created.id}`;
+    await read(await request(path, 'PATCH', { name: 'Main' }), 409);
+    await read(await request(path, 'PATCH', { enabled: 'false' }), 400);
+    await read(await request('/api/agents/missing', 'PATCH', { name: 'Missing' }), 404);
+    const updated = await read<Agent>(await request(path, 'PATCH', {
+      name: 'Research Scout', description: 'Collects sources', harness: 'claude', enabled: false,
+      sandboxId: 'bx_test', config: { reasoningEffort: 'high' },
+    }));
+    expect(updated).toMatchObject({
+      name: 'Research Scout', description: 'Collects sources', harness: 'claude', enabled: false,
+      sandboxId: 'bx_test', config: { model: 'quick', reasoningEffort: 'high' },
+    });
+    expect(await read<Agent[]>(await request('/api/agents'))).toContainEqual(updated);
+    expect((await read<Agent>(await request(path, 'PATCH', { config: { model: null } }))).config).toEqual({ reasoningEffort: 'high' });
+    await read(await submit({ agentId: created.id }), 422);
+  });
+
+  it('provisions and attaches Boat agents while hiding the historical local agent', async () => {
+    const apiKey = { BOAT_API_KEY: 'test-key' };
+    const fetcher = vi.fn<typeof fetch>().mockResolvedValueOnce(Response.json({ sandbox: { id: 'bx_new' } }, { status: 201 }));
+    const boat = new BoatHarnessAdapter(apiKey, { fetch: fetcher });
+    const { store } = await start({
+      ...apiKey, PERSONAL_AGENT_HARNESS: 'boat', BOAT_DEV_SANDBOX_ID: 'bx_dev',
+    }, boat);
+    const list = await request('/api/agents');
+    expect(list.headers.get('X-Agent-Mode')).toBe('boat');
+    expect(await read<Agent[]>(list)).toEqual([
+      expect.objectContaining({ id: 'main-personal-agent', name: 'Main', enabled: false }),
+      expect.objectContaining({ id: 'main-dev', name: 'Main Dev', enabled: true, sandboxId: 'bx_dev' }),
+    ]);
+    expect(await store.read(state => state.targets.find(agent => agent.id === 'fake-local'))).toMatchObject({ enabled: false });
+    await read(await request('/api/agents/fake-local', 'PATCH', { enabled: true }), 404);
+    await read(await submit({ agentId: 'fake-local' }), 422);
+    expect((await read<Run>(await submit(), 202)).targetId).toBe('main-dev');
+    await read(await request('/api/agents', 'POST', { name: 'Writer', sandboxMode: 'existing' }), 400);
+    const attached = await read<Agent>(await request('/api/agents', 'POST', {
+      name: 'Writer', harness: 'claude', sandboxMode: 'existing', sandboxId: ' bx_writer ',
+    }), 201);
+    expect(attached).toMatchObject({ adapter: 'boat', sandboxId: 'bx_writer', enabled: true, config: {} });
+    expect(fetcher).not.toHaveBeenCalled();
+
+    const concurrent = await Promise.all(['Scout', 'scout'].map(name =>
+      request('/api/agents', 'POST', { name, machineType: 'small' }),
+    ));
+    expect(concurrent.map(response => response.status).sort()).toEqual([201, 409]);
+    expect(await read<Agent>(concurrent.find(response => response.status === 201)!, 201)).toMatchObject({
+      harness: 'codex', sandboxId: 'bx_new', adapter: 'boat', enabled: true,
+    });
+    expect(fetcher).toHaveBeenCalledTimes(1);
+    const [url, options] = fetcher.mock.calls[0];
+    expect(url).toBe('https://boat.dev/api/v1/sandboxes');
+    expect(options?.method).toBe('POST');
+    expect(JSON.parse(String(options?.body))).toEqual({ name: expect.stringMatching(/^scout$/i), type: 'small', ttlSeconds: 3600 });
+    fetcher.mockResolvedValueOnce(Response.json({ error: 'Capacity unavailable' }, { status: 503 }));
+    await read(await request('/api/agents', 'POST', { name: 'Unavailable' }), 502);
+    expect(await read<Agent[]>(await request('/api/agents'))).not.toContainEqual(expect.objectContaining({ name: 'Unavailable' }));
+  });
+
   it('persists queued submissions, streams completion, and preserves results after restart', async () => {
     const { worker } = await start();
     const queued = await read<Run>(await submit({ idempotencyKey: 'session' }), 202);

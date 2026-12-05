@@ -1,28 +1,41 @@
 import { useState, type FormEvent } from 'react';
 import { Button } from '@jasonkeung/design-system/button';
 import { Input } from '@jasonkeung/design-system/input';
-import { Box, Check, ChevronRight, Hash, LogOut, Plus } from 'lucide-react';
-import type { Channel, Target } from '../../shared/domain.js';
+import { Box, Check, ChevronRight, Hash, LogOut, Pencil, Plus } from 'lucide-react';
+import type { Agent, AgentCreation, AgentUpdate, Channel } from '../../shared/domain.js';
 import { errorMessage } from '../api.js';
+import { AgentForm } from './AgentForm.js';
 
 interface NavigationProps {
   channels: Channel[];
   current: string;
   onChannel: (id: string) => void;
-  targets: Target[];
-  targetId: string;
-  onTarget: (id: string) => void;
+  agents: Agent[];
+  boatMode?: boolean;
+  agentId: string;
+  onAgent: (id: string) => void;
+  onCreateAgent: (fields: AgentCreation) => Promise<void>;
+  onEditAgent: (id: string, fields: AgentUpdate) => Promise<void>;
   onCreate: (name: string) => Promise<void>;
   onSignOut?: () => void;
   mobile: boolean;
   hidden: boolean;
 }
 
-export function Sidebar({ channels, current, onChannel, targets, targetId, onTarget, onCreate, onSignOut, mobile, hidden }: NavigationProps) {
+export function Sidebar({
+  channels, current, onChannel, agents, boatMode, agentId, onAgent, onCreateAgent, onEditAgent,
+  onCreate, onSignOut, mobile, hidden,
+}: NavigationProps) {
   const [creating, setCreating] = useState(false);
   const [name, setName] = useState('');
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
+  const [editor, setEditor] = useState('');
+  const agentForm = { boatMode: boatMode === true, onCreate: onCreateAgent, onEdit: onEditAgent, onClose: () => setEditor('') };
+
+  function toggleEditor(id: string) {
+    setEditor(current => current === id ? '' : id);
+  }
 
   async function submit(event: FormEvent) {
     event.preventDefault();
@@ -69,17 +82,36 @@ export function Sidebar({ channels, current, onChannel, targets, targetId, onTar
             </li>
           ))}
         </ul>
-        <div className="navigation-heading target-heading"><h2>Targets</h2></div>
+        <div className="navigation-heading agent-heading">
+          <h2>Agents</h2>
+          <Button type="button" className="new-agent" variant="ghost" size={mobile ? 'sm' : 'icon'} aria-label="New agent"
+            aria-expanded={editor === 'new'} disabled={boatMode === undefined} onClick={() => toggleEditor('new')}>
+            <Plus aria-hidden="true" />{mobile && 'New agent'}
+          </Button>
+        </div>
+        {editor === 'new' && <AgentForm key="new" {...agentForm} />}
         <ul>
-          {targets.map(target => (
-            <li key={target.id}>
-              <Button type="button" className="navigation-item target-item" variant="ghost" aria-pressed={targetId === target.id} disabled={!target.enabled} onClick={() => onTarget(target.id)}>
-                <Box aria-hidden="true" />
-                <span>{target.name}<small>{target.harness} · {target.adapter}</small></span>
-                {mobile && targetId === target.id && <Check className="row-end target-check" aria-hidden="true" />}
-              </Button>
-            </li>
-          ))}
+          {agents.map(agent => {
+            const caption = [agent.harness, agent.sandboxId, !agent.enabled && 'Disabled'].filter(Boolean).join(' · ');
+            return (
+              <li key={agent.id}>
+                <div className="agent-row">
+                  <Button type="button" className="navigation-item agent-item" variant="ghost"
+                    aria-label={agent.name} aria-description={caption}
+                    aria-pressed={agentId === agent.id} disabled={!agent.enabled} onClick={() => onAgent(agent.id)}>
+                    <Box aria-hidden="true" />
+                    <span>{agent.name}<small>{caption}</small></span>
+                    {agentId === agent.id && <Check className="agent-check" aria-hidden="true" />}
+                  </Button>
+                  <Button type="button" className="edit-agent" variant="ghost" size="icon"
+                    aria-label={`Edit ${agent.name}`} aria-expanded={editor === agent.id} onClick={() => toggleEditor(agent.id)}>
+                    <Pencil aria-hidden="true" />
+                  </Button>
+                </div>
+                {editor === agent.id && <AgentForm {...agentForm} agent={agent} />}
+              </li>
+            );
+          })}
         </ul>
         {onSignOut && (
           <Button type="button" className="navigation-item sign-out" variant="ghost" onClick={onSignOut}>

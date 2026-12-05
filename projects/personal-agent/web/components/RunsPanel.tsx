@@ -1,14 +1,14 @@
 import { useEffect, useState } from 'react';
 import { Button } from '@jasonkeung/design-system/button';
 import { PanelRightClose } from 'lucide-react';
-import type { Run, RunEvent, Target } from '../../shared/domain.js';
+import type { Run, RunEvent, Agent } from '../../shared/domain.js';
 import { errorMessage, type Client } from '../api.js';
 import { Choice } from './Choice.js';
 
 const eventTime = new Intl.DateTimeFormat(undefined, { hour: 'numeric', minute: '2-digit', second: '2-digit' });
 
-export function RunsPanel({ runs, lineage, targets, client, onClose, hidden }: {
-  runs: Run[]; lineage: Run[]; targets: Target[]; client: Client; onClose?: () => void; hidden: boolean;
+export function RunsPanel({ runs, lineage, agents, client, onClose, hidden }: {
+  runs: Run[]; lineage: Run[]; agents: Agent[]; client: Client; onClose?: () => void; hidden: boolean;
 }) {
   const [selection, select] = useState('');
   const [result, setResult] = useState<{ id: string; events: RunEvent[]; error?: string }>();
@@ -45,7 +45,7 @@ export function RunsPanel({ runs, lineage, targets, client, onClose, hidden }: {
           <p className="inspector-prompt">{run.input}</p>
           <dl>
             <dt>Status</dt><dd>{run.status}</dd>
-            <dt>Target</dt><dd>{targets.find(target => target.id === run.targetId)?.name ?? run.targetId}</dd>
+            <dt>Agent</dt><dd>{agents.find(agent => agent.id === run.targetId)?.name ?? run.targetId}</dd>
             <dt>Harness</dt><dd>{run.harness}</dd>
             <dt>Depth</dt><dd>{run.depth}</dd>
             <dt>Run ID</dt><dd><code>{run.id}</code></dd>

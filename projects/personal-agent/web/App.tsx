@@ -2,7 +2,7 @@ import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, typ
 import { Button } from '@jasonkeung/design-system/button';
 import { Input } from '@jasonkeung/design-system/input';
 import { ChevronLeft, GitBranch, Hash, House, MessageCircle, PanelLeft, PanelRight, Sparkles } from 'lucide-react';
-import type { Channel, Message, Run, Target } from '../shared/domain.js';
+import type { Agent, AgentCreation, AgentUpdate, Channel, Message, Run } from '../shared/domain.js';
 import { ApiError, createClient, errorMessage } from './api.js';
 import { RunsPanel } from './components/RunsPanel.js';
 import { Sidebar } from './components/Sidebar.js';
@@ -35,7 +35,8 @@ interface WorkspaceData {
   channelId?: string;
   channels: Channel[];
   messages: Message[];
-  targets: Target[];
+  agents: Agent[];
+  boatMode?: boolean;
   runs: Run[];
 }
 
@@ -55,7 +56,7 @@ function readToken() {
   return localStorage.getItem(tokenKey) ?? '';
 }
 
-const emptyWorkspace: WorkspaceData = { channels: [], messages: [], targets: [], runs: [] };
+const emptyWorkspace: WorkspaceData = { channels: [], messages: [], agents: [], runs: [] };
 
 type MobileView = 'home' | 'thread' | 'runs';
 const mobileQuery = '(width < 768px)';
@@ -72,7 +73,7 @@ export function App() {
   const [error, setError] = useState('');
   const [data, setData] = useState(emptyWorkspace);
   const [requestedChannel, setRequestedChannel] = useState('');
-  const [requestedTarget, setRequestedTarget] = useState('main-personal-agent');
+  const [requestedAgent, setRequestedAgent] = useState('main-personal-agent');
   const [revision, setRevision] = useState(0);
   const [sidebar, setSidebar] = useState(true);
   const [showRuns, setShowRuns] = useState(true);
@@ -118,6 +119,7 @@ export function App() {
     setToken('');
     setData(emptyWorkspace);
     setRequestedChannel('');
+    setRequestedAgent('main-personal-agent');
     setError('');
     setLocked(true);
     setMobileView('thread');
@@ -132,9 +134,9 @@ export function App() {
       loading = true;
       const signal = controller.signal;
       try {
-        const [channels, targets, runs] = await Promise.all([
+        const [channels, agentList, runs] = await Promise.all([
           client.request<Channel[]>('/channels', 'GET', undefined, signal),
-          client.request<Target[]>('/targets', 'GET', undefined, signal),
+          client.agents(signal),
           client.request<Run[]>('/runs', 'GET', undefined, signal),
         ]);
         const channelId = channels.find(channel => channel.id === requestedChannel)?.id
@@ -143,7 +145,7 @@ export function App() {
           ? await client.request<Message[]>(`/channels/${channelId}/messages`, 'GET', undefined, signal)
           : [];
         if (!signal.aborted) {
-          setData({ channelId, channels, messages, targets, runs });
+          setData({ channelId, channels, messages, ...agentList, runs });
           setError('');
         }
       } catch (failure) {
@@ -171,15 +173,26 @@ export function App() {
   const channel = data.channels.find(item => item.id === requestedChannel)
     ?? data.channels.find(item => item.id === data.channelId);
   const open = Boolean(channel && channel.id === data.channelId);
-  const targetId = data.targets.find(item => item.id === requestedTarget && item.enabled)?.id
-    ?? data.targets.find(item => item.enabled)?.id ?? '';
-  const target = data.targets.find(item => item.id === targetId);
+  const agentId = data.agents.find(item => item.id === requestedAgent && item.enabled)?.id
+    ?? data.agents.find(item => item.enabled)?.id ?? '';
+  const agent = data.agents.find(item => item.id === agentId);
   const runs = data.runs.filter(run => run.channelId === channel?.id);
   const navigation = {
-    channels: data.channels, current: channel?.id ?? '', targets: data.targets, targetId,
+    channels: data.channels, current: channel?.id ?? '', agents: data.agents, boatMode: data.boatMode, agentId,
     onChannel: (id: string) => { setRequestedChannel(id); setMobileView('thread'); },
-    onTarget: setRequestedTarget,
+    onAgent: setRequestedAgent,
     onSignOut: token ? signOut : undefined,
+    onCreateAgent: async (fields: AgentCreation) => {
+      const created = await client.request<Agent>('/agents', 'POST', fields);
+      setData(current => ({ ...current, agents: [...current.agents, created] }));
+      setRequestedAgent(created.id);
+      refresh();
+    },
+    onEditAgent: async (id: string, fields: AgentUpdate) => {
+      const updated = await client.request<Agent>(`/agents/${id}`, 'PATCH', fields);
+      setData(current => ({ ...current, agents: current.agents.map(item => item.id === id ? updated : item) }));
+      refresh();
+    },
     onCreate: async (name: string) => {
       const created = await client.request<Channel>('/channels', 'POST', { name });
       setData(current => ({ ...current, channels: [...current.channels, created] }));
@@ -208,7 +221,7 @@ export function App() {
               <h1 ref={mobileHeading} tabIndex={-1}><Hash aria-hidden="true" />
                 <span>{channel?.name ?? 'Workspace'}{mobileView === 'runs' && ' · Runs'}</span>
               </h1>
-              {mobileView === 'thread' && target && <p>{target.name} · {target.harness}</p>}
+              {mobileView === 'thread' && agent && <p>{agent.name} · {agent.harness}</p>}
             </div>
             {mobileView === 'thread' && (
               <Button type="button" className="mobile-bar-action" variant="ghost" size="icon" aria-label="Open runs"
@@ -237,9 +250,9 @@ export function App() {
         <Sidebar {...navigation} mobile={mobile} hidden={mobile ? mobileView !== 'home' : !sidebar} />
         {channel && open ? (
           <>
-            <Thread key={`thread-${channel.id}`} channel={channel} messages={data.messages} runs={runs} targets={data.targets} targetId={targetId}
-              onTarget={setRequestedTarget} client={client} refresh={refresh} mobile={mobile} hidden={mobile && mobileView !== 'thread'} />
-            <RunsPanel key={`runs-${channel.id}`} runs={runs} lineage={data.runs} targets={data.targets} client={client}
+            <Thread key={`thread-${channel.id}`} channel={channel} messages={data.messages} runs={runs} agents={data.agents} agentId={agentId}
+              onAgent={setRequestedAgent} client={client} refresh={refresh} mobile={mobile} hidden={mobile && mobileView !== 'thread'} />
+            <RunsPanel key={`runs-${channel.id}`} runs={runs} lineage={data.runs} agents={data.agents} client={client}
               onClose={mobile ? undefined : () => setShowRuns(false)}
               hidden={mobile ? mobileView !== 'runs' : !showRuns}
             />
