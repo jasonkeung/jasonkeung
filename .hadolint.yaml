@@ -1,0 +1,4 @@
+ignored:
+  # Debian's Bookworm repositories rotate package versions. Use the versions
+  # shipped by the configured repositories so rebuilds can take security updates.
+  - DL3008

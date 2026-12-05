@@ -99,7 +99,7 @@ function neighborCache(size) {
 export function solveBoard(letters, size = GRID_SIZE) {
   const found = new Map(); // word -> path (indices) of the first way it was found
   const neighbors = neighborCache(size);
-  const visited = new Array(letters.length).fill(false);
+  const visited = Array.from({ length: letters.length }, () => false);
   const path = [];
 
   function dfs(index, node) {

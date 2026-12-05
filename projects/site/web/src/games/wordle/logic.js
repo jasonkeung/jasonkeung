@@ -36,7 +36,7 @@ export function createGameId() {
 export function evaluateGuess(guess, answer) {
   const guessLetters = guess.toLowerCase().split('');
   const answerLetters = answer.toLowerCase().split('');
-  const result = new Array(WORD_LENGTH).fill('absent');
+  const result = Array.from({ length: WORD_LENGTH }, () => 'absent');
   const remaining = {};
 
   answerLetters.forEach((letter) => {

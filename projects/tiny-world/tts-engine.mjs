@@ -45,7 +45,7 @@ export function buildOpenAiTtsPayload(text, options = {}, env = process.env) {
 }
 
 // Hyphenated compounds stay together on screen. An em dash separates words.
-export const tokenizeWords = (text) => text.match(/[\p{L}\p{N}]+(?:['’\-][\p{L}\p{N}]+)*/gu) ?? []
+export const tokenizeWords = (text) => text.match(/[\p{L}\p{N}]+(?:['’-][\p{L}\p{N}]+)*/gu) ?? []
 const normalize = (word) => word.toLowerCase().replace(/[^\p{L}\p{N}]/gu, '')
 const weight = (word) => 0.65 + ((normalize(word).match(/[aeiouy]+/g) ?? []).length || 1) + word.length * 0.055
 
@@ -117,7 +117,7 @@ export function alignTranscript(text, timed, pcm, sampleRate) {
     }
   }
 
-  const aligned = new Array(words.length)
+  const aligned = Array.from({length: words.length})
   const last = pcm.length / 2
   let i = 0
   let j = 0

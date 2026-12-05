@@ -203,6 +203,7 @@ describe('Media', () => {
       ? reply({ assets: [video], next_offset: 50 })
       : new Promise((resolve) => { finish = resolve; })));
     await start();
+    await waitFor(() => expect(observers).toHaveLength(1));
     const [observer] = observers;
     expect(observer.options).toEqual({ rootMargin: '0px 0px 600px 0px' });
     expect(observer.target).toHaveAttribute('aria-hidden', 'true');
@@ -248,6 +249,7 @@ describe('Media', () => {
     await start();
     await userEvent.click(screen.getByRole('button', { name: 'Photos' }));
     await screen.findByText('Dunes.jpg');
+    await waitFor(() => expect(observers).toHaveLength(1));
     const [observer] = observers;
     act(() => observer.emit());
     expect(await screen.findByText(/Could not load more items/)).toHaveAttribute('role', 'alert');
@@ -275,6 +277,7 @@ describe('Media', () => {
       return new Promise((resolve) => { finish = resolve; });
     });
     await start();
+    await waitFor(() => expect(observers).toHaveLength(1));
     const [observer] = observers;
     act(() => observer.emit());
     await screen.findByText('Loading more items…');

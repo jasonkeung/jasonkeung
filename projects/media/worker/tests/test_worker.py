@@ -1,6 +1,5 @@
 import json
 import subprocess
-from datetime import datetime
 from io import BytesIO
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -8,7 +7,6 @@ from threading import Event, Thread
 from unittest import TestCase
 from uuid import UUID
 
-import httpx
 from PIL import Image
 from PIL.ExifTags import GPS, IFD, Base
 from PIL.TiffImagePlugin import IFDRational, ImageFileDirectory_v2

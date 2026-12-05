@@ -1,13 +1,19 @@
 import { randomUUID } from 'node:crypto';
-import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import { mkdtemp, readdir, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import pg from 'pg';
 import { expect, it } from 'vitest';
 import { FakeHarnessAdapter } from './boat.js';
+import { migrations } from './migrate.mjs';
 import { RunService } from './runs.js';
 import { FileStore, localOwner, PostgresStore, type Store } from './store.js';
 import { Workspace } from './workspace.js';
+
+it('lists every SQL migration exactly once in filename order', async () => {
+  const files = await readdir(new URL('../migrations/', import.meta.url));
+  expect(migrations).toEqual(files.filter(file => file.endsWith('.sql')).sort());
+});
 
 async function targets(store: Store) {
   return store.read(state => Object.fromEntries(state.targets.map(target => [target.id, target])));
@@ -198,5 +204,4 @@ it.skipIf(!databaseUrl)('auto-migrates PostgreSQL and preserves channels, runs, 
       await admin.end();
     }
   }
-});
-
+}, 30_000);
