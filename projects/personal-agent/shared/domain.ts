@@ -26,7 +26,11 @@ export interface Message {
   createdAt: string;
 }
 
-export interface Target {
+export const agentHarnesses = ['codex', 'claude', 'pi', 'opencode', 'antigravity', 'kimi', 'mistral', 'prime', 'fake'] as const;
+export const machineTypes = ['small', 'default', 'large'] as const;
+export type MachineType = typeof machineTypes[number];
+
+export interface Agent {
   id: string;
   workspaceId: string;
   name: string;
@@ -41,6 +45,22 @@ export interface Target {
   createdAt: string;
   updatedAt: string;
 }
+
+export type AgentCreation = {
+  name: string;
+  harness?: typeof agentHarnesses[number];
+  description?: string;
+  model?: string;
+  sandboxMode?: 'new' | 'existing';
+  sandboxId?: string;
+  machineType?: MachineType;
+};
+
+export type AgentUpdate = Partial<Pick<Agent, 'name' | 'description' | 'enabled'>> & {
+  harness?: AgentCreation['harness'];
+  sandboxId?: string;
+  config?: { model?: string | null; reasoningEffort?: string | null };
+};
 
 export interface RemoteRunHandle {
   sandboxId: string;
@@ -59,7 +79,7 @@ export interface Run extends Scope {
   newConversation?: boolean;
   correlationToken: string;
   targetId: string;
-  adapter: Target["adapter"];
+  adapter: Agent['adapter'];
   harness: string;
   status: RunStatus;
   input: string;

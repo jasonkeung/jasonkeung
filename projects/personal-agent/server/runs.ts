@@ -1,7 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import { isActive, type Run, type Scope } from '../shared/domain.js';
 import { FakeHarnessAdapter, type HarnessAdapter, type HarnessStatus } from './boat.js';
-import { appendEvent, now, owns, type State, type Store } from './store.js';
+import { appendEvent, now, owns, visibleAgent, type State, type Store } from './store.js';
 
 export class HttpError extends Error {
   constructor(readonly statusCode: number, message: string) {
@@ -11,6 +11,7 @@ export class HttpError extends Error {
 
 export interface RunSubmission {
   channelId: string;
+  agentId?: string;
   targetId?: string;
   parentRunId?: string;
   idempotencyKey?: string;
@@ -34,7 +35,7 @@ function finish(state: State, run: Run, status: Run['status'], result: Partial<H
   if (status === 'completed') {
     state.messages.push({
       id: randomUUID(), channelId: run.channelId, runId: run.id, authorType: 'agent',
-      authorName: state.targets.find(target => target.id === run.targetId)?.name ?? run.harness,
+      authorName: state.targets.find(agent => agent.id === run.targetId)?.name ?? run.harness,
       content: result.output ?? '', uiBlocks: result.uiBlocks ?? [], createdAt: timestamp,
     });
   }
@@ -43,14 +44,24 @@ function finish(state: State, run: Run, status: Run['status'], result: Partial<H
 export class RunService {
   private operations = new Map<string, Promise<unknown>>();
 
-  constructor(private readonly store: Store, private readonly adapters: Record<Run['adapter'], HarnessAdapter>) {}
+  constructor(
+    private readonly store: Store,
+    private readonly adapters: Record<Run['adapter'], HarnessAdapter>,
+    private readonly mode: Run['adapter'] = 'fake',
+  ) {}
 
   submitRun(scope: Scope, request: RunSubmission) {
+    const { agentId, targetId, ...fields } = request;
+    const requestedAgentId = agentId ?? targetId;
     return this.store.transact(state => {
+      const available = state.targets.filter(agent => agent.enabled && visibleAgent(agent, scope, this.mode));
+      const agent = requestedAgentId
+        ? available.find(item => item.id === requestedAgentId)
+        : available.find(item => item.id === 'main-personal-agent') ?? available[0];
       const existing = request.idempotencyKey && state.runs.find(run => owns(scope, run) && run.idempotencyKey === request.idempotencyKey);
       if (existing) {
         if (existing.channelId !== request.channelId || existing.input !== request.input ||
-            existing.targetId !== (request.targetId ?? 'main-personal-agent') || existing.parentRunId !== request.parentRunId ||
+            existing.targetId !== (requestedAgentId ?? agent?.id ?? 'main-personal-agent') || existing.parentRunId !== request.parentRunId ||
             Boolean(existing.newConversation) !== Boolean(request.newConversation)) {
           throw new HttpError(409, 'Idempotency key already belongs to a different submission.');
         }
@@ -58,18 +69,16 @@ export class RunService {
       }
       const channel = state.channels.find(item => item.id === request.channelId && owns(scope, item));
       if (!channel) throw new HttpError(404, 'Channel not found.');
-      const target = state.targets.find(item =>
-        item.id === (request.targetId ?? 'main-personal-agent') && item.workspaceId === scope.workspaceId && item.enabled);
-      if (!target) throw new HttpError(422, 'Target is unavailable.');
+      if (!agent) throw new HttpError(422, 'Agent is unavailable.');
       let depth = 0;
       if (request.parentRunId) {
         const parent = this.requireRun(state, scope, request.parentRunId);
         depth = parent.depth + 1;
-        if (depth > target.maxDepth) throw new HttpError(422, 'Target maximum run depth exceeded.');
+        if (depth > agent.maxDepth) throw new HttpError(422, 'Agent maximum run depth exceeded.');
       }
       const timestamp = now();
       const run: Run = {
-        ...scope, ...request, id: randomUUID(), targetId: target.id, harness: target.harness, adapter: target.adapter,
+        ...scope, ...fields, id: randomUUID(), targetId: agent.id, harness: agent.harness, adapter: agent.adapter,
         depth, correlationToken: randomUUID(), status: 'queued', createdAt: timestamp, updatedAt: timestamp,
       };
       state.runs.push(run);
@@ -155,13 +164,13 @@ export class RunService {
       run.status === 'dispatching' || (run.status === 'running' && !run.remoteRun),
     ).map(run => ({
       run,
-      target: state.targets.find(target => target.id === run.targetId),
+      agent: state.targets.find(agent => agent.id === run.targetId),
       sandboxId: state.events.findLast(event => event.runId === run.id && event.kind === 'dispatching')?.payload.sandboxId,
     })));
-    for (const { run, target, sandboxId } of candidates) {
+    for (const { run, agent, sandboxId } of candidates) {
       const adapter = this.adapters[run.adapter];
-      const remoteRun = run.remoteRun ?? (target && await adapter.reconcile?.({
-        ...target, sandboxId: typeof sandboxId === 'string' ? sandboxId : target.sandboxId,
+      const remoteRun = run.remoteRun ?? (agent && await adapter.reconcile?.({
+        ...agent, harness: run.harness, sandboxId: typeof sandboxId === 'string' ? sandboxId : agent.sandboxId,
       }, run.correlationToken).catch(() => undefined));
       await this.store.transact(state => {
         const current = this.requireRun(state, run, run.id);
@@ -197,9 +206,9 @@ export class RunService {
   }
 
   private async dispatch(run: Run) {
-    const { target, channel, waiting } = await this.store.read(state => ({
+    const { agent, channel, waiting } = await this.store.read(state => ({
       waiting: boatTurnInFlight(state, run),
-      target: state.targets.find(item => item.id === run.targetId && item.workspaceId === run.workspaceId && item.enabled),
+      agent: state.targets.find(item => item.id === run.targetId && item.enabled && visibleAgent(item, run, this.mode)),
       channel: state.channels.find(item => item.id === run.channelId && owns(run, item)),
     }));
     const adapter = this.adapters[run.adapter];
@@ -208,14 +217,14 @@ export class RunService {
       if (current.status !== (status === 'failed' ? 'queued' : 'dispatching')) return;
       finish(state, current, status, { error: error instanceof Error ? error.message : String(error) });
     });
-    if (!target || !channel || target.adapter !== run.adapter) {
-      await fail('failed', 'Channel or execution target is unavailable.');
+    if (!agent || !channel || agent.adapter !== run.adapter) {
+      await fail('failed', 'Channel or agent is unavailable.');
       return;
     }
     if (waiting) return;
     let sandboxId: string;
     try {
-      ({ sandboxId } = await adapter.ensureReady(target));
+      ({ sandboxId } = await adapter.ensureReady(agent));
     } catch (error) {
       await fail('failed', error);
       return;
@@ -223,21 +232,23 @@ export class RunService {
     const dispatch = await this.store.transact(state => {
       const current = this.requireRun(state, run, run.id);
       if (current.status !== 'queued' || boatTurnInFlight(state, current)) return;
+      const currentAgent = state.targets.find(item => item.id === run.targetId && visibleAgent(item, run, this.mode));
+      if (!currentAgent?.enabled || currentAgent.adapter !== run.adapter || currentAgent.sandboxId !== agent.sandboxId) return;
       const previous = !current.newConversation && state.runs.filter(candidate =>
         candidate.status === 'completed' && candidate.channelId === run.channelId && candidate.targetId === run.targetId &&
-        candidate.adapter === run.adapter && candidate.harness === target.harness && owns(run, candidate) &&
+        candidate.adapter === run.adapter && candidate.harness === run.harness && owns(run, candidate) &&
         candidate.remoteRun?.sandboxId === sandboxId && candidate.remoteRun.conversationId,
       ).reduce<Run | undefined>((latest, candidate) =>
         !latest || (candidate.completedAt ?? candidate.updatedAt) >= (latest.completedAt ?? latest.updatedAt) ? candidate : latest, undefined);
       current.status = 'dispatching';
       current.updatedAt = now();
       appendEvent(state, current, 'dispatching', { correlationToken: current.correlationToken, sandboxId });
-      return { conversationId: previous ? previous.remoteRun?.conversationId : undefined };
+      return { agent: currentAgent, conversationId: previous ? previous.remoteRun?.conversationId : undefined };
     });
     if (!dispatch) return;
     let remoteRun;
     try {
-      remoteRun = await adapter.submit({ ...target, sandboxId }, {
+      remoteRun = await adapter.submit({ ...dispatch.agent, harness: run.harness, sandboxId }, {
         prompt: run.input, correlationToken: run.correlationToken,
         conversationId: dispatch.conversationId,
       });

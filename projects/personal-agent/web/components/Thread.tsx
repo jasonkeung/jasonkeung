@@ -8,7 +8,7 @@ import { Textarea } from '@jasonkeung/design-system/textarea';
 import { ArrowUp, Box, Check, ChevronDown, Circle, CornerDownRight, FileText, Hash, Sparkles, X } from 'lucide-react';
 import Markdown from 'react-markdown';
 import remarkGfm from 'remark-gfm';
-import { isActive, type Channel, type Message, type Run, type RunEvent, type Target, type UiBlock } from '../../shared/domain.js';
+import { isActive, type Channel, type Message, type Run, type RunEvent, type Agent, type UiBlock } from '../../shared/domain.js';
 import { errorMessage, type Client } from '../api.js';
 import { Choice } from './Choice.js';
 
@@ -107,27 +107,27 @@ function RunActivity({ run, client, refresh }: { run: Run; client: Client; refre
   );
 }
 
-function ComposerOptions({ targets, targetId, onTarget, newConversation, onNewConversation }: {
-  targets: Target[]; targetId: string; onTarget: (id: string) => void; newConversation: boolean;
+function ComposerOptions({ agents, agentId, onAgent, newConversation, onNewConversation }: {
+  agents: Agent[]; agentId: string; onAgent: (id: string) => void; newConversation: boolean;
   onNewConversation: (value: boolean) => void;
 }) {
   return (
     <DialogContent className="composer-sheet" showCloseButton={false}>
       <DialogTitle>Composer options</DialogTitle>
       <div>
-        <h3 className="sheet-heading">Targets</h3>
-        <ul className="sheet-targets">
-          {targets.map(item => (
+        <h3 className="sheet-heading">Agent</h3>
+        <ul className="sheet-agents">
+          {agents.map(item => (
             <li key={item.id}>
-              <Button className="sheet-target" type="button" variant="ghost" disabled={!item.enabled}
-                aria-pressed={item.id === targetId} onClick={() => onTarget(item.id)}>
+              <Button className="sheet-agent" type="button" variant="ghost"
+                aria-pressed={item.id === agentId} onClick={() => onAgent(item.id)}>
                 <Box aria-hidden="true" />
-                <span>{item.name}<small>{item.harness} · {item.adapter}</small></span>
-                {item.id === targetId && <Check className="target-check" aria-hidden="true" />}
+                <span>{item.name}<small>{item.harness}</small></span>
+                {item.id === agentId && <Check className="agent-check" aria-hidden="true" />}
               </Button>
             </li>
           ))}
-          {!targets.length && <li className="sheet-empty">No targets available</li>}
+          {!agents.length && <li className="sheet-empty">No agents available</li>}
         </ul>
       </div>
       <Toggle className="sheet-conversation" variant="default" size="sm" pressed={newConversation} onPressedChange={onNewConversation}>
@@ -138,24 +138,24 @@ function ComposerOptions({ targets, targetId, onTarget, newConversation, onNewCo
   );
 }
 
-export function Thread({ channel, messages, runs, targets, targetId, onTarget, client, refresh, mobile, hidden }: {
-  channel: Channel; messages: Message[]; runs: Run[]; targets: Target[]; targetId: string;
-  onTarget: (id: string) => void; client: Client; refresh: () => void; mobile: boolean; hidden: boolean;
+export function Thread({ channel, messages, runs, agents, agentId, onAgent, client, refresh, mobile, hidden }: {
+  channel: Channel; messages: Message[]; runs: Run[]; agents: Agent[]; agentId: string;
+  onAgent: (id: string) => void; client: Client; refresh: () => void; mobile: boolean; hidden: boolean;
 }) {
   const [input, setInput] = useState('');
   const [newConversation, setNewConversation] = useState(false);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
   const [awayFromBottom, setAwayFromBottom] = useState(false);
-  const retry = useRef<{ input: string; target: string; newConversation: boolean; key: string } | null>(null);
+  const retry = useRef<{ input: string; agent: string; newConversation: boolean; key: string } | null>(null);
   const scroller = useRef<HTMLDivElement>(null);
   const list = useRef<HTMLDivElement>(null);
   const follow = useRef(true);
   const runsById = new Map(runs.map(run => [run.id, run]));
-  const options = targets.filter(target => target.enabled).map(target => ({
-    value: target.id, label: `${target.name} · ${target.harness}`,
+  const options = agents.filter(agent => agent.enabled).map(agent => ({
+    value: agent.id, label: `${agent.name} · ${agent.harness}`,
   }));
-  const targetLabel = options.find(option => option.value === targetId)?.label ?? 'Choose target';
+  const agentLabel = options.find(option => option.value === agentId)?.label ?? 'Choose agent';
 
   function updateScroll(element: HTMLDivElement) {
     const { scrollHeight, scrollTop, clientHeight } = element;
@@ -188,16 +188,16 @@ export function Thread({ channel, messages, runs, targets, targetId, onTarget, c
   async function submit(event: FormEvent) {
     event.preventDefault();
     const prompt = input.trim();
-    if (!prompt || !targetId || busy) return;
-    if (retry.current?.input !== prompt || retry.current?.target !== targetId || retry.current?.newConversation !== newConversation) {
+    if (!prompt || !agentId || busy) return;
+    if (retry.current?.input !== prompt || retry.current?.agent !== agentId || retry.current?.newConversation !== newConversation) {
       const key = Array.from(crypto.getRandomValues(new Uint8Array(16)), value => value.toString(16).padStart(2, '0')).join('');
-      retry.current = { input: prompt, target: targetId, newConversation, key };
+      retry.current = { input: prompt, agent: agentId, newConversation, key };
     }
     setBusy(true);
     setError('');
     try {
       await client.request('/runs', 'POST', {
-        channelId: channel.id, targetId, input: prompt, idempotencyKey: retry.current.key,
+        channelId: channel.id, agentId, input: prompt, idempotencyKey: retry.current.key,
         ...(newConversation ? { newConversation: true } : {}),
       });
       setInput('');
@@ -288,27 +288,27 @@ export function Thread({ channel, messages, runs, targets, targetId, onTarget, c
               value={input} disabled={busy} onValueChange={setInput} />
             <div className="composer-bar">
               {mobile ? (
-                <DialogTrigger type="button" className={`${buttonVariants({ variant: 'ghost', size: 'sm' })} composer-target`}
-                  aria-label="Composer options" aria-description={newConversation ? `${targetLabel}, new conversation` : targetLabel} disabled={busy}>
+                <DialogTrigger type="button" className={`${buttonVariants({ variant: 'ghost', size: 'sm' })} composer-agent`}
+                  aria-label="Composer options" aria-description={newConversation ? `${agentLabel}, new conversation` : agentLabel} disabled={busy}>
                   <Box aria-hidden="true" />
-                  <span className="composer-target-name">{targetLabel}</span>
+                  <span className="composer-agent-name">{agentLabel}</span>
                   {newConversation && <span className="new-indicator">New</span>}
                   <ChevronDown aria-hidden="true" />
                 </DialogTrigger>
               ) : (
                 <>
-                  <Choice label="Run target and harness" value={targetId || null} options={options} onChange={onTarget} disabled={busy || !options.length} />
+                  <Choice label="Agent" value={agentId || null} options={options} onChange={onAgent} disabled={busy || !options.length} />
                   <Toggle className="new-conversation" variant="default" size="sm" pressed={newConversation} onPressedChange={setNewConversation} disabled={busy}>
                     New conversation
                   </Toggle>
                 </>
               )}
-              <Button className="send-button" type="submit" size="icon" aria-label="Send prompt" disabled={busy || !targetId || !input.trim()}>
+              <Button className="send-button" type="submit" size="icon" aria-label="Send prompt" disabled={busy || !agentId || !input.trim()}>
                 <ArrowUp aria-hidden="true" />
               </Button>
             </div>
           </form>
-          {mobile && <ComposerOptions targets={targets} targetId={targetId} onTarget={onTarget}
+          {mobile && <ComposerOptions agents={agents.filter(agent => agent.enabled)} agentId={agentId} onAgent={onAgent}
             newConversation={newConversation} onNewConversation={setNewConversation} />}
         </Dialog>
         {error && <p className="composer-error" role="alert"><CornerDownRight size={16} aria-hidden="true" />{error}</p>}

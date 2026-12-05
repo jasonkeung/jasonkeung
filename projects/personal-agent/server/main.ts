@@ -62,10 +62,11 @@ export async function createApp(options: {
   const harness = env.PERSONAL_AGENT_HARNESS ?? 'fake';
   if (harness !== 'fake' && harness !== 'boat') throw new Error('PERSONAL_AGENT_HARNESS must be fake or boat.');
   const store = options.store ?? await createStore(env);
+  const boat = options.boat ?? new BoatHarnessAdapter(env);
   const runs = new RunService(store, {
     fake: options.fake ?? new FakeHarnessAdapter(),
-    boat: options.boat ?? new BoatHarnessAdapter(env),
-  });
+    boat,
+  }, harness);
   const worker = new Worker(runs, harness === 'boat' ? 1000 : 100);
   try {
     await runs.reconcileInFlightRuns();
@@ -73,7 +74,7 @@ export async function createApp(options: {
     if (!options.store) await store.close?.();
     throw error;
   }
-  const api = createApi(options.auth ?? bearerAuth(env.PERSONAL_AGENT_AUTH_TOKEN), new Workspace(store), runs);
+  const api = createApi(options.auth ?? bearerAuth(env.PERSONAL_AGENT_AUTH_TOKEN), new Workspace(store, harness, boat), runs);
 
   const server = createServer(async (request, response) => {
     response.setHeader('X-Content-Type-Options', 'nosniff');

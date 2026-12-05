@@ -13,29 +13,40 @@ async function targets(store: Store) {
   return store.read(state => Object.fromEntries(state.targets.map(target => [target.id, target])));
 }
 
-it('refreshes default FileStore target configuration from the current environment', async () => {
+it('syncs seeded sandbox IDs and preserves FileStore agent edits across restarts', async () => {
   const directory = await mkdtemp(join(tmpdir(), 'pa-store-test-'));
   try {
     const ids = { 'main-personal-agent': 'box1' };
     const unconfigured = await FileStore.open(directory, 'boat', ids, {});
     expect(await targets(unconfigured)).toMatchObject({
-      'fake-local': { adapter: 'fake', enabled: true },
-      'main-personal-agent': { adapter: 'boat', sandboxId: 'box1', enabled: false },
-      'main-dev': { adapter: 'boat', enabled: false },
+      'fake-local': { name: 'Local Agent', adapter: 'fake', enabled: false },
+      'main-personal-agent': { name: 'Main', adapter: 'boat', sandboxId: 'box1', enabled: false },
+      'main-dev': { name: 'Main Dev', adapter: 'boat', enabled: false },
     });
-    const boat = await FileStore.open(directory, 'boat', ids, {
-      BOAT_API_KEY: 'test-key', BOAT_PERSONAL_HARNESS: 'claude', BOAT_DEV_HARNESS: 'pi',
+    await unconfigured.transact(state => {
+      state.targets.find(agent => agent.id === 'main-personal-agent')!.name = 'Personal agent';
+      state.targets.find(agent => agent.id === 'main-dev')!.name = 'Development';
+    });
+    const workspace = new Workspace(unconfigured, 'boat');
+    const created = await workspace.createAgent(localOwner, {
+      name: 'Scout', harness: 'pi', sandboxMode: 'existing', sandboxId: 'bx_scout', model: 'scout-model',
+    });
+    const updated = await workspace.updateAgent(localOwner, 'main-personal-agent', {
+      name: 'Research', harness: 'claude', enabled: false, config: { model: 'custom', reasoningEffort: 'low' },
+    });
+    const boat = await FileStore.open(directory, 'boat', { 'main-personal-agent': 'box2', 'main-dev': 'dev-box' }, {
+      BOAT_API_KEY: 'test-key', BOAT_PERSONAL_HARNESS: 'codex',
       BOAT_DEFAULT_MODEL: 'test-model', BOAT_DEFAULT_REASONING_EFFORT: 'high',
     });
-    expect(await targets(boat)).toMatchObject({
-      'main-personal-agent': { harness: 'claude', enabled: true, config: { model: 'test-model', reasoningEffort: 'high' } },
-      'main-dev': { harness: 'pi', enabled: false },
+    const agents = await new Workspace(boat, 'boat').agents(localOwner);
+    expect(agents).toContainEqual(created);
+    expect(agents.find(agent => agent.id === updated.id)).toMatchObject({ ...updated, sandboxId: 'box2', updatedAt: expect.any(String) });
+    expect(agents.find(agent => agent.id === 'main-dev')).toMatchObject({ name: 'Main Dev', enabled: true, sandboxId: 'dev-box' });
+    const local = await FileStore.open(directory, 'fake', {}, {});
+    expect(await targets(local)).toMatchObject({
+      'fake-local': { adapter: 'fake', enabled: true },
+      'main-personal-agent': { adapter: 'fake', name: 'Research', harness: 'claude', enabled: false },
     });
-    const local = await FileStore.open(directory, 'fake', ids, {});
-    const configured = await targets(local);
-    expect(configured['main-personal-agent']).toMatchObject({ adapter: 'fake', harness: 'codex', enabled: true });
-    expect(configured['main-personal-agent'].config).toEqual({});
-    expect(configured['main-personal-agent'].sandboxId).toBeUndefined();
   } finally {
     await rm(directory, { recursive: true, force: true });
   }
@@ -86,9 +97,37 @@ it.skipIf(!databaseUrl)('auto-migrates PostgreSQL and preserves channels, runs, 
 
   try {
     await admin.query(`CREATE SCHEMA "${schema}"`);
+    const legacy = new pg.Pool({ connectionString: isolated.href });
+    try {
+      await legacy.query(await readFile(new URL('../migrations/001_initial.sql', import.meta.url), 'utf8'));
+      await legacy.query(await readFile(new URL('../migrations/002_new_conversation.sql', import.meta.url), 'utf8'));
+      await legacy.query('CREATE TABLE personal_agent_migrations (version integer PRIMARY KEY)');
+      await legacy.query('INSERT INTO personal_agent_migrations VALUES (1), (2)');
+      await legacy.query(`
+        INSERT INTO targets (id, workspace_id, name, adapter, harness, max_depth) VALUES
+          ('fake-local', 'local', 'Fake local', 'fake', 'fake', 2),
+          ('main-personal-agent', 'local', 'Personal agent', 'boat', 'codex', 2),
+          ('main-dev', 'local', 'Development', 'boat', 'codex', 2);
+        INSERT INTO channels (id, workspace_id, owner_id, slug, name)
+          VALUES ('inbox', 'local', 'owner', 'inbox', 'Inbox');
+        INSERT INTO runs (id, workspace_id, owner_id, channel_id, correlation_token, target_id, adapter, harness, status, input)
+          VALUES ('legacy-run', 'local', 'owner', 'inbox', 'legacy-run', 'fake-local', 'fake', 'fake', 'completed', 'Legacy prompt');
+      `);
+    } finally {
+      await legacy.end();
+    }
     const first = await open();
     const workspace = new Workspace(first);
     expect((await workspace.channels(localOwner)).map(channel => channel.slug)).toEqual(['inbox', 'research']);
+    expect(await targets(first)).toMatchObject({
+      'fake-local': { name: 'Local Agent' },
+      'main-personal-agent': { name: 'Main' },
+      'main-dev': { name: 'Main Dev' },
+    });
+    const created = await workspace.createAgent(localOwner, { name: 'Scout', harness: 'pi', model: 'quick' });
+    await workspace.updateAgent(localOwner, 'main-personal-agent', {
+      name: 'Writer', enabled: false, harness: 'claude', config: { model: 'custom' },
+    });
     const channel = await workspace.createChannel(localOwner, 'test', { name: 'Test', description: '' });
     const legacyChannel = await admin.query(
       `UPDATE "${schema}".channels
@@ -123,7 +162,7 @@ it.skipIf(!databaseUrl)('auto-migrates PostgreSQL and preserves channels, runs, 
 
     const fake = new FakeHarnessAdapter(0);
     const runs = new RunService(first, { fake, boat: fake });
-    const run = await runs.submitRun(localOwner, { channelId: channel.id, input: 'Persist a run', newConversation: true });
+    const run = await runs.submitRun(localOwner, { channelId: channel.id, agentId: 'fake-local', input: 'Persist a run', newConversation: true });
     await runs.processRun(run);
     await runs.processRun(run);
     await first.close();
@@ -132,7 +171,7 @@ it.skipIf(!databaseUrl)('auto-migrates PostgreSQL and preserves channels, runs, 
     const restarted = await open('boat', { 'main-personal-agent': 'configured-box' }, {
       BOAT_API_KEY: 'test-key', BOAT_PERSONAL_HARNESS: 'claude', BOAT_DEFAULT_MODEL: 'model',
     });
-    const reopened = new Workspace(restarted);
+    const reopened = new Workspace(restarted, 'boat');
     expect(await reopened.channels(localOwner)).toHaveLength(3);
     expect(await reopened.channels(localOwner)).toContainEqual({ ...channel, description: '!'.repeat(20) });
     expect((await admin.query(
@@ -140,12 +179,15 @@ it.skipIf(!databaseUrl)('auto-migrates PostgreSQL and preserves channels, runs, 
     )).rows).toEqual([{ instructions: 'Old instructions', surface_type: 'doc', surface_state: { text: 'Old document' } }]);
     expect((await admin.query(`SELECT title FROM "${schema}".notes WHERE id = 'legacy-note'`)).rows).toEqual([{ title: 'Old note' }]);
     expect(await targets(restarted)).toMatchObject({
-      'fake-local': { adapter: 'fake', enabled: true },
-      'main-personal-agent': { adapter: 'boat', enabled: true, sandboxId: 'configured-box', harness: 'claude', config: { model: 'model' } },
+      'fake-local': { adapter: 'fake', enabled: false },
+      'main-personal-agent': { adapter: 'boat', name: 'Writer', enabled: false, sandboxId: 'configured-box', harness: 'claude', config: { model: 'custom' } },
       'main-dev': { adapter: 'boat', enabled: false },
     });
+    expect(await reopened.agents(localOwner)).toContainEqual(created);
     expect((await reopened.messages(localOwner, channel.id)).map(message => message.authorType)).toEqual(['user', 'agent']);
-    const saved = await new RunService(restarted, { fake, boat: fake }).events(localOwner, run.id);
+    const reopenedRuns = new RunService(restarted, { fake, boat: fake }, 'boat');
+    expect(await reopenedRuns.get(localOwner, 'legacy-run')).toMatchObject({ targetId: 'fake-local', status: 'completed' });
+    const saved = await reopenedRuns.events(localOwner, run.id);
     expect(saved.run).toMatchObject({ status: 'completed', newConversation: true });
     expect(saved.events.map(event => event.seq)).toEqual([1, 2, 3, 4, 5, 6]);
   } finally {

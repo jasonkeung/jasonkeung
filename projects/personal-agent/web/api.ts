@@ -1,4 +1,4 @@
-import type { RunEvent } from '../shared/domain.js';
+import type { Agent, RunEvent } from '../shared/domain.js';
 
 export class ApiError extends Error {
   constructor(readonly status: number, message: string) {
@@ -18,6 +18,10 @@ export function createClient(token: string) {
   }
 
   return {
+    async agents(signal: AbortSignal) {
+      const response = await check(await fetch('/api/agents', { headers: authorization, signal }));
+      return { agents: await response.json() as Agent[], boatMode: response.headers.get('X-Agent-Mode') === 'boat' };
+    },
     async request<T>(path: string, method = 'GET', body?: unknown, signal?: AbortSignal): Promise<T> {
       const response = await check(await fetch(`/api${path}`, {
         method, signal,

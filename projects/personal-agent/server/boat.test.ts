@@ -5,7 +5,7 @@ import type { AddressInfo } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, expect, it, vi } from 'vitest';
-import type { Target } from '../shared/domain.js';
+import type { Agent } from '../shared/domain.js';
 import { BoatHarnessAdapter, FakeHarnessAdapter, type HarnessInput } from './boat.js';
 import { RunService } from './runs.js';
 import { appendEvent, FileStore, localOwner } from './store.js';
@@ -14,8 +14,8 @@ type Call = { method: string; url: URL; body?: Record<string, unknown>; authoriz
 type Reply = { status?: number; body?: unknown };
 const cleanups: (() => Promise<unknown>)[] = [];
 const handle = { sandboxId: 'bx_test', conversationId: 'conv / ?&', promptId: 'prompt-2' };
-const target: Target = {
-  id: 'main-personal-agent', workspaceId: 'local', name: 'Personal agent', description: '',
+const target: Agent = {
+  id: 'main-personal-agent', workspaceId: 'local', name: 'Main', description: '',
   adapter: 'boat', harness: 'codex', sandboxId: handle.sandboxId, maxDepth: 2, enabled: true,
   config: {}, createdAt: '', updatedAt: '',
 };
@@ -57,6 +57,19 @@ async function mockBoat(reply: (call: Call) => Reply) {
 
 afterEach(async () => {
   for (const cleanup of cleanups.splice(0)) await cleanup();
+});
+
+it('creates Boat sandboxes with default and explicit provisioning options', async () => {
+  const { calls, env } = await mockBoat(({ body }) => body?.name === 'Scout'
+    ? { status: 201, body: { sandbox: { id: 'bx_scout' } } }
+    : { status: 202, body: { id: 'bx_writer' } });
+  const boat = new BoatHarnessAdapter(env);
+  await expect(boat.createSandbox({ name: 'Scout' })).resolves.toEqual({ sandboxId: 'bx_scout' });
+  await expect(boat.createSandbox({ name: 'Writer', type: 'large', ttlSeconds: 2400 })).resolves.toEqual({ sandboxId: 'bx_writer' });
+  expect(calls.map(call => [call.method, call.url.pathname, call.authorization, call.body])).toEqual([
+    ['POST', '/api/v1/sandboxes', 'Bearer test-key', { name: 'Scout', type: 'default', ttlSeconds: 3600 }],
+    ['POST', '/api/v1/sandboxes', 'Bearer test-key', { name: 'Writer', type: 'large', ttlSeconds: 2400 }],
+  ]);
 });
 
 it('resumes once after archiving and polls through provisioning', async () => {
