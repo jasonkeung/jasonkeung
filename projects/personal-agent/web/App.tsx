@@ -7,6 +7,7 @@ import { ApiError, createClient, errorMessage } from './api.js';
 import { RunsPanel } from './components/RunsPanel.js';
 import { Sidebar } from './components/Sidebar.js';
 import { Thread } from './components/Thread.js';
+import { useTheme } from './theme.js';
 
 function TokenForm({ onToken }: { onToken: (token: string) => void }) {
   const [draft, setDraft] = useState('');
@@ -67,6 +68,7 @@ const mobileTabs = [
 ] as const;
 
 export function App() {
+  const [theme, changeTheme] = useTheme();
   const [token, setToken] = useState<string>();
   useLayoutEffect(() => { setToken(readToken()); }, []);
   const [locked, setLocked] = useState(false);
@@ -221,7 +223,7 @@ export function App() {
               <h1 ref={mobileHeading} tabIndex={-1}><Hash aria-hidden="true" />
                 <span>{channel?.name ?? 'Workspace'}{mobileView === 'runs' && ' · Runs'}</span>
               </h1>
-              {mobileView === 'thread' && agent && <p>{agent.name} · {agent.harness}</p>}
+              {mobileView === 'thread' && agent && <p>{agent.name} · <span className="technical">{agent.harness}</span></p>}
             </div>
             {mobileView === 'thread' && (
               <Button type="button" className="mobile-bar-action" variant="ghost" size="icon" aria-label="Open runs"
@@ -247,7 +249,8 @@ export function App() {
       </header>}
       {error && <div className="workspace-error" role="alert">{error} <Button size="sm" variant="outline" onClick={refresh}>Retry</Button></div>}
       <div className="workspace-grid">
-        <Sidebar {...navigation} mobile={mobile} hidden={mobile ? mobileView !== 'home' : !sidebar} />
+        <Sidebar {...navigation} theme={theme} onThemeChange={changeTheme}
+          mobile={mobile} hidden={mobile ? mobileView !== 'home' : !sidebar} />
         {channel && open ? (
           <>
             <Thread key={`thread-${channel.id}`} channel={channel} messages={data.messages} runs={runs} agents={data.agents} agentId={agentId}

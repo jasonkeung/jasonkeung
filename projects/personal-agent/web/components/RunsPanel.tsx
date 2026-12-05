@@ -45,8 +45,8 @@ export function RunsPanel({ runs, lineage, agents, client, onClose, hidden }: {
           <p className="inspector-prompt">{run.input}</p>
           <dl>
             <dt>Status</dt><dd>{run.status}</dd>
-            <dt>Agent</dt><dd>{agents.find(agent => agent.id === run.targetId)?.name ?? run.targetId}</dd>
-            <dt>Harness</dt><dd>{run.harness}</dd>
+            <dt>Agent</dt><dd>{agents.find(agent => agent.id === run.targetId)?.name ?? <code>{run.targetId}</code>}</dd>
+            <dt>Harness</dt><dd className="technical">{run.harness}</dd>
             <dt>Depth</dt><dd>{run.depth}</dd>
             <dt>Run ID</dt><dd><code>{run.id}</code></dd>
             {run.remoteRun?.conversationId && <><dt>Conversation ID</dt><dd><code>{run.remoteRun.conversationId}</code></dd></>}

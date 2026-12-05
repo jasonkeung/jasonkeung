@@ -2,6 +2,7 @@ import * as Primitive from "@ui-sdk/react/segmented-control"
 
 import { cn } from "./utils.js"
 
+/** @param {import("react").ComponentProps<typeof Primitive.SegmentedControl>} props */
 function SegmentedControl({ className, ...props }) {
   return (
     <Primitive.SegmentedControl
@@ -15,6 +16,7 @@ function SegmentedControl({ className, ...props }) {
   )
 }
 
+/** @param {import("react").ComponentProps<typeof Primitive.SegmentedControlItem>} props */
 function SegmentedControlItem({ className, ...props }) {
   return (
     <Primitive.SegmentedControlItem

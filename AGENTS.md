@@ -4,6 +4,8 @@
 
 All shared UI controls live in `@jasonkeung/design-system` (`packages/design-system`), built on shadcn's `ui-sdk` base (`ui-sdk-nova`, `@ui-sdk/react`, and `@ui-sdk/core`). Import controls from `@jasonkeung/design-system/*` rather than importing `@ui-sdk/react/*` primitives directly in app code (see `packages/design-system/README.md`).
 
+For visual brand principles (warm ink-on-paper surfaces, `--surface-strong` primary contrast, Barlow Condensed / Karla / DM Mono typography trio, and Light / Dark / Jaycee themes), follow `.agents/skills/jason-keung-design/SKILL.md` and `packages/design-system/src/tokens.css`.
+
 Before using or extending UI SDK primitives:
 
 1. Follow the `ui-sdk` skill if installed, or read the bundled skill at `node_modules/@ui-sdk/core/skills/ui-sdk/SKILL.md` (installable globally via `npx skills@latest add vercel-labs/ui --skill ui-sdk`).
