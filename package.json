@@ -6,6 +6,10 @@
   "scripts": {
     "dev": "npm run dev -w @jasonkeung/web",
     "build": "npm run build -w @jasonkeung/web",
-    "test": "npm run test -w @jasonkeung/web"
+    "test": "npm run test -w @jasonkeung/web",
+    "lint:design-system": "node scripts/lint-design-system.mjs"
+  },
+  "devDependencies": {
+    "typescript": "^5.9.0"
   }
 }
