@@ -1,11 +1,11 @@
-import { useCallback, useEffect, useLayoutEffect, useMemo, useState, type FormEvent } from 'react';
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type FormEvent } from 'react';
 import { Button } from '@jasonkeung/design-system/button';
 import { Input } from '@jasonkeung/design-system/input';
-import { Hash, PanelLeft, PanelRight, Sparkles } from 'lucide-react';
+import { ChevronLeft, Hash, House, MessageCircle, NotebookPen, PanelLeft, PanelRight, Sparkles } from 'lucide-react';
 import type { Channel, Message, Note, Run, Target } from '../shared/domain.js';
 import { ApiError, createClient, errorMessage } from './api.js';
 import { Brain } from './components/Brain.js';
-import { ChannelDrawer, Sidebar } from './components/Sidebar.js';
+import { Sidebar } from './components/Sidebar.js';
 import { Thread } from './components/Thread.js';
 
 function TokenForm({ onToken }: { onToken: (token: string) => void }) {
@@ -58,6 +58,14 @@ function readToken() {
 
 const emptyWorkspace: WorkspaceData = { channels: [], messages: [], targets: [], runs: [], notes: [] };
 
+type MobileView = 'home' | 'thread' | 'brain';
+const mobileQuery = '(width < 768px)';
+const mobileTabs = [
+  { view: 'home', title: 'Home', Icon: House },
+  { view: 'thread', title: 'Chat', Icon: MessageCircle },
+  { view: 'brain', title: 'Brain', Icon: NotebookPen },
+] as const;
+
 export function App() {
   const [token, setToken] = useState<string>();
   useLayoutEffect(() => { setToken(readToken()); }, []);
@@ -69,16 +77,51 @@ export function App() {
   const [revision, setRevision] = useState(0);
   const [sidebar, setSidebar] = useState(true);
   const [brain, setBrain] = useState(true);
-  const [mobileView, setMobileView] = useState<'thread' | 'brain'>('thread');
+  const [mobile, setMobile] = useState(() => window.matchMedia?.(mobileQuery).matches ?? false);
+  const [mobileView, setMobileView] = useState<MobileView>('thread');
+  const workspace = useRef<HTMLDivElement>(null);
+  const mobileHeading = useRef<HTMLHeadingElement>(null);
+  const previousView = useRef(mobileView);
   const client = useMemo(() => createClient(token ?? ''), [token]);
   const refresh = useCallback(() => setRevision(value => value + 1), []);
+
+  useEffect(() => {
+    const query = window.matchMedia?.(mobileQuery);
+    if (!query) return;
+    const update = () => setMobile(query.matches);
+    query.addEventListener('change', update);
+    return () => query.removeEventListener('change', update);
+  }, []);
+
+  useLayoutEffect(() => {
+    const viewport = window.visualViewport;
+    const shell = workspace.current;
+    if (!mobile || !viewport || !shell) return;
+    // Safari can resize only the visual viewport when its keyboard opens.
+    const resize = () => {
+      if (viewport.scale === 1) shell.style.setProperty('--visible-height', `${viewport.height}px`);
+    };
+    resize();
+    viewport.addEventListener('resize', resize);
+    return () => {
+      viewport.removeEventListener('resize', resize);
+      shell.style.removeProperty('--visible-height');
+    };
+  }, [locked, mobile]);
+
+  useLayoutEffect(() => {
+    if (mobile && previousView.current !== mobileView) mobileHeading.current?.focus({ preventScroll: true });
+    previousView.current = mobileView;
+  }, [mobile, mobileView]);
 
   const signOut = useCallback(() => {
     localStorage.removeItem(tokenKey);
     setToken('');
     setData(emptyWorkspace);
+    setRequestedChannel('');
     setError('');
     setLocked(true);
+    setMobileView('thread');
   }, []);
 
   useEffect(() => {
@@ -95,7 +138,8 @@ export function App() {
           client.request<Target[]>('/targets', 'GET', undefined, signal),
           client.request<Run[]>('/runs', 'GET', undefined, signal),
         ]);
-        const channelId = channels.find(channel => channel.id === requestedChannel)?.id ?? channels[0]?.id;
+        const channelId = channels.find(channel => channel.id === requestedChannel)?.id
+          ?? channels.find(channel => channel.slug === 'inbox')?.id ?? channels[0]?.id;
         const [messages, notes] = channelId ? await Promise.all([
           client.request<Message[]>(`/channels/${channelId}/messages`, 'GET', undefined, signal),
           client.request<Note[]>(`/notes?channelId=${encodeURIComponent(channelId)}`, 'GET', undefined, signal),
@@ -126,16 +170,18 @@ export function App() {
     setLocked(false);
   }} />;
 
-  const channel = data.channels.find(item => item.id === (requestedChannel || data.channelId));
+  const channel = data.channels.find(item => item.id === requestedChannel)
+    ?? data.channels.find(item => item.id === data.channelId);
   const open = channel?.id === data.channelId;
   const targetId = data.targets.find(item => item.id === requestedTarget && item.enabled)?.id
     ?? data.targets.find(item => item.enabled)?.id ?? '';
+  const target = data.targets.find(item => item.id === targetId);
   const runs = data.runs.filter(run => run.channelId === channel?.id);
   const navigation = {
     channels: data.channels, current: channel?.id ?? '', targets: data.targets, targetId,
     onChannel: (id: string) => { setRequestedChannel(id); setMobileView('thread'); },
     onTarget: setRequestedTarget,
-    onSignOut: token && data.channels.length > 0 ? signOut : undefined,
+    onSignOut: token ? signOut : undefined,
     onCreate: async (name: string) => {
       const created = await client.request<Channel>('/channels', 'POST', { name, surfaceType: 'doc' });
       setData(current => ({ ...current, channels: [...current.channels, created] }));
@@ -145,10 +191,34 @@ export function App() {
   };
 
   return (
-    <div className="workspace" data-sidebar={sidebar} data-brain={brain} data-mobile-view={mobileView}>
-      <header className="workspace-bar">
+    <div className="workspace" ref={workspace} data-sidebar={sidebar} data-brain={brain} data-mobile-view={mobileView}>
+      {mobile ? <header className="mobile-bar" data-view={mobileView}>
+        {mobileView === 'home' ? (
+          <div className="mobile-home-title">
+            <Brand />
+            <h1 ref={mobileHeading} tabIndex={-1}>Home</h1>
+          </div>
+        ) : (
+          <>
+            <Button type="button" className="mobile-bar-action" size="icon" variant="ghost"
+              aria-label={mobileView === 'brain' ? 'Back to chat' : 'Back to channels'}
+              onClick={() => setMobileView(mobileView === 'brain' ? 'thread' : 'home')}>
+              <ChevronLeft aria-hidden="true" />
+            </Button>
+            <div className="mobile-channel">
+              <h1 ref={mobileHeading} tabIndex={-1}><Hash aria-hidden="true" />
+                <span>{channel?.name ?? 'Workspace'}{mobileView === 'brain' && ' · Brain'}</span>
+              </h1>
+              {mobileView === 'thread' && target && <p>{target.name} · {target.harness}</p>}
+            </div>
+            {mobileView === 'thread' && (
+              <Button type="button" className="mobile-bar-action" variant="ghost" size="icon" aria-label="Open channel brain"
+                disabled={!channel} onClick={() => setMobileView('brain')}><NotebookPen aria-hidden="true" /></Button>
+            )}
+          </>
+        )}
+      </header> : <header className="workspace-bar">
         <div className="workspace-brand">
-          <ChannelDrawer {...navigation} />
           <Button className="desktop-toggle" variant="ghost" size="icon" aria-label={sidebar ? 'Hide navigation' : 'Show navigation'} aria-expanded={sidebar}
             onClick={() => setSidebar(!sidebar)}><PanelLeft aria-hidden="true" /></Button>
           <Brand />
@@ -161,20 +231,17 @@ export function App() {
           <Button className="desktop-toggle" variant="ghost" size="icon" aria-label={brain ? 'Close channel brain' : 'Open channel brain'} aria-expanded={brain}
             onClick={() => setBrain(!brain)}><PanelRight aria-hidden="true" /></Button>
         </div>
-      </header>
-      <div className="mobile-tabs" aria-label="Channel view">
-        <Button variant="ghost" aria-pressed={mobileView === 'thread'} onClick={() => setMobileView('thread')}>Thread</Button>
-        <Button variant="ghost" aria-pressed={mobileView === 'brain'} onClick={() => setMobileView('brain')}>Surface & brain</Button>
-      </div>
+      </header>}
       {error && <div className="workspace-error" role="alert">{error} <Button size="sm" variant="outline" onClick={refresh}>Retry</Button></div>}
       <div className="workspace-grid">
-        <Sidebar {...navigation} />
+        <Sidebar {...navigation} mobile={mobile} hidden={mobile ? mobileView !== 'home' : !sidebar} />
         {channel && open ? (
           <>
             <Thread key={`thread-${channel.id}`} channel={channel} messages={data.messages} runs={runs} targets={data.targets} targetId={targetId}
-              onTarget={setRequestedTarget} client={client} refresh={refresh} />
+              onTarget={setRequestedTarget} client={client} refresh={refresh} mobile={mobile} hidden={mobile && mobileView !== 'thread'} />
             <Brain key={`brain-${channel.id}`} channel={channel} notes={data.notes} runs={runs} lineage={data.runs} targets={data.targets} client={client} refresh={refresh}
-              onClose={() => setBrain(false)}
+              onClose={mobile ? undefined : () => setBrain(false)}
+              hidden={mobile ? mobileView !== 'brain' : !brain}
               onChannelSaved={saved => setData(current => ({
                 ...current, channels: current.channels.map(item => item.id === saved.id ? saved : item),
               }))}
@@ -186,8 +253,18 @@ export function App() {
               })}
             />
           </>
-        ) : <main className="workspace-placeholder" role="status">{error ? 'Workspace unavailable' : 'Opening workspace…'}</main>}
+        ) : (!mobile || mobileView !== 'home') && <main className="workspace-placeholder" role="status">{error ? 'Workspace unavailable' : 'Opening workspace…'}</main>}
       </div>
+      {mobile && mobileView !== 'thread' && (
+        <nav className="mobile-tabs" aria-label="Workspace views">
+          {mobileTabs.map(({ view, title, Icon }) => (
+            <Button key={view} type="button" variant="ghost" aria-current={mobileView === view ? 'page' : undefined}
+              disabled={view === 'brain' && !channel} onClick={() => setMobileView(view)}>
+              <Icon aria-hidden="true" />{title}
+            </Button>
+          ))}
+        </nav>
+      )}
     </div>
   );
 }

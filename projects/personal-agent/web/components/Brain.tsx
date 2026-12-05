@@ -148,9 +148,9 @@ function RunInspector({ runs, lineage, targets, client }: { runs: Run[]; lineage
   );
 }
 
-export function Brain({ channel, notes, runs, lineage, targets, client, refresh, onChannelSaved, onNoteSaved, onClose }: {
+export function Brain({ channel, notes, runs, lineage, targets, client, refresh, onChannelSaved, onNoteSaved, onClose, hidden }: {
   channel: Channel; notes: Note[]; runs: Run[]; lineage: Run[]; targets: Target[]; client: Client; refresh: () => void;
-  onChannelSaved: (channel: Channel) => void; onNoteSaved: (note: Note) => void; onClose: () => void;
+  onChannelSaved: (channel: Channel) => void; onNoteSaved: (note: Note) => void; onClose?: () => void; hidden: boolean;
 }) {
   async function save(fields: Partial<Channel>) {
     onChannelSaved(await client.request<Channel>(`/channels/${channel.id}`, 'PATCH', fields));
@@ -158,11 +158,13 @@ export function Brain({ channel, notes, runs, lineage, targets, client, refresh,
   }
 
   return (
-    <aside className="brain" aria-label="Channel brain">
-      <div className="brain-heading">
-        <h2>Channel brain</h2>
-        <Button size="icon" variant="ghost" className="desktop-toggle" aria-label="Hide channel brain" onClick={onClose}><PanelRightClose aria-hidden="true" /></Button>
-      </div>
+    <aside className="brain" aria-label="Channel brain" hidden={hidden}>
+      {onClose && (
+        <div className="brain-heading">
+          <h2>Channel brain</h2>
+          <Button size="icon" variant="ghost" aria-label="Hide channel brain" onClick={onClose}><PanelRightClose aria-hidden="true" /></Button>
+        </div>
+      )}
       <Tabs defaultValue="doc" className="brain-tabs">
         <TabsList variant="line" aria-label="Channel brain views" className="brain-tabs-list">
           <TabsTrigger value="doc"><FileText size={15} aria-hidden="true" /> Live doc</TabsTrigger>

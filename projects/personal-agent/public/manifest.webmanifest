@@ -1,6 +1,6 @@
 {
   "name": "Personal Agent",
-  "short_name": "Personal Agent",
+  "short_name": "Agent",
   "id": "/",
   "start_url": "/",
   "scope": "/",
