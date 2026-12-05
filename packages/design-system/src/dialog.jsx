@@ -12,7 +12,7 @@ function DialogOverlay({ className, ...props }) {
     <Primitive.DialogBackdrop
       data-slot="dialog-backdrop"
       className={cn(
-        "fixed inset-0 bg-black/50 transition-opacity data-starting-style:opacity-0 data-ending-style:opacity-0 motion-reduce:transition-none",
+        "fixed inset-0 bg-[var(--backdrop)] backdrop-blur-[2px] transition-opacity duration-[var(--duration-base)] ease-[var(--ease-out)] data-starting-style:opacity-0 data-ending-style:opacity-0 motion-reduce:transition-none",
         className
       )}
       {...props}
@@ -20,6 +20,7 @@ function DialogOverlay({ className, ...props }) {
   )
 }
 
+/** @param {import("react").ComponentProps<typeof Primitive.DialogContent> & { showCloseButton?: boolean }} props */
 function DialogContent({ className, children, showCloseButton = true, ...props }) {
   return (
     <>
@@ -27,8 +28,13 @@ function DialogContent({ className, children, showCloseButton = true, ...props }
       <Primitive.DialogContent
         data-slot="dialog-content"
         className={cn(
-          "fixed grid max-h-[calc(var(--visual-viewport-height,100dvh)-2rem)] w-[calc(100%-2rem)] max-w-lg gap-4 overflow-y-auto rounded-xl border border-border bg-popover p-6 text-popover-foreground shadow-lg outline-none transition-opacity data-starting-style:opacity-0 data-ending-style:opacity-0 motion-reduce:transition-none",
-          "data-[presentation=dialog]:inset-0 data-[presentation=dialog]:m-auto data-[presentation=dialog]:h-fit",
+          "fixed grid max-h-[calc(var(--visual-viewport-height,100dvh)-2rem)] w-[calc(100%-2rem)] max-w-lg gap-4 overflow-y-auto overscroll-contain rounded-[var(--radius-xl)] border border-border bg-popover p-5 text-popover-foreground shadow-[var(--shadow-lg)] outline-none",
+          "transition-[opacity,transform] duration-[var(--duration-base)] ease-[var(--ease-out)] data-starting-style:opacity-0 data-ending-style:opacity-0 motion-reduce:transition-none",
+          "data-[presentation=dialog]:inset-0 data-[presentation=dialog]:m-auto data-[presentation=dialog]:h-fit data-[presentation=dialog]:data-starting-style:[transform:scale(0.97)] data-[presentation=dialog]:data-ending-style:[transform:scale(0.97)]",
+          // The SDK drives the sheet's vertical position and drag with top and translate.
+          "data-[presentation=sheet]:inset-x-0 data-[presentation=sheet]:w-full data-[presentation=sheet]:max-w-none data-[presentation=sheet]:max-h-[calc(var(--visual-viewport-height,100dvh)-max(.75rem,env(safe-area-inset-top)))]",
+          "data-[presentation=sheet]:rounded-b-none data-[presentation=sheet]:border-x-0 data-[presentation=sheet]:border-b-0 data-[presentation=sheet]:pb-[max(1.25rem,env(safe-area-inset-bottom))] data-[presentation=sheet]:pl-[max(1.25rem,env(safe-area-inset-left))] data-[presentation=sheet]:pr-[max(1.25rem,env(safe-area-inset-right))]",
+          "data-[presentation=sheet]:data-starting-style:[transform:translateY(1rem)] data-[presentation=sheet]:data-ending-style:[transform:translateY(1rem)]",
           className
         )}
         {...props}
@@ -54,7 +60,7 @@ function DialogFooter({ className, ...props }) {
 
 /** @param {import("react").ComponentProps<typeof Primitive.DialogTitle>} props */
 function DialogTitle({ className, ...props }) {
-  return <Primitive.DialogTitle data-slot="dialog-title" className={cn("text-lg leading-tight font-semibold", className)} {...props} />
+  return <Primitive.DialogTitle data-slot="dialog-title" className={cn("font-[family-name:var(--font-display)] text-xl leading-tight font-bold uppercase tracking-[var(--tracking-display-xs)]", className)} {...props} />
 }
 
 function DialogDescription({ className, ...props }) {

@@ -10,7 +10,7 @@ function FieldLabel({ className, ...props }) {
   return (
     <Primitive.FieldLabel
       data-slot="field-label"
-      className={cn("text-sm font-medium data-disabled:opacity-70 data-invalid:text-destructive", className)}
+      className={cn("text-sm font-medium data-disabled:opacity-70 data-invalid:text-[color:var(--danger-text,var(--destructive))]", className)}
       {...props}
     />
   )
@@ -27,7 +27,7 @@ function FieldDescription({ className, ...props }) {
 }
 
 function FieldError({ className, ...props }) {
-  return <Primitive.FieldError data-slot="field-error" className={cn("text-sm text-destructive", className)} {...props} />
+  return <Primitive.FieldError data-slot="field-error" className={cn("text-sm text-[color:var(--danger-text,var(--destructive))]", className)} {...props} />
 }
 
 export { Field, FieldLabel, FieldDescription, FieldError }

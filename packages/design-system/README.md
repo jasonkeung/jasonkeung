@@ -14,6 +14,8 @@ import { toast, Toaster } from '@jasonkeung/design-system/toast';
 
 Theme tokens live in `src/tokens.css` and are imported once in `projects/site/web/src/index.css` directly after `@layer ui-sdk;` and `@import "tailwindcss";`.
 
+Run `npm run lint:design-system` from the repository root. CI runs the same check for direct UI SDK React imports in projects, legacy JSX composition props and providers, broad `transition-all` utilities in shared primitives, and the UI SDK layer declaration in both web stylesheets.
+
 ## Adding Components
 
 `components.json` is configured for `shadcn@4.24.0` (`style: "ui-sdk-nova"`, `tsx: false`, `rsc: false`, `iconLibrary: "lucide"`). Run `add` from this directory:

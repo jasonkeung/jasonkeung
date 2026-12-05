@@ -8,7 +8,7 @@ function Checkbox({ className, ...props }) {
     <CheckboxPrimitive
       data-slot="checkbox"
       className={cn(
-        "peer inline-flex size-4 shrink-0 items-center justify-center rounded-[4px] border border-input outline-none transition-colors focus-visible:ring-3 focus-visible:ring-ring/50 data-disabled:cursor-not-allowed data-disabled:opacity-50 data-checked:border-primary data-checked:bg-primary data-indeterminate:border-primary data-indeterminate:bg-primary text-primary-foreground aria-invalid:border-destructive",
+        "peer inline-flex size-4 shrink-0 items-center justify-center rounded-[var(--radius-sm)] border border-input bg-card text-primary-foreground outline-none transition-[background-color,border-color,box-shadow] duration-[var(--duration-fast)] ease-[var(--ease-standard)] motion-reduce:transition-none focus-visible:ring-2 focus-visible:ring-ring data-disabled:cursor-not-allowed data-disabled:opacity-50 data-checked:border-primary data-checked:bg-primary data-indeterminate:border-primary data-indeterminate:bg-primary aria-invalid:border-[color:var(--danger-text,var(--destructive))]",
         className
       )}
       {...props}

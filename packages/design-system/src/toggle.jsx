@@ -4,7 +4,7 @@ import { cva } from "class-variance-authority"
 import { cn } from "./utils.js"
 
 const toggleVariants = cva(
-  "inline-flex items-center justify-center gap-2 rounded-lg text-sm font-medium outline-none transition-colors hover:bg-muted hover:text-foreground focus-visible:ring-3 focus-visible:ring-ring/50 data-disabled:opacity-50 data-pressed:bg-accent data-pressed:text-accent-foreground [&_svg]:pointer-events-none [&_svg:not([class*='size-'])]:size-4",
+  "inline-flex items-center justify-center gap-2 rounded-[var(--radius-md)] text-sm font-medium outline-none transition-[background-color,border-color,color,scale,box-shadow] duration-[var(--duration-fast)] ease-[var(--ease-standard)] [@media(hover:hover)]:not-data-pressed:hover:bg-muted [@media(hover:hover)]:data-pressed:hover:bg-[var(--surface-strong-hover,var(--primary))] not-disabled:not-data-disabled:active:scale-[0.98] motion-reduce:transition-none motion-reduce:not-disabled:not-data-disabled:active:scale-100 focus-visible:ring-2 focus-visible:ring-ring data-disabled:opacity-50 data-pressed:bg-primary data-pressed:text-primary-foreground data-pressed:border-primary [&_svg]:pointer-events-none [&_svg:not([class*='size-'])]:size-4",
   {
     variants: {
       variant: { default: "bg-transparent", outline: "border border-input bg-transparent" },
@@ -14,6 +14,7 @@ const toggleVariants = cva(
   }
 )
 
+/** @param {import("react").ComponentProps<typeof TogglePrimitive> & import("class-variance-authority").VariantProps<typeof toggleVariants>} props */
 function Toggle({ className, variant, size, ...props }) {
   return (
     <TogglePrimitive
