@@ -1,9 +1,11 @@
 import { useState, type FormEvent } from 'react';
 import { Button } from '@jasonkeung/design-system/button';
 import { Input } from '@jasonkeung/design-system/input';
+import { SegmentedControl, SegmentedControlItem } from '@jasonkeung/design-system/segmented-control';
 import { Box, Check, ChevronRight, Hash, LogOut, Pencil, Plus } from 'lucide-react';
 import type { Agent, AgentCreation, AgentUpdate, Channel } from '../../shared/domain.js';
 import { errorMessage } from '../api.js';
+import { isTheme, type Theme } from '../theme.js';
 import { AgentForm } from './AgentForm.js';
 
 interface NavigationProps {
@@ -18,13 +20,15 @@ interface NavigationProps {
   onEditAgent: (id: string, fields: AgentUpdate) => Promise<void>;
   onCreate: (name: string) => Promise<void>;
   onSignOut?: () => void;
+  theme: Theme;
+  onThemeChange: (theme: Theme) => void;
   mobile: boolean;
   hidden: boolean;
 }
 
 export function Sidebar({
   channels, current, onChannel, agents, boatMode, agentId, onAgent, onCreateAgent, onEditAgent,
-  onCreate, onSignOut, mobile, hidden,
+  onCreate, onSignOut, theme, onThemeChange, mobile, hidden,
 }: NavigationProps) {
   const [creating, setCreating] = useState(false);
   const [name, setName] = useState('');
@@ -100,7 +104,7 @@ export function Sidebar({
                     aria-label={agent.name} aria-description={caption}
                     aria-pressed={agentId === agent.id} disabled={!agent.enabled} onClick={() => onAgent(agent.id)}>
                     <Box aria-hidden="true" />
-                    <span>{agent.name}<small>{caption}</small></span>
+                    <span>{agent.name}<small className="technical">{caption}</small></span>
                     {agentId === agent.id && <Check className="agent-check" aria-hidden="true" />}
                   </Button>
                   <Button type="button" className="edit-agent" variant="ghost" size="icon"
@@ -113,12 +117,20 @@ export function Sidebar({
             );
           })}
         </ul>
+      </nav>
+      <footer className="sidebar-settings">
+        <SegmentedControl aria-label="Theme" value={theme} className="theme-control"
+          onValueChange={value => { if (isTheme(value)) onThemeChange(value); }}>
+          <SegmentedControlItem value="light">Light</SegmentedControlItem>
+          <SegmentedControlItem value="dark">Dark</SegmentedControlItem>
+          <SegmentedControlItem value="jaycee">Jaycee</SegmentedControlItem>
+        </SegmentedControl>
         {onSignOut && (
-          <Button type="button" className="navigation-item sign-out" variant="ghost" onClick={onSignOut}>
+          <Button type="button" className="sign-out" variant="ghost" onClick={onSignOut}>
             <LogOut aria-hidden="true" /> Sign out
           </Button>
         )}
-      </nav>
+      </footer>
     </aside>
   );
 }

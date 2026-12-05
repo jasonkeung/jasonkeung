@@ -122,7 +122,7 @@ function ComposerOptions({ agents, agentId, onAgent, newConversation, onNewConve
               <Button className="sheet-agent" type="button" variant="ghost"
                 aria-pressed={item.id === agentId} onClick={() => onAgent(item.id)}>
                 <Box aria-hidden="true" />
-                <span>{item.name}<small>{item.harness}</small></span>
+                <span>{item.name}<small className="technical">{item.harness}</small></span>
                 {item.id === agentId && <Check className="agent-check" aria-hidden="true" />}
               </Button>
             </li>

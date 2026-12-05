@@ -18,12 +18,50 @@ beforeEach(() => {
 afterEach(() => {
   cleanup();
   localStorage.clear();
+  delete document.documentElement.dataset.theme;
   history.replaceState(null, '', '/');
   vi.unstubAllGlobals();
   if (getAnimations) Object.defineProperty(Element.prototype, 'getAnimations', getAnimations);
   else Reflect.deleteProperty(Element.prototype, 'getAnimations');
   vi.restoreAllMocks();
   expect(reactMessages).toEqual([]);
+});
+
+it('switches themes and restores the saved selection over the system preference', async () => {
+  vi.stubGlobal('matchMedia', (media: string) => ({
+    media, matches: media === '(prefers-color-scheme: dark)', addEventListener: vi.fn(), removeEventListener: vi.fn(),
+  }));
+  vi.stubGlobal('fetch', vi.fn(async (path: string) => Response.json(
+    path === '/api/channels' ? [{ id: 'inbox', name: 'Inbox', slug: 'inbox' }] : [],
+  )));
+  const { unmount } = render(<StrictMode><meta name="theme-color" content="#F9F4EC" /><App /></StrictMode>);
+  await screen.findByRole('textbox', { name: 'Message Inbox' });
+  const group = within(screen.getByRole('radiogroup', { name: 'Theme' }));
+  const meta = document.querySelector('meta[name="theme-color"]');
+
+  expect(group.getByRole('radio', { name: 'Dark' })).toBeChecked();
+  expect(document.documentElement).toHaveAttribute('data-theme', 'dark');
+  expect(meta).toHaveAttribute('content', '#02020A');
+
+  for (const [label, theme, color] of [
+    ['Light', 'light', '#F9F4EC'],
+    ['Dark', 'dark', '#02020A'],
+    ['Jaycee', 'jaycee', '#FCEEF6'],
+  ]) {
+    const option = group.getByRole('radio', { name: label });
+    fireEvent.click(option);
+    expect(option).toBeChecked();
+    expect(document.documentElement).toHaveAttribute('data-theme', theme);
+    expect(localStorage.getItem('personal-agent-theme')).toBe(theme);
+    expect(meta).toHaveAttribute('content', color);
+  }
+
+  unmount();
+  render(<><meta name="theme-color" content="#02020A" /><App /></>);
+  await screen.findByRole('textbox', { name: 'Message Inbox' });
+  expect(screen.getByRole('radio', { name: 'Jaycee' })).toBeChecked();
+  expect(document.documentElement).toHaveAttribute('data-theme', 'jaycee');
+  expect(document.querySelector('meta[name="theme-color"]')).toHaveAttribute('content', '#FCEEF6');
 });
 
 it('creates and edits an agent, selects it, and sends a prompt to it', async () => {
@@ -227,7 +265,7 @@ it('navigates Home, Chat and Runs on mobile and sends with composer options', as
   render(<><style>{'[popover][data-open] { display: block !important }'}</style><App /></>);
 
   expect(await screen.findByRole('textbox', { name: 'Message Inbox' })).toHaveAttribute('rows', '1');
-  expect(screen.getByText('Main · codex', { selector: 'header p' })).toBeVisible();
+  expect(within(screen.getByRole('banner')).getByText('Main ·', { selector: 'p' })).toHaveTextContent('Main · codex');
   const tabs = screen.getByRole('navigation', { name: 'Workspace views' });
   const tab = (name: string) => within(tabs).getByRole('button', { name });
   expect(within(tabs).getAllByRole('button')).toHaveLength(3);
@@ -235,6 +273,7 @@ it('navigates Home, Chat and Runs on mobile and sends with composer options', as
   fireEvent.click(tab('Home'));
   const home = screen.getByRole('navigation', { name: 'Workspace navigation' });
   expect(tab('Home')).toHaveAttribute('aria-current', 'page');
+  expect(screen.getByRole('radiogroup', { name: 'Theme' })).toBeVisible();
   expect(within(home).getByRole('heading', { name: 'Agents' })).toBeVisible();
   fireEvent.click(within(home).getByRole('button', { name: 'New agent' }));
   const form = within(screen.getByRole('form', { name: 'New agent' }));

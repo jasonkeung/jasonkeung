@@ -25,9 +25,10 @@ npx shadcn@latest add <component>
 
 New `src/*.jsx` files are automatically exported via `"./*": "./src/*.jsx"` in `package.json`. Keep internal imports relative (e.g. `./utils.js`, `./button.jsx`) so workspace consumers resolve them without extra alias configuration.
 
-## UI SDK Documentation & Agent Skill
+## Design Principles & Agent Skills
 
-- **Repository**: https://github.com/vercel-labs/ui
+- **Jason Keung Design Skill:** [`.agents/skills/jason-keung-design/SKILL.md`](../../.agents/skills/jason-keung-design/SKILL.md) (brand identity, UI SDK/shadcn usage, accessibility, motion, responsive layout, React performance, plus [brand foundations](../../.agents/skills/jason-keung-design/references/brand-foundations.md))
+- **UI SDK Repository**: https://github.com/vercel-labs/ui
 - **Docs**: https://ui-sdk.dev/docs
 - **LLM indexes**:
   - https://ui-sdk.dev/llms.txt
