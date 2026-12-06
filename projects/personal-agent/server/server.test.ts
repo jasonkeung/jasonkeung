@@ -7,6 +7,8 @@ import type { AddressInfo } from 'node:net';
 import type { Agent, Channel, Message, Run, RunEvent } from '../shared/domain.js';
 import { BoatHarnessAdapter, FakeHarnessAdapter } from './boat.js';
 import { createApp } from './main.js';
+import { RunService } from './runs.js';
+import * as storeModule from './store.js';
 import { appendEvent } from './store.js';
 
 let directory: string;
@@ -60,8 +62,42 @@ beforeEach(async () => {
 });
 
 afterEach(async () => {
+  vi.restoreAllMocks();
   await stop();
   await rm(directory, { recursive: true, force: true });
+});
+
+describe('personal agent authentication', () => {
+  it('rejects production startup without a token before opening the store or reconciling runs', async () => {
+    const openStore = vi.spyOn(storeModule, 'createStore');
+    const reconcile = vi.spyOn(RunService.prototype, 'reconcileInFlightRuns');
+    await expect(createApp({ env: { NODE_ENV: 'production', PERSONAL_AGENT_DATA_DIR: directory } }))
+      .rejects.toThrow('PERSONAL_AGENT_AUTH_TOKEN is required when NODE_ENV=production.');
+    expect(openStore).not.toHaveBeenCalled();
+    expect(reconcile).not.toHaveBeenCalled();
+    expect(await readdir(directory)).toEqual([]);
+  });
+
+  it('rejects production startup with a whitespace-only token', async () => {
+    await expect(start({ NODE_ENV: 'production', PERSONAL_AGENT_AUTH_TOKEN: ' \t ' }))
+      .rejects.toThrow('PERSONAL_AGENT_AUTH_TOKEN is required when NODE_ENV=production.');
+  });
+
+  it.each([
+    ['explicitly opted-in production', {
+      NODE_ENV: 'production', PERSONAL_AGENT_ALLOW_INSECURE_LOCAL_AUTH: '1', PERSONAL_AGENT_AUTH_TOKEN: ' \t ',
+    }],
+    ['default local development', {}],
+  ])('allows unauthenticated access in %s', async (_mode, env) => {
+    await start(env);
+    await read(await request('/api/channels'));
+  });
+
+  it('requires a valid bearer token in production', async () => {
+    await start({ NODE_ENV: 'production', PERSONAL_AGENT_AUTH_TOKEN: ' production-token ' });
+    await read(await request('/api/channels'), 401);
+    await read(await request('/api/channels', 'GET', undefined, { Authorization: 'Bearer production-token' }));
+  });
 });
 
 describe('personal agent API and worker', () => {

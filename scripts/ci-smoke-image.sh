@@ -35,6 +35,16 @@ trap cleanup EXIT
 
 args=()
 if [[ $service == personal-agent ]]; then
+  container="personal-agent-no-auth-${work##*/}"
+  status=0
+  timeout --kill-after=5s 15s docker run --rm --name "$container" "$image" > "$work/no-auth.log" 2>&1 || status=$?
+  if (( status != 1 )) ||
+    ! grep -q '^Error: PERSONAL_AGENT_AUTH_TOKEN is required when NODE_ENV=production\.' "$work/no-auth.log"; then
+    echo "Expected the Personal Agent image to exit with an auth configuration error." >&2
+    cat "$work/no-auth.log" >&2
+    exit 1
+  fi
+  container=
   # Use a non-default port to verify the Docker healthcheck honors PORT.
   port=3031
   args=(-e PORT="$port" -e PERSONAL_AGENT_AUTH_TOKEN=ci-smoke-token)

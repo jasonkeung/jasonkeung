@@ -18,7 +18,7 @@ from uuid import UUID
 from fastapi import APIRouter, Body, HTTPException, Request, Response
 from pydantic import ValidationError
 
-from .auth import Authenticated, CatalogDB, Principal
+from .auth import Authenticated, CatalogDB, Principal, Scope
 from .router import (
     EditCreate,
     PrivateRoute,
@@ -270,7 +270,7 @@ TOOLS: list[dict[str, Any]] = [
 ]
 
 # Per-tool scope requirements, identical to the router dependencies.
-TOOL_SCOPES: dict[str, str] = {
+TOOL_SCOPES: dict[str, Scope] = {
     "search_media": "catalog:read",
     "list_assets": "catalog:read",
     "get_transcript": "catalog:read",
@@ -433,7 +433,7 @@ def _call_tool(
     scope = TOOL_SCOPES.get(name)
     if scope is None:
         raise ValueError(f"Unknown tool: {name}")
-    if not principal.permits(scope):  # type: ignore[arg-type]
+    if not principal.permits(scope):
         return _tool_error("Token scope is insufficient")
 
     try:
@@ -483,7 +483,7 @@ def _handle_message(
         return _error(request_id, METHOD_NOT_FOUND, f"Method not found: {method}")
     except (TypeError, ValueError, KeyError) as exc:
         return _error(request_id, INVALID_PARAMS, str(exc))
-    except Exception as exc:  # noqa: BLE001 - surface internal errors to the client
+    except Exception as exc:
         return _error(request_id, INTERNAL_ERROR, type(exc).__name__)
     return {"jsonrpc": "2.0", "id": request_id, "result": result}
 

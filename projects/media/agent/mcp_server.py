@@ -314,7 +314,7 @@ def handle_message(client: MediaClient, message: dict[str, Any]) -> dict[str, An
         return _error(request_id, METHOD_NOT_FOUND, f"Method not found: {method}")
     except (TypeError, ValueError, KeyError) as exc:
         return _error(request_id, INVALID_PARAMS, str(exc))
-    except Exception as exc:  # noqa: BLE001 - surface internal errors to the client
+    except Exception as exc:
         return _error(request_id, INTERNAL_ERROR, type(exc).__name__)
     return {"jsonrpc": "2.0", "id": request_id, "result": result}
 

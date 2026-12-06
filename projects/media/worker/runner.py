@@ -39,7 +39,7 @@ def execute(queue: MediaQueue, store: BlobStore, job: Job, scratch_root: Path) -
         process(queue, store, job, scratch_root)
     except (MediaError, StorageError) as exc:
         error = str(exc)
-    except Exception as exc:  # noqa: BLE001
+    except Exception as exc:
         # Decoder and database exceptions can include private request or media data.
         error = type(exc).__name__
     try:
@@ -121,7 +121,7 @@ def _run_startup_backfill(
             run_startup_backfill(
                 MediaQueue(pool), store, owner_id, Path(workdir), log
             )
-    except Exception as exc:  # noqa: BLE001
+    except Exception as exc:
         # Startup backfill must never crash the main worker poll loop.
         log("backfill_failed", level=logging.ERROR, error=type(exc).__name__)
 

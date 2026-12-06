@@ -205,6 +205,6 @@ def render_edit(
                 "error": None,
             },
         )
-    except Exception as exc:  # noqa: BLE001
+    except Exception as exc:
         queue.update_edit(job, {"status": "failed", "error": _sanitize_error(exc)})
         raise
