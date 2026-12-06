@@ -9,6 +9,7 @@ A small monorepo for a private media library, six games, the Design Field Guide,
 | `projects/media/backend` | FastAPI Media and Games API and database migrations |
 | `projects/media/worker` | Background metadata, thumbnail, and playback processing |
 | `projects/media/macos` | macOS companion and camera sync daemon |
+| `projects/usage-bar` | Native macOS menu bar app for ChatGPT and Antigravity usage limits |
 | `packages/design-system` | Shared theme tokens and React UI primitives |
 
 ## Run locally
