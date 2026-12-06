@@ -1,6 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import * as webPush from 'web-push';
-import { mentionHandles, threadUrl, type Message, type MuteLevel, type Notification, type Run, type Scope, type Thread } from '../shared/domain.js';
+import { threadUrl, type Message, type MuteLevel, type Notification, type Run, type Scope, type Thread } from '../shared/domain.js';
+import { allowedChannels, channelMembership, requireHuman } from './access.js';
 import { HttpError } from './http-error.js';
 import { now, type Store, type StoreReader, type StoreWriter } from './store.js';
 
@@ -25,31 +26,33 @@ function snippet(content: string) {
   return content.replace(/\s+/g, ' ').trim().slice(0, 360);
 }
 
-export async function notifyMessage(writer: StoreWriter, thread: Thread, message: Message, root: boolean) {
-  const { channelId, workspaceId, ownerId: userId } = thread;
-  if (message.actorId === userId || message.actorType === 'system') return;
-  const mentioned = mentionHandles(message.kind === 'widget_event' ? '' : message.content).has(userId.toLowerCase()) ||
-    message.mentions.includes(userId);
-  // M1 authorizes only the channel owner. Channel membership expands in M3.
-  if (!root && !mentioned) {
-    const participant = await writer.one('threadPrefs', { threadId: thread.id, userId, participating: true });
-    const author = participant ?? await writer.one('messages', { threadId: thread.id, actorType: 'human', actorId: userId });
-    if (!author) return;
-  }
-  const level = await effectiveMute(writer, channelId, userId, root ? undefined : thread.id);
-  if (!acceptsNotification(level, mentioned)) return;
-  const activity = root ? 'started a thread' : message.kind === 'widget_event' ? 'updated a widget' : 'replied';
-  await saveNotification(writer, {
-    workspaceId, userId, channelId, threadId: thread.id, messageId: message.id,
-    kind: message.kind === 'widget_event' ? 'widget_event' : mentioned ? 'mention' : root ? 'thread_root' : 'thread_reply',
-    title: `${message.authorName} ${activity}`,
-    body: snippet(message.content) || message.uiBlocks[0]?.title || 'Open the thread to view the reply.',
+export async function notifyMessage(writer: StoreWriter, thread: Thread, message: Message, root: boolean, mentionedUsers: string[]) {
+  if (message.actorType === 'system') return;
+  const { channelId, workspaceId } = thread;
+  const participants = root ? undefined : (await writer.find('threadPrefs', { threadId: thread.id, participating: true }));
+  const members = await writer.find('channelMembers', {
+    channelId, ...(participants ? { userId: participants.map(participant => participant.userId) } : {}),
   });
+  const users = await writer.find('workspaceUsers', { workspaceId, id: members.map(member => member.userId), revokedAt: null });
+  const activity = root ? 'started a thread' : message.kind === 'widget_event' ? 'updated a widget' : 'replied';
+  for (const { id: userId } of users) {
+    if (message.actorId === userId) continue;
+    const mentioned = mentionedUsers.includes(userId);
+    const level = await effectiveMute(writer, channelId, userId, root ? undefined : thread.id);
+    if (!acceptsNotification(level, mentioned)) continue;
+    await saveNotification(writer, {
+      workspaceId, userId, channelId, threadId: thread.id, messageId: message.id,
+      kind: message.kind === 'widget_event' ? 'widget_event' : mentioned ? 'mention' : root ? 'thread_root' : 'thread_reply',
+      title: `${message.authorName} ${activity}`,
+      body: snippet(message.content) || message.uiBlocks[0]?.title || 'Open the thread to view the reply.',
+    });
+  }
 }
 
 export async function notifyRun(writer: StoreWriter, run: Run) {
   if (run.status !== 'failed' && run.status !== 'indeterminate' && run.status !== 'completed') return;
   const userId = run.ownerId;
+  if (!await channelMembership(writer, run, run.channelId)) return;
   const level = await effectiveMute(writer, run.channelId, userId, run.threadId);
   if (!acceptsNotification(level, false)) return;
   const completed = run.status === 'completed';
@@ -113,24 +116,30 @@ export class NotificationService {
   }
 
   list(scope: Scope, unreadOnly: boolean) {
-    return this.store.query(reader => reader.find('notifications',
-      { ...scopeFields(scope), ...(unreadOnly ? { readAt: null } : {}) }, { descending: true }));
+    return this.store.query(async reader => reader.find('notifications',
+      { ...scopeFields(scope), channelId: await allowedChannels(reader, scope), ...(unreadOnly ? { readAt: null } : {}) }, { descending: true }));
   }
 
   read(scope: Scope, id?: string) {
     return this.store.atomic(async writer => {
-      const filters = { ...scopeFields(scope), ...(id ? { id } : { readAt: null }) };
+      const filters = { ...scopeFields(scope), channelId: await allowedChannels(writer, scope), ...(id ? { id } : { readAt: null }) };
       const items = await writer.find('notifications', filters, { lock: true });
       if (id && !items.length) throw new HttpError(404, 'Notification not found.');
       const timestamp = now();
-      const unread = items.filter(item => !item.readAt);
+      const unread = [];
+      for (const item of items) {
+        if (await channelMembership(writer, scope, item.channelId, 'keyShare')) {
+          if (!item.readAt) unread.push(item);
+        } else if (id) throw new HttpError(404, 'Notification not found.');
+      }
       for (const item of unread) await writer.save('notifications', { ...item, readAt: timestamp });
-      if (unread.length) writer.emit({ ...scope, type: 'notification.updated', entityId: id ?? 'all' });
+      if (unread.length) writer.emit({ workspaceId: scope.workspaceId, ownerId: scope.ownerId, type: 'notification.updated', entityId: id ?? 'all' });
       return { count: unread.length };
     });
   }
 
   subscribe(scope: Scope, { endpoint, p256dh, auth, userAgent }: { endpoint: string; p256dh: string; auth: string; userAgent?: string }) {
+    requireHuman(scope);
     if (!this.vapid) throw new HttpError(409, 'Push alerts are unavailable.');
     if (!validEndpoint(endpoint) || !validKey(p256dh, 65) || !validKey(auth, 16)) {
       throw new HttpError(400, 'Invalid browser push subscription.');
@@ -149,6 +158,7 @@ export class NotificationService {
   }
 
   unsubscribe(scope: Scope, endpoint: string) {
+    requireHuman(scope);
     return this.store.atomic(async writer => {
       await writer.lockKey(['push-subscription', scope.workspaceId, scope.ownerId, endpoint]);
       const item = await writer.one('pushSubscriptions', { ...scopeFields(scope), endpoint });
@@ -162,7 +172,7 @@ export class NotificationService {
       notification: await reader.one('notifications', { ...scopeFields(scope), id }),
       subscriptions: await reader.find('pushSubscriptions', scopeFields(scope)),
     }));
-    if (!notification) return;
+    if (!notification || !await this.store.query(reader => channelMembership(reader, scope, notification.channelId))) return;
     const payload = JSON.stringify({ title: notification.title, body: notification.body,
       url: threadUrl(notification.channelId, notification.threadId) });
     await Promise.all(subscriptions.map(async ({ id, endpoint, p256dh, auth }) => {

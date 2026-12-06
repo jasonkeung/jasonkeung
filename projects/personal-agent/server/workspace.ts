@@ -1,9 +1,10 @@
 import { randomUUID } from 'node:crypto';
-import type { Agent, AgentCreation, AgentUpdate, Channel, Scope } from '../shared/domain.js';
+import type { Agent, AgentCreation, AgentUpdate, Channel, Run, Scope } from '../shared/domain.js';
+import { allowedChannels, requireHuman } from './access.js';
 import type { HarnessAdapter } from './boat.js';
 import { HttpError } from './http-error.js';
 import { requireChannel } from './board.js';
-import { agentHandleLock, isSeedAgent, now, scopeOf, timestampKey, visibleAgent, type Store, type StoreReader, type StoredAgent } from './store.js';
+import { agentHandleLock, isSeedAgent, now, ownerMembership, scopeOf, timestampKey, visibleAgent, type Store, type StoreReader, type StoredAgent } from './store.js';
 
 type ChannelFields = Pick<Channel, 'name' | 'description'>;
 
@@ -25,24 +26,26 @@ export class Workspace {
 
   constructor(
     private readonly store: Store,
-    readonly mode: Agent['adapter'] = 'fake',
+    readonly mode: Run['adapter'] = 'fake',
     private readonly boat?: HarnessAdapter,
   ) {}
 
   channels(scope: Scope) {
-    return this.store.query(reader => reader.find('channels', scopeOf(scope)));
+    return this.store.query(async reader => reader.find('channels', { workspaceId: scope.workspaceId, id: await allowedChannels(reader, scope) }));
   }
 
   createChannel(scope: Scope, slug: string, fields: ChannelFields) {
+    requireHuman(scope);
     return this.store.atomic(async writer => {
       if (await writer.one('channels', { ...scopeOf(scope), slug })) {
         throw new HttpError(409, 'Channel slug already exists.');
       }
       const timestamp = now();
       const channel: Channel = {
-        ...scope, ...fields, id: randomUUID(), slug, createdAt: timestamp, updatedAt: timestamp,
+        ...scopeOf(scope), ...fields, id: randomUUID(), slug, createdAt: timestamp, updatedAt: timestamp,
       };
       await writer.save('channels', channel);
+      await writer.save('channelMembers', ownerMembership(channel));
       writer.emit({ ...scopeOf(scope), type: 'channel.updated', entityId: channel.id, channelId: channel.id });
       return channel;
     });
@@ -59,13 +62,19 @@ export class Workspace {
 
   agents(scope: Scope) {
     return this.store.query(async reader => (await reader.find('targets', { workspaceId: scope.workspaceId }))
-      .filter(agent => visibleAgent(agent, scope, this.mode)).map(publicAgent).sort((a, b) => {
+      .filter(agent => visibleAgent(agent, scope, this.mode)).map(agent => agent.ownerUserId === scope.ownerId && (!scope.actorType || scope.actorType === 'human')
+        ? publicAgent(agent)
+        : publicAgent({ ...agent, sandboxId: undefined, credentialProfile: undefined, config: {} })).sort((a, b) => {
         const rank = (id: string) => isSeedAgent(id) ? seedOrder.indexOf(id) : seedOrder.length;
         return rank(a.id) - rank(b.id);
       }));
   }
 
   async createAgent(scope: Scope, fields: AgentCreation) {
+    const actor = requireHuman(scope);
+    if (fields.actorKind !== 'external_agent' && actor.role !== 'owner') {
+      throw new HttpError(403, 'Only the workspace owner can provision a Boat agent.');
+    }
     const key = JSON.stringify([scope.workspaceId, fields.name.toLowerCase()]);
     if (this.creating.has(key)) throw new HttpError(409, 'An agent with that name is being created.');
     this.creating.add(key);
@@ -79,7 +88,8 @@ export class Workspace {
   private async provisionAgent(scope: Scope, fields: AgentCreation) {
     await this.store.query(reader => requireUniqueAgentName(reader, scope, fields.name));
     let sandboxId: string | undefined;
-    if (this.mode === 'boat') {
+    const external = fields.actorKind === 'external_agent';
+    if (!external && this.mode === 'boat') {
       if (fields.sandboxMode === 'existing') {
         sandboxId = fields.sandboxId;
         if (!sandboxId) throw new HttpError(400, 'sandboxId is required to attach an existing Boat sandbox.');
@@ -100,9 +110,9 @@ export class Workspace {
       const timestamp = now();
       const id = randomUUID();
       const agent: Agent = {
-        id, actorKind: 'internal_agent', ownerUserId: scope.ownerId, invokePolicy: 'owner_only', workspaceId: scope.workspaceId, name: fields.name, description: fields.description ?? '',
-        harness: fields.harness ?? 'codex', adapter: this.mode, enabled: true, maxDepth: 2,
-        config: fields.model ? { model: fields.model } : {}, createdAt: timestamp, updatedAt: timestamp,
+        id, actorKind: external ? 'external_agent' : 'internal_agent', ownerUserId: scope.ownerId, invokePolicy: 'owner_only', workspaceId: scope.workspaceId, name: fields.name, description: fields.description ?? '',
+        harness: external ? 'mcp' : fields.harness ?? 'codex', adapter: external ? 'external' : this.mode, enabled: true, maxDepth: 2,
+        config: !external && fields.model ? { model: fields.model } : {}, createdAt: timestamp, updatedAt: timestamp,
         ...(sandboxId ? { sandboxId } : {}),
       };
       const saved = await writer.save('targets', agent);
@@ -112,11 +122,18 @@ export class Workspace {
   }
 
   updateAgent(scope: Scope, id: string, patch: AgentUpdate) {
+    const actor = requireHuman(scope);
+    if (actor.role !== 'owner' && (patch.sandboxId || patch.harness)) {
+      throw new HttpError(403, 'Only the workspace owner can change a Boat connection.');
+    }
     return this.store.atomic(async writer => {
       await writer.lockKey(agentHandleLock(scope.workspaceId));
       const agent = await writer.one('targets', { id, workspaceId: scope.workspaceId }, { lock: 'noKeyUpdate' });
-      if (!agent || !visibleAgent(agent, scope, this.mode)) throw new HttpError(404, 'Agent not found.');
+      if (!agent || agent.ownerUserId !== scope.ownerId || !visibleAgent(agent, scope, this.mode)) throw new HttpError(404, 'Agent not found.');
       const { config, ...fields } = patch;
+      if (agent.adapter === 'external' && (fields.harness || fields.sandboxId || Object.keys(config ?? {}).length)) {
+        throw new HttpError(400, 'External agents use MCP and do not have a Boat configuration.');
+      }
       if (fields.name !== undefined) await requireUniqueAgentName(writer, scope, fields.name, id);
       Object.assign(agent, fields, { updatedAt: now() });
       for (const [key, value] of Object.entries(config ?? {})) {

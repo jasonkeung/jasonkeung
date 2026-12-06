@@ -1,7 +1,19 @@
-export type Scope = { ownerId: string; workspaceId: string };
+type Ownership = { ownerId: string; workspaceId: string };
+
+type ActorIdentity = {
+  actorType: Exclude<ActorType, 'system'>;
+  actorId: string;
+  actorName: string;
+  role: 'owner' | 'member';
+  allowedChannelIds?: string[];
+};
+
+export type AuthPrincipal = Ownership & ActorIdentity;
+export type Scope = AuthPrincipal | (Ownership & { [Key in keyof ActorIdentity]?: never });
+
 export type Data = Record<string, unknown>;
 
-export interface Channel extends Scope {
+export interface Channel extends Ownership {
   id: string;
   slug: string;
   name: string;
@@ -78,7 +90,7 @@ export type ActorType = 'human' | 'internal_agent' | 'external_agent' | 'system'
 export type MuteLevel = 'all' | 'mentions' | 'none';
 export type InvokePolicy = 'owner_only' | 'channel_members';
 
-export interface Thread extends Scope {
+export interface Thread extends Ownership {
   id: string;
   channelId: string;
   rootMessageId?: string;
@@ -130,19 +142,48 @@ export interface ThreadAgentSession {
   retiredAt?: string;
 }
 
-export interface MessageDispatch {
+export type MessageDispatch = {
   agentId: string;
   handle: string;
-  runId: string;
-  status: 'received' | 'steering' | 'steered' | 'steer_failed';
   updatedAt: string;
-  error?: string;
-}
+} & (
+  | { runId: string; status: 'received' | 'steering' | 'steered' | 'steer_failed'; error?: string }
+  | { runId?: never; status: 'queued_inbox' | 'forbidden'; error?: string }
+);
+
+export type WorkspaceUser = {
+  id: string; workspaceId: string; name: string; handle: string; role: AuthPrincipal['role']; createdAt: string; revokedAt?: string;
+};
+export type ChannelMember = {
+  channelId: string; userId: string; role: AuthPrincipal['role']; addedBy?: string; createdAt: string;
+};
+export type ChannelInvite = {
+  id: string; workspaceId: string; channelId: string; createdBy: string; role: 'member';
+  maxUses: number; uses: number; expiresAt?: string; revokedAt?: string; createdAt: string;
+};
+export type AgentToken = {
+  id: string; workspaceId: string; targetId: string; ownerUserId: string; label: string;
+  allowedChannelIds?: string[]; lastUsedAt?: string; revokedAt?: string; createdAt: string;
+};
+export type InboxItem = {
+  id: string; workspaceId: string; targetId: string; ownerUserId: string; channelId: string;
+  threadId: string; messageId: string; mentionedBy: string; excerpt: string;
+  status: 'pending' | 'acked'; ackedAt?: string; createdAt: string;
+};
+export type ChannelAgentPolicy = {
+  channelId: string; targetId: string; invokePolicy: InvokePolicy; updatedBy: string; updatedAt: string;
+};
+export type ChannelAccess = {
+  members: (ChannelMember & { name: string; handle: string })[];
+  invites: ChannelInvite[];
+  agentPolicies: { targetId: string; name: string; invokePolicy: InvokePolicy; canEdit: boolean }[];
+  canManage: boolean;
+};
 
 export type BoardEventType = 'thread.updated' | 'message.created' | 'message.updated' |
   'run.updated' | 'channel.updated' | 'agent.updated' | 'notification.created' | 'notification.updated';
 
-export interface BoardEvent extends Scope {
+export interface BoardEvent extends Ownership {
   id: string;
   type: BoardEventType;
   entityId: string;
@@ -186,7 +227,7 @@ export interface Agent {
   actorKind?: Extract<ActorType, 'internal_agent' | 'external_agent'>;
   ownerUserId?: string;
   invokePolicy?: InvokePolicy;
-  adapter: 'fake' | 'boat';
+  adapter: 'fake' | 'boat' | 'external';
   harness: string;
   sandboxId?: string;
   credentialProfile?: string;
@@ -198,6 +239,7 @@ export interface Agent {
 }
 
 export type AgentCreation = {
+  actorKind?: Agent['actorKind'];
   name: string;
   harness?: typeof agentHarnesses[number];
   description?: string;
@@ -225,7 +267,7 @@ export type RunControl =
   | { kind: 'pending'; token: string; promptId: string; expiresAt: string; messageId?: string }
   | { kind: 'confirmed' | 'unconfirmed'; token: string };
 
-export interface Run extends Scope {
+export interface Run extends Ownership {
   id: string;
   channelId: string;
   threadId?: string;
@@ -241,7 +283,7 @@ export interface Run extends Scope {
   newConversation?: boolean;
   correlationToken: string;
   targetId: string;
-  adapter: Agent['adapter'];
+  adapter: Exclude<Agent['adapter'], 'external'>;
   harness: string;
   status: RunStatus;
   input: string;

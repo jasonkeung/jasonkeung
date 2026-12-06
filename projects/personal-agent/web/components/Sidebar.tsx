@@ -2,14 +2,17 @@ import { useState, type FormEvent } from 'react';
 import { Button } from '@jasonkeung/design-system/button';
 import { Input } from '@jasonkeung/design-system/input';
 import { SegmentedControl, SegmentedControlItem } from '@jasonkeung/design-system/segmented-control';
-import { Box, ChevronRight, Hash, LogOut, Pencil, Plus } from 'lucide-react';
+import { Box, Cable, ChevronRight, Hash, LogOut, Pencil, Plus } from 'lucide-react';
 import type { Agent, AgentCreation, AgentUpdate, Channel } from '../../shared/domain.js';
-import { errorMessage } from '../api.js';
+import { errorMessage, type Client } from '../api.js';
 import { isTheme, type Theme } from '../theme.js';
 import { AgentForm } from './AgentForm.js';
 
 interface NavigationProps {
   channels: Channel[];
+  client: Client;
+  ownerId?: string;
+  canProvision?: boolean;
   current: string;
   onChannel: (id: string) => void;
   agents: Agent[];
@@ -25,7 +28,7 @@ interface NavigationProps {
 }
 
 export function Sidebar({
-  channels, current, onChannel, agents, boatMode, onCreateAgent, onEditAgent,
+  channels, client, ownerId, canProvision, current, onChannel, agents, boatMode, onCreateAgent, onEditAgent,
   onCreate, onSignOut, theme, onThemeChange, mobile, hidden,
 }: NavigationProps) {
   const [creating, setCreating] = useState(false);
@@ -33,7 +36,7 @@ export function Sidebar({
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
   const [editor, setEditor] = useState('');
-  const agentForm = { boatMode: boatMode === true, onCreate: onCreateAgent, onEdit: onEditAgent, onClose: () => setEditor('') };
+  const agentForm = { client, channels, canProvision: canProvision !== false, boatMode: boatMode === true, onCreate: onCreateAgent, onEdit: onEditAgent, onClose: () => setEditor('') };
 
   function toggleEditor(id: string) {
     setEditor(current => current === id ? '' : id);
@@ -94,18 +97,20 @@ export function Sidebar({
         {editor === 'new' && <AgentForm key="new" {...agentForm} />}
         <ul>
           {agents.map(agent => {
-            const caption = [`@${agent.handle ?? agent.id}`, agent.harness, !agent.enabled && 'Disabled'].filter(Boolean).join(' · ');
+            const external = agent.actorKind === 'external_agent';
+            const Icon = external ? Cable : Box;
+            const caption = [`@${agent.handle ?? agent.id}`, external ? 'External · MCP' : agent.harness, !agent.enabled && 'Disabled'].filter(Boolean).join(' · ');
             return (
               <li key={agent.id}>
                 <div className="agent-row">
                   <div className="navigation-item agent-item">
-                    <Box size={16} aria-hidden="true" />
+                    <Icon size={16} aria-hidden="true" />
                     <span>{agent.name}<small className="technical">{caption}</small></span>
                   </div>
-                  <Button type="button" className="edit-agent" variant="ghost" size="icon"
+                  {(!ownerId || ownerId === agent.ownerUserId) && <Button type="button" className="edit-agent" variant="ghost" size="icon"
                     aria-label={`Edit ${agent.name}`} aria-expanded={editor === agent.id} onClick={() => toggleEditor(agent.id)}>
                     <Pencil aria-hidden="true" />
-                  </Button>
+                  </Button>}
                 </div>
                 {editor === agent.id && <AgentForm {...agentForm} agent={agent} />}
               </li>

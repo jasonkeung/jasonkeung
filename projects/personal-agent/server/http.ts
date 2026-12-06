@@ -1,4 +1,3 @@
-import { createHash, timingSafeEqual } from 'node:crypto';
 import { once } from 'node:events';
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import { setTimeout } from 'node:timers/promises';
@@ -6,74 +5,11 @@ import { agentHarnesses, isActive, machineTypes, widgetActions, type AgentUpdate
 import { HttpError, type RunService } from './runs.js';
 import { muteLevels, threadStatuses, type Board } from './board.js';
 import type { NotificationService } from './notifications.js';
-import { localOwner } from './store.js';
+import { principal } from './access.js';
+import type { AuthProvider } from './auth.js';
+import { body, choice, json, object, required, textField } from './http-io.js';
+import { inboxStatuses, type Multiplayer } from './multiplayer.js';
 import type { Workspace } from './workspace.js';
-
-export interface AuthProvider {
-  authenticate(request: IncomingMessage): Promise<Scope | null>;
-}
-
-export function bearerAuth(token?: string): AuthProvider {
-  const hash = (value: string) => createHash('sha256').update(value).digest();
-  const trimmedToken = token?.trim();
-  const expected = trimmedToken ? hash(`Bearer ${trimmedToken}`) : null;
-  return {
-    async authenticate(request) {
-      return !expected || timingSafeEqual(expected, hash(request.headers.authorization ?? '')) ? localOwner : null;
-    },
-  };
-}
-
-export function json(response: ServerResponse, value: unknown, statusCode = 200) {
-  response.writeHead(statusCode, { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store' });
-  response.end(JSON.stringify(value));
-}
-
-function object(value: unknown): Data {
-  if (!value || typeof value !== 'object' || Array.isArray(value)) throw new HttpError(400, 'Expected a JSON object.');
-  return value as Data;
-}
-
-async function body(request: IncomingMessage, maxKiB = 64) {
-  const chunks: Buffer[] = [];
-  let size = 0;
-  let oversized = false;
-  for await (const chunk of request) {
-    size += chunk.length;
-    if (size > maxKiB * 1024) oversized = true;
-    if (!oversized) chunks.push(chunk);
-  }
-  if (oversized) throw new HttpError(413, `Request body exceeds ${maxKiB} KiB.`);
-  let value: unknown;
-  try {
-    value = JSON.parse(Buffer.concat(chunks).toString('utf8'));
-  } catch {
-    throw new HttpError(400, 'Invalid JSON body.');
-  }
-  return object(value);
-}
-
-function textField(data: Data, key: string, { allowEmpty = false, max = 50000 } = {}) {
-  const value = data[key];
-  if (value === undefined) return undefined;
-  if (typeof value !== 'string' || value.includes('\0') || value.length > max || (!allowEmpty && !value.trim())) {
-    throw new HttpError(400, `Invalid ${key}.`);
-  }
-  return allowEmpty ? value : value.trim();
-}
-
-function required(data: Data, key: string, max?: number) {
-  const value = textField(data, key, { max });
-  if (value === undefined) throw new HttpError(400, `${key} is required.`);
-  return value;
-}
-
-function choice<T extends string>(data: Data, key: string, values: readonly T[]): T | undefined {
-  if (data[key] === undefined) return undefined;
-  const value = values.find(option => option === data[key]);
-  if (value === undefined) throw new HttpError(400, `Invalid ${key}.`);
-  return value;
-}
 
 function agentPatch(data: Data): AgentUpdate {
   const patch: AgentUpdate = {};
@@ -108,7 +44,7 @@ function integer(value: unknown, key: string) {
 }
 
 async function streamEvents(
-  response: ServerResponse, runs: RunService, scope: Scope, id: string, after: number,
+  response: ServerResponse, runs: RunService, scope: Scope, id: string, after: number, authenticate: () => Promise<Scope | null>,
 ) {
   let snapshot = await runs.events(scope, id, after);
   const closed = new AbortController();
@@ -138,10 +74,12 @@ async function streamEvents(
         heartbeat = Date.now();
       }
       await setTimeout(100, undefined, { signal: closed.signal });
-      snapshot = await runs.events(scope, id, after);
+      const current = await authenticate();
+      if (!current) break;
+      snapshot = await runs.events(current, id, after);
     }
   } catch (error) {
-    if (!closed.signal.aborted) throw error;
+    if (!closed.signal.aborted && !(error instanceof HttpError && error.statusCode === 404)) throw error;
   } finally {
     response.end();
   }
@@ -156,7 +94,7 @@ function readPrefs(data: Data) {
   return { ...(muteLevel ? { muteLevel } : {}), ...(lastReadAt ? { lastReadAt } : {}) };
 }
 
-function boardStream(request: IncomingMessage, response: ServerResponse, board: Board, scope: Scope) {
+function boardStream(request: IncomingMessage, response: ServerResponse, board: Board, scope: Scope, authenticate: () => Promise<Scope | null>) {
   response.writeHead(200, {
     'Content-Type': 'text/event-stream; charset=utf-8', 'Cache-Control': 'no-cache, no-transform',
     'X-Accel-Buffering': 'no',
@@ -169,9 +107,26 @@ function boardStream(request: IncomingMessage, response: ServerResponse, board: 
   send('retry: 1500\nevent: ready\ndata: {}\n\n');
   if (response.destroyed) return;
   const last = request.headers['last-event-id'];
+  let queue = Promise.resolve();
+  let pending = 0;
   const unsubscribe = board.events.subscribe(scope, typeof last === 'string' ? last : undefined, event => {
-    send(`id: ${event.id}\nevent: ${event.type}\ndata: ${JSON.stringify(event)}\n\n`);
-  });
+    if (response.destroyed) return;
+    if (pending >= 256) {
+      response.destroy();
+      return;
+    }
+    pending++;
+    queue = queue.then(async () => {
+      if (response.destroyed) return;
+      const current = await authenticate();
+      if (!current) {
+        response.end();
+        return;
+      }
+      if (!await board.seesEvent(current, event)) return;
+      send(`id: ${event.id}\nevent: ${event.type}\ndata: ${JSON.stringify(event)}\n\n`);
+    }).catch(() => response.destroy()).then(() => { pending--; });
+  }, true);
   const heartbeat = setInterval(() => send(': heartbeat\n\n'), 15_000);
   heartbeat.unref();
   response.once('close', () => {
@@ -180,9 +135,31 @@ function boardStream(request: IncomingMessage, response: ServerResponse, board: 
   });
 }
 
-export function createApi(auth: AuthProvider, workspace: Workspace, runs: RunService, board: Board, notifications: NotificationService) {
+export function createApi(auth: AuthProvider, workspace: Workspace, runs: RunService, board: Board, notifications: NotificationService,
+  multiplayer: Multiplayer) {
+  const inviteAttempts = new Map<string, number>();
+  let windowStart = Date.now();
   return async (request: IncomingMessage, response: ServerResponse, url: URL) => {
-    const scope = await auth.authenticate(request);
+    if (url.pathname === '/api/invites/accept' && request.method === 'POST') {
+      if (Date.now() - windowStart >= 60_000) {
+        inviteAttempts.clear();
+        windowStart = Date.now();
+      }
+      const ip = request.socket.remoteAddress ?? '';
+      const attempts = inviteAttempts.get(ip) ?? 0;
+      if (attempts >= 20 || (!attempts && inviteAttempts.size >= 10_000)) {
+        response.setHeader('Retry-After', '60');
+        throw new HttpError(429, 'Too many invite attempts. Try again in a minute.');
+      }
+      inviteAttempts.set(ip, attempts + 1);
+      const data = await body(request);
+      const existing = request.headers.authorization ? await auth.authenticate(request) : null;
+      const code = required(data, 'code', 128);
+      const name = existing ? textField(data, 'name', { max: 100 }) : required(data, 'name', 100);
+      return json(response, await multiplayer.acceptInvite(code, name, existing ?? undefined), 201);
+    }
+    const authenticate = () => auth.authenticate(request);
+    const scope = await authenticate();
     if (!scope) {
       response.setHeader('WWW-Authenticate', 'Bearer');
       throw new HttpError(401, 'A valid workspace token is required.');
@@ -196,7 +173,13 @@ export function createApi(auth: AuthProvider, workspace: Workspace, runs: RunSer
 
     switch (resource) {
       case 'events':
-        if (collection && method === 'GET') return boardStream(request, response, board, scope);
+        if (collection && method === 'GET') return boardStream(request, response, board, scope, authenticate);
+        break;
+      case 'inbox':
+        if (collection && method === 'GET') return json(response, await multiplayer.inbox(scope,
+          url.searchParams.get('agentId') ?? undefined,
+          choice({ status: url.searchParams.get('status') ?? undefined }, 'status', inboxStatuses)));
+        if (subresource && action === 'ack' && method === 'POST') return json(response, await multiplayer.ackInbox(scope, id));
         break;
       case 'notifications':
         if (collection && method === 'GET') return json(response, await notifications.list(scope, url.searchParams.get('unreadOnly') === '1'));
@@ -255,6 +238,27 @@ export function createApi(auth: AuthProvider, workspace: Workspace, runs: RunSer
             name, description: textField(data, 'description', { allowEmpty: true }) ?? '',
           }), 201);
         }
+        if (subresource && action === 'members' && method === 'GET') return json(response, await multiplayer.access(scope, id));
+        if (id && parts[3] && parts.length === 4 && method === 'DELETE') {
+          if (action === 'members') return json(response, await multiplayer.removeMember(scope, id, parts[3]));
+          if (action === 'invites') return json(response, await multiplayer.revokeInvite(scope, id, parts[3]));
+        }
+        if (subresource && action === 'invites' && method === 'POST') {
+          const data = await body(request, 64, true);
+          const maxUses = integer(data.maxUses ?? 1, 'maxUses');
+          const expiresInHours = data.expiresInHours;
+          if (!maxUses || maxUses > 2147483647) throw new HttpError(400, 'Invalid maxUses.');
+          if (expiresInHours !== undefined && (typeof expiresInHours !== 'number' ||
+              !Number.isFinite(expiresInHours) || expiresInHours <= 0 || expiresInHours > 87600)) {
+            throw new HttpError(400, 'Invalid expiresInHours.');
+          }
+          return json(response, await multiplayer.createInvite(scope, id, maxUses, expiresInHours), 201);
+        }
+        if (id && action === 'agents' && parts[3] && parts[4] === 'policy' && parts.length === 5 && method === 'PUT') {
+          const invokePolicy = choice(await body(request), 'invokePolicy', ['owner_only', 'channel_members']);
+          if (!invokePolicy) throw new HttpError(400, 'invokePolicy is required.');
+          return json(response, await multiplayer.setPolicy(scope, id, parts[3], invokePolicy));
+        }
         if (subresource && action === 'messages' && method === 'GET') {
           return json(response, await workspace.messages(scope, id));
         }
@@ -280,6 +284,8 @@ export function createApi(auth: AuthProvider, workspace: Workspace, runs: RunSer
       case 'agents':
         if (collection && method === 'GET') {
           response.setHeader('X-Agent-Mode', workspace.mode);
+          response.setHeader('X-Workspace-User', scope.ownerId);
+          response.setHeader('X-Workspace-Role', principal(scope).role);
           return json(response, await workspace.agents(scope));
         }
         if (resource === 'targets') break;
@@ -287,13 +293,30 @@ export function createApi(auth: AuthProvider, workspace: Workspace, runs: RunSer
           const data = await body(request);
           return json(response, await workspace.createAgent(scope, {
             name: required(data, 'name', 100),
-            harness: choice(data, 'harness', agentHarnesses),
+            actorKind: choice(data, 'actorKind', ['internal_agent', 'external_agent']),
+            harness: data.actorKind === 'external_agent' && data.harness === 'mcp' ? undefined : choice(data, 'harness', agentHarnesses),
             description: textField(data, 'description', { allowEmpty: true }),
             model: textField(data, 'model', { allowEmpty: true, max: 200 })?.trim(),
             sandboxMode: choice(data, 'sandboxMode', ['new', 'existing'] as const),
             sandboxId: textField(data, 'sandboxId', { max: 200 }),
             machineType: choice(data, 'machineType', machineTypes),
           }), 201);
+        }
+        if (subresource && action === 'tokens') {
+          if (method === 'GET') return json(response, await multiplayer.tokens(scope, id));
+          if (method === 'POST') {
+            const data = await body(request, 64, true);
+            const ids = data.allowedChannelIds;
+            if (ids !== undefined && (!Array.isArray(ids) || ids.length > 100 || !ids.every(
+              (value: unknown) => typeof value === 'string' && /^[\w-]{1,100}$/.test(value)))) {
+              throw new HttpError(400, 'Invalid allowedChannelIds.');
+            }
+            return json(response, await multiplayer.mintToken(scope, id,
+              textField(data, 'label', { max: 100, allowEmpty: true }) ?? '', ids && [...new Set<string>(ids)]), 201);
+          }
+        }
+        if (id && action === 'tokens' && parts[3] && parts.length === 4 && method === 'DELETE') {
+          return json(response, await multiplayer.revokeToken(scope, id, parts[3]));
         }
         if (item && method === 'PATCH') {
           return json(response, await workspace.updateAgent(scope, id, agentPatch(await body(request))));
@@ -332,7 +355,7 @@ export function createApi(auth: AuthProvider, workspace: Workspace, runs: RunSer
         if (subresource && method === 'GET' && action === 'events') {
           const streaming = url.searchParams.get('stream') === '1' || request.headers.accept?.includes('text/event-stream');
           const after = integer(Number(url.searchParams.get('after') ?? (streaming ? request.headers['last-event-id'] : undefined) ?? 0), 'event cursor');
-          if (streaming) return streamEvents(response, runs, scope, id, after);
+          if (streaming) return streamEvents(response, runs, scope, id, after, authenticate);
           return json(response, (await runs.events(scope, id, after)).events);
         }
         break;

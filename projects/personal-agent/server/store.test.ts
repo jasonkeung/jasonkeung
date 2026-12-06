@@ -5,12 +5,20 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import pg from 'pg';
 import { expect, it, vi } from 'vitest';
+import type { Message } from '../shared/domain.js';
 import { Board, requireChannel } from './board.js';
 import { FakeHarnessAdapter } from './boat.js';
+import { Multiplayer } from './multiplayer.js';
 import { migrations } from './migrate.mjs';
 import { RunService } from './runs.js';
 import { FileStore, localOwner, PostgresStore, type Store } from './store.js';
 import { Workspace } from './workspace.js';
+
+function dispatchedRunId(message: Message) {
+  const id = message.dispatchedAgents[0]?.runId;
+  if (!id) throw new Error('Expected a dispatched run.');
+  return id;
+}
 
 it('lists every SQL migration exactly once in filename order', async () => {
   const files = await readdir(new URL('../migrations/', import.meta.url));
@@ -176,7 +184,7 @@ it.skipIf(!databaseUrl)('auto-migrates PostgreSQL and preserves channels, runs, 
     const board = new Board(first);
     expect(await board.threads(localOwner, 'inbox', 'open')).toEqual([expect.objectContaining({
       id: 'legacy:inbox', rootMessageId: 'legacy-root', rootSnippet: 'Legacy prompt', replyCount: 1,
-      lastActivityAt: '2025-01-01T12:00:00.000002Z', participantIds: ['fake-local', 'owner'],
+      lastActivityAt: '2025-01-01T12:00:00.000002Z', participantIds: ['fake-local', 'local'],
     })]);
     expect((await board.messages(localOwner, 'legacy:inbox')).messages).toMatchObject([
       { id: 'legacy-root', actorType: 'human' }, { id: 'legacy-reply', actorType: 'internal_agent', parentMessageId: 'legacy-root' },
@@ -499,7 +507,7 @@ async function checkConversationOwnership(store: Store) {
   })).rejects.toThrow();
 
   const followup = await runs.post(localOwner, { threadId: unbound.threadId, content: '@main cold hydrate' });
-  const cold = await runs.get(localOwner, followup.dispatchedAgents[0].runId);
+  const cold = await runs.get(localOwner, dispatchedRunId(followup));
   await runs.processRun(cold);
   expect(submit.mock.calls[2][1].conversationId).toBeUndefined();
   expect(submit.mock.calls[2][1].prompt).toContain(unbound.content);
@@ -541,7 +549,7 @@ it.skipIf(!databaseUrl)('reserves M1 mentions before readiness and replaces an e
       ownerId: 'new', dispatchLeaseMs: 1_000, clock: () => clock,
     });
     const post = await left.post(localOwner, { channelId: 'inbox', content: '@main Start' });
-    const { runId } = post.dispatchedAgents[0];
+    const runId = dispatchedRunId(post);
     const original = await left.get(localOwner, runId);
     const dispatch = left.processRun(original);
     try {
@@ -573,7 +581,7 @@ it.skipIf(!databaseUrl)('fences steer and cancel across pools and carries only u
     const post = await left.post(localOwner, { channelId: 'inbox', content: '@main Start' });
     if (!post.threadId) throw new Error('Expected a thread.');
     const { threadId } = post;
-    const runId = post.dispatchedAgents[0].runId;
+    const runId = dispatchedRunId(post);
     const run = await left.get(localOwner, runId);
     await left.processRun(run);
     const backlog = [];
@@ -615,7 +623,7 @@ it.skipIf(!databaseUrl)('fences steer and cancel across pools and carries only u
     expect(session).toMatchObject({ coveredThroughAt: steered.createdAt, coveredThroughMsgId: steered.id, state: 'ready' });
 
     const next = await right.post(localOwner, { threadId, content: '@main Continue' });
-    const secondRun = await right.get(localOwner, next.dispatchedAgents[0].runId);
+    const secondRun = await right.get(localOwner, dispatchedRunId(next));
     await right.processRun(secondRun);
     const running = await right.get(localOwner, secondRun.id);
     expect(running.sessionId).toBe(session.id);
@@ -644,7 +652,7 @@ it.skipIf(!databaseUrl)('fences steer and cancel across pools and carries only u
       expect((await cancellation).status).toBe('cancelled');
     }
     const cold = await left.post(localOwner, { threadId, content: '@main New conversation' });
-    const third = await left.get(localOwner, cold.dispatchedAgents[0].runId);
+    const third = await left.get(localOwner, dispatchedRunId(cold));
     await left.processRun(third);
     expect((await left.get(localOwner, third.id)).remoteRun?.conversationId).not.toBe(session.conversationId);
   }), 15_000);
@@ -659,7 +667,7 @@ it.skipIf(!databaseUrl)('keeps an expired steer on its quarantined conversation 
     const root = await left.post(localOwner, { channelId: 'inbox', content: '@main Start' });
     if (!root.threadId) throw new Error('Expected a thread.');
     const { threadId } = root;
-    const run = await left.get(localOwner, root.dispatchedAgents[0].runId);
+    const run = await left.get(localOwner, dispatchedRunId(root));
     await left.processRun(run);
     const old = await left.get(localOwner, run.id);
     const entered = gate<void>();
@@ -677,7 +685,7 @@ it.skipIf(!databaseUrl)('keeps an expired steer on its quarantined conversation 
       expect((await new Board(second).messages(localOwner, threadId)).messages.at(-1)?.dispatchedAgents)
         .toMatchObject([{ status: 'steer_failed' }]);
       const next = await right.post(localOwner, { threadId, content: '@main Continue' });
-      const nextRun = await right.get(localOwner, next.dispatchedAgents[0].runId);
+      const nextRun = await right.get(localOwner, dispatchedRunId(next));
       await right.processRun(nextRun);
       expect((await right.get(localOwner, nextRun.id)).remoteRun?.conversationId).not.toBe(old.remoteRun?.conversationId);
     } finally {
@@ -756,3 +764,72 @@ it.skipIf(!databaseUrl)('fans out only committed changes across PostgreSQL liste
       unsubscribe.forEach(stop => stop());
     }
   }), 15_000);
+
+it.skipIf(!databaseUrl)('applies migration 007 twice to a populated PostgreSQL board and shares grants across pools', async () => {
+  if (!databaseUrl) throw new Error('A PostgreSQL test URL is required.');
+  const admin = new pg.Pool({ connectionString: databaseUrl });
+  const schema = 'pa_m3_' + randomUUID().replaceAll('-', '');
+  const isolated = new URL(databaseUrl);
+  isolated.searchParams.set('options', `-c search_path=${schema}`);
+  const pool = new pg.Pool({ connectionString: isolated.href });
+  const stores: PostgresStore[] = [];
+  try {
+    await admin.query(`CREATE SCHEMA "${schema}"`);
+    await pool.query('CREATE TABLE personal_agent_migrations (version integer PRIMARY KEY)');
+    for (const [index, file] of migrations.slice(0, 6).entries()) {
+      await pool.query(await readFile(new URL(`../migrations/${file}`, import.meta.url), 'utf8'));
+      await pool.query('INSERT INTO personal_agent_migrations VALUES ($1)', [index + 1]);
+    }
+    await pool.query(`
+      ALTER TABLE targets RENAME CONSTRAINT targets_adapter_check TO old_adapter_values;
+      INSERT INTO channels (id, workspace_id, owner_id, slug, name)
+        VALUES ('inbox', 'local', 'owner', 'inbox', 'Inbox');
+      INSERT INTO threads (id, workspace_id, owner_id, channel_id, created_by)
+        VALUES ('existing', 'local', 'owner', 'inbox', 'owner');
+      INSERT INTO messages (id, channel_id, thread_id, author_type, author_name, actor_type, actor_id, owner_user_id, kind, content, widget_meta)
+        VALUES ('vote', 'inbox', 'existing', 'user', 'You', 'human', 'owner', 'owner', 'widget_event', 'Voted',
+          '{"targetBlockId":"poll","blockType":"poll","state":{"votes":{"owner":["blue"]}},"version":1}');
+    `);
+    const first = await PostgresStore.open(isolated.href);
+    stores.push(first);
+    const second = await PostgresStore.open(isolated.href);
+    stores.push(second);
+    const left = new Multiplayer(first, 'fake');
+    const right = new Multiplayer(second, 'fake');
+    const { code } = await left.createInvite(localOwner, 'inbox', 1);
+    const results = await Promise.allSettled([left.acceptInvite(code, 'Alex'), right.acceptInvite(code, 'Alex')]);
+    const accepted = results.find(result => result.status === 'fulfilled');
+    if (!accepted) throw new Error('Expected single-use invite acceptance.');
+    expect(results.filter(result => result.status === 'fulfilled')).toHaveLength(1);
+    const user = accepted.value.user;
+    const agent = await new Workspace(first).createAgent({ workspaceId: user.workspaceId, ownerId: user.id },
+      { name: 'External', actorKind: 'external_agent' });
+    expect(agent).toMatchObject({ adapter: 'external', harness: 'mcp' });
+    await pool.query(await readFile(new URL('../migrations/007_mcp_inbox_multiplayer.sql', import.meta.url), 'utf8'));
+    expect((await left.access(localOwner, 'inbox')).members.map(item => item.userId)).toEqual(['local', user.id]);
+    expect(await new Board(second).messages(localOwner, 'existing')).toMatchObject({
+      messages: [{ id: 'vote', actorId: 'local', authorName: 'Jason' }],
+      widgetStates: [{ blockId: 'poll', state: { votes: { local: ['blue'] } } }],
+    });
+    expect(await first.query(reader => reader.find('workspaceUsers', { id: 'local' }))).toEqual([
+      expect.objectContaining({ workspaceId: 'default', name: 'Jason', handle: 'owner', role: 'owner' }),
+    ]);
+    const member = { workspaceId: user.workspaceId, ownerId: user.id };
+    const grant = await left.mintToken(member, agent.id, 'Review', ['inbox']);
+    expect(await right.tokens(member, agent.id)).toEqual([grant.record]);
+    const fake = new FakeHarnessAdapter();
+    const runs = new RunService(first, { boat: fake, fake });
+    const post = await runs.post(localOwner, { channelId: 'inbox', content: '@external review' });
+    const [item] = await right.inbox(member, agent.id);
+    expect(item).toMatchObject({ messageId: post.id, targetId: agent.id, status: 'pending' });
+    await expect(left.ackInbox(member, item.id)).resolves.toMatchObject({ status: 'acked' });
+    await left.removeMember(localOwner, 'inbox', user.id);
+    expect(await new Workspace(second).channels(member)).toEqual([]);
+    expect(await right.inbox(member, agent.id, 'all')).toEqual([]);
+  } finally {
+    await Promise.all(stores.map(store => store.close()));
+    await pool.end();
+    await admin.query(`DROP SCHEMA IF EXISTS "${schema}" CASCADE`);
+    await admin.end();
+  }
+}, 15_000);

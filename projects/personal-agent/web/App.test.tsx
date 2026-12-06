@@ -412,3 +412,117 @@ it('registers and removes browser push from the notification panel', async () =>
     else Reflect.deleteProperty(navigator, 'serviceWorker');
   }
 });
+
+it('accepts a channel invite and opens the invited channel with the member token', async () => {
+  history.replaceState(null, '', '/?invite=pa_inv_test');
+  const fetcher = vi.fn(async (path: string, options?: RequestInit) => {
+    if (path === '/api/invites/accept') return Response.json({ token: 'pa_usr_test', channelId: 'planning' }, { status: 201 });
+    if (path === '/api/channels' && new Headers(options?.headers).get('Authorization') === 'Bearer pa_usr_test') {
+      return Response.json([{ id: 'planning', slug: 'planning', name: 'Planning' }]);
+    }
+    return Response.json([]);
+  });
+  vi.stubGlobal('fetch', fetcher);
+  render(<App />);
+  expect(await screen.findByRole('heading', { name: 'Join channel' })).toBeVisible();
+  expect(fetcher).not.toHaveBeenCalled();
+  fireEvent.change(screen.getByRole('textbox', { name: 'Display name' }), { target: { value: 'Alex' } });
+  fireEvent.click(screen.getByRole('button', { name: 'Join channel' }));
+  expect(await screen.findByRole('heading', { name: 'Planning' })).toBeVisible();
+  expect(fetcher.mock.calls).toContainEqual(['/api/invites/accept', expect.objectContaining({
+    method: 'POST', body: JSON.stringify({ code: 'pa_inv_test', name: 'Alex' }),
+  })]);
+  expect(localStorage.getItem('personal-agent-token')).toBe('pa_usr_test');
+  expect(window.location.search).toBe('');
+});
+
+it('opens channel access, shares and revokes an invite, and removes a member', async () => {
+  const members = [
+    { userId: 'local', name: 'Jason', handle: 'owner', role: 'owner' },
+    { userId: 'alex', name: 'Alex', handle: 'alex', role: 'member' },
+  ];
+  let invites: { id: string; maxUses: number; uses: number }[] = [];
+  const clipboard = vi.fn(async (_value: string) => undefined);
+  vi.stubGlobal('navigator', new Proxy(navigator, { get: (target, key) => key === 'clipboard' ? { writeText: clipboard } : Reflect.get(target, key, target) }));
+  const fetcher = vi.fn(async (path: string, options?: RequestInit) => {
+    if (path === '/api/channels') return Response.json([{ id: 'inbox', slug: 'inbox', name: 'Inbox' }]);
+    if (path === '/api/channels/inbox/members') return Response.json({
+      members, invites, canManage: true, agentPolicies: [{ targetId: 'main', name: 'Main', invokePolicy: 'owner_only', canEdit: true }],
+    });
+    if (path === '/api/channels/inbox/invites' && options?.method === 'POST') {
+      const invite = { id: 'invite-1', maxUses: 1, uses: 0 };
+      invites = [invite];
+      return Response.json({ code: 'pa_inv_new', invite }, { status: 201 });
+    }
+    if (path === '/api/channels/inbox/invites/invite-1' && options?.method === 'DELETE') invites = [];
+    if (path === '/api/channels/inbox/members/alex' && options?.method === 'DELETE') members.pop();
+    return Response.json([]);
+  });
+  vi.stubGlobal('fetch', fetcher);
+  render(<><style>{'[popover][data-open] { display: block !important }'}</style><App /></>);
+  fireEvent.click(await screen.findByRole('button', { name: 'Channel access' }));
+  const modal = within(await screen.findByRole('dialog', { name: 'Channel access' }));
+  expect(await modal.findByText('Jason')).toBeVisible();
+  expect(modal.getByText('Alex')).toBeVisible();
+  expect(modal.getByRole('combobox', { name: 'Invocation policy for Main' })).toHaveTextContent('Owner only');
+  fireEvent.click(modal.getByRole('button', { name: 'Create invite link' }));
+  const link = `${window.location.origin}/?invite=pa_inv_new`;
+  expect(await modal.findByRole('textbox', { name: 'Invite link' })).toHaveValue(link);
+  fireEvent.click(modal.getByRole('button', { name: 'Copy invite link' }));
+  expect(await modal.findByText('Invite link copied.')).toBeVisible();
+  expect(clipboard).toHaveBeenCalledWith(link);
+  fireEvent.click(await modal.findByRole('button', { name: 'Revoke invite' }));
+  expect(await modal.findByText('No active invites.')).toBeVisible();
+  fireEvent.click(modal.getByRole('button', { name: 'Remove Alex' }));
+  fireEvent.click(modal.getByRole('button', { name: 'Confirm removal' }));
+  await waitFor(() => expect(modal.queryByText('Alex')).not.toBeInTheDocument());
+});
+
+it('creates an external agent, mints a channel-scoped MCP token and shows pending mentions', async () => {
+  const agent = { id: 'claude', name: 'Claude', actorKind: 'external_agent', adapter: 'external', harness: 'mcp',
+    description: '', enabled: true, config: {} };
+  let created = false;
+  const fetcher = vi.fn(async (path: string, options?: RequestInit) => {
+    if (path === '/api/channels') return Response.json([
+      { id: 'inbox', slug: 'inbox', name: 'Inbox' }, { id: 'research', slug: 'research', name: 'Research' },
+    ]);
+    if (path === '/api/agents' && options?.method === 'POST') {
+      created = true;
+      return Response.json(agent, { status: 201 });
+    }
+    if (path === '/api/agents') return Response.json(created ? [agent] : []);
+    if (path === '/api/agents/claude/tokens' && options?.method === 'POST') {
+      return Response.json({ token: 'pa_agt_test', record: { id: 'grant', label: 'Claude desktop', allowedChannelIds: ['inbox'] } }, { status: 201 });
+    }
+    if (path === '/api/inbox?agentId=claude') return Response.json([
+      { id: 'mention', channelId: 'inbox', threadId: 'thread', excerpt: '@claude Please review' },
+    ]);
+    return Response.json([]);
+  });
+  vi.stubGlobal('fetch', fetcher);
+  render(<><style>{'[popover][data-open] { display: block !important }'}</style><App /></>);
+  await screen.findByRole('textbox', { name: 'Start a new thread…' });
+  fireEvent.click(screen.getByRole('button', { name: 'New agent' }));
+  const form = within(screen.getByRole('form', { name: 'New agent' }));
+  fireEvent.change(form.getByRole('textbox', { name: 'Agent name' }), { target: { value: 'Claude' } });
+  fireEvent.click(form.getByRole('combobox', { name: 'Agent type' }));
+  fireEvent.click(await screen.findByRole('option', { name: 'External agent (ChatGPT / Claude / MCP)' }));
+  expect(form.queryByRole('combobox', { name: 'Harness' })).not.toBeInTheDocument();
+  fireEvent.click(form.getByRole('button', { name: 'Create agent' }));
+  fireEvent.click(await screen.findByRole('button', { name: 'Edit Claude' }));
+  const settings = within(screen.getByRole('region', { name: 'External agent settings' }));
+  expect(await settings.findByRole('link', { name: '@claude Please review' })).toHaveAttribute('href', '/?channel=inbox&thread=thread');
+  fireEvent.click(settings.getByRole('checkbox', { name: 'Research' }));
+  fireEvent.change(settings.getByRole('textbox', { name: /Token label/ }), { target: { value: 'Claude desktop' } });
+  fireEvent.click(settings.getByRole('button', { name: 'Mint MCP token' }));
+  const config = await settings.findByRole('textbox', { name: 'MCP configuration' });
+  expect(config).toHaveValue(JSON.stringify({ url: `${window.location.origin}/api/mcp`, headers: { Authorization: 'Bearer pa_agt_test' } }, null, 2));
+  expect(fetcher.mock.calls).toContainEqual(['/api/agents', expect.objectContaining({
+    method: 'POST', body: JSON.stringify({ name: 'Claude', actorKind: 'external_agent' }),
+  })]);
+  expect(fetcher.mock.calls).toContainEqual(['/api/agents/claude/tokens', expect.objectContaining({
+    method: 'POST', body: JSON.stringify({ label: 'Claude desktop', allowedChannelIds: ['inbox'] }),
+  })]);
+  fireEvent.click(settings.getByRole('button', { name: 'Revoke Claude desktop' }));
+  expect(await settings.findByText('Token revoked.')).toBeVisible();
+});

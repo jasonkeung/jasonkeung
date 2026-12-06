@@ -24,8 +24,8 @@ export class BoardEventBus {
     if (local) for (const listener of this.localListeners) listener(event);
   }
 
-  subscribe(scope: Scope, after: string | undefined, send: (event: BoardEvent) => void) {
-    const inScope = (event: BoardEvent) => event.workspaceId === scope.workspaceId && event.ownerId === scope.ownerId;
+  subscribe(scope: Scope, after: string | undefined, send: (event: BoardEvent) => void, workspace = false) {
+    const inScope = (event: BoardEvent) => event.workspaceId === scope.workspaceId && (workspace || event.ownerId === scope.ownerId);
     if (after) {
       const cursor = this.history.findIndex(event => event.id === after && inScope(event));
       if (cursor >= 0) {

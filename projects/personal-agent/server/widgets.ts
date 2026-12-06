@@ -38,7 +38,7 @@ function unique(values: string[]) {
   return new Set(values).size === values.length;
 }
 
-const blockSchema = z.discriminatedUnion('type', [
+export const blockSchema = z.discriminatedUnion('type', [
   z.object({ id, type: z.literal('status_card'), title, detail: text, tone: z.enum(['neutral', 'success', 'warning', 'danger']).optional() }),
   z.object({ id, type: z.literal('checklist'), title, items: z.array(z.object({ id, label: title, done: z.boolean() })).max(100) }),
   z.object({ id, type: z.literal('poll'), title, description, multiple: z.boolean().optional(),

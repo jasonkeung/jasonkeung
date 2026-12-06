@@ -1,5 +1,6 @@
 import { randomUUID } from 'node:crypto';
-import { mentionHandles, type ChannelPrefs, type Message, type MuteLevel, type Scope, type Thread, type ThreadPrefs, type ThreadSummary } from '../shared/domain.js';
+import { mentionHandles, type BoardEvent, type ChannelPrefs, type Message, type MuteLevel, type Scope, type Thread, type ThreadPrefs, type ThreadSummary } from '../shared/domain.js';
+import { channelMembership } from './access.js';
 import { notifyMessage } from './notifications.js';
 import { HttpError } from './http-error.js';
 import { now, scopeOf, timestampKey, type RowLock, type Store, type StoreReader, type StoreWriter } from './store.js';
@@ -10,13 +11,19 @@ type ThreadStatus = typeof threadStatuses[number];
 type PrefsPatch = Pick<Partial<ChannelPrefs>, 'muteLevel' | 'lastReadAt'>;
 
 export async function requireChannel(reader: StoreReader, scope: Scope, id: string, lock: RowLock = false) {
-  const channel = await reader.one('channels', { ...scopeOf(scope), id }, { lock });
-  if (!channel) throw new HttpError(404, 'Channel not found.');
+  const channel = await reader.one('channels', { workspaceId: scope.workspaceId, id }, { lock });
+  if (!channel || !await channelMembership(reader, scope, id, lock ? 'keyShare' : false)) throw new HttpError(404, 'Channel not found.');
   return channel;
 }
 
 export async function requireThread(reader: StoreReader, scope: Scope, id: string, lock = false) {
-  const thread = await reader.one('threads', { ...scopeOf(scope), id }, { lock });
+  const thread = await loadThread(reader, scope, id);
+  await requireChannel(reader, scope, thread.channelId, lock ? 'keyShare' : false);
+  return lock ? loadThread(reader, scope, id, true) : thread;
+}
+
+export async function loadThread(reader: StoreReader, scope: Scope, id: string, lock = false) {
+  const thread = await reader.one('threads', { workspaceId: scope.workspaceId, id }, { lock });
   if (!thread) throw new HttpError(404, 'Thread not found.');
   return thread;
 }
@@ -49,10 +56,21 @@ export async function appendMessage(writer: StoreWriter, thread: Thread, fields:
   const context = { ...scopeOf(thread), channelId: thread.channelId, threadId: thread.id };
   writer.emit({ ...context, type: 'message.created', entityId: message.id });
   writer.emit({ ...context, type: 'thread.updated', entityId: thread.id });
-  if (message.kind !== 'widget_event' && mentionHandles(message.content).has(thread.ownerId.toLowerCase())) {
-    await markParticipating(writer, thread.id, thread.ownerId);
+  const handles = message.kind === 'widget_event' ? new Set<string>() : mentionHandles(message.content);
+  const mentionedUsers: string[] = [];
+  if (handles.size) {
+    const users = await writer.find('workspaceUsers', { workspaceId: thread.workspaceId, handle: [...handles], revokedAt: null });
+    for (const user of users) {
+      if (await writer.one('channelMembers', { channelId: thread.channelId, userId: user.id })) {
+        mentionedUsers.push(user.id);
+        await markParticipating(writer, thread.id, user.id);
+      }
+    }
   }
-  await notifyMessage(writer, thread, message, root);
+  if (message.actorType === 'human' && message.actorId) {
+    await markParticipating(writer, thread.id, message.actorId, message.createdAt);
+  }
+  await notifyMessage(writer, thread, message, root, mentionedUsers);
   return message;
 }
 
@@ -69,6 +87,14 @@ export class Board {
 
   get events() {
     return this.store.boardEvents;
+  }
+
+  seesEvent(scope: Scope, event: BoardEvent) {
+    if (scope.workspaceId !== event.workspaceId) return false;
+    if ((event.type.startsWith('notification.') || !event.channelId) && scope.ownerId !== event.ownerId) return false;
+    if (!event.channelId) return true;
+    const channelId = event.channelId;
+    return this.store.query(async reader => Boolean(await channelMembership(reader, scope, channelId)));
   }
 
   threads(scope: Scope, channelId: string, status: ThreadStatus) {
@@ -95,7 +121,7 @@ export class Board {
     });
   }
 
-  messages(scope: Scope, threadId: string, before?: string, limit = 50, rootOnly = false) {
+  messages(scope: Scope, threadId: string, before?: string, limit = 50, rootOnly = false, includeRoot = false) {
     return this.store.query(async reader => {
       const thread = await requireThread(reader, scope, threadId);
       const widgetStates = await reader.widgetStates(threadId);
@@ -105,8 +131,13 @@ export class Board {
       }
       const cursor = before ? await reader.one('messages', { id: before, threadId }) : undefined;
       if (before && !cursor) throw new HttpError(400, 'Invalid message cursor.');
-      const newest = await reader.find('messages', { threadId }, { descending: true, limit: limit + 1, before: cursor });
-      return { messages: newest.slice(0, limit).reverse(), hasMore: newest.length > limit, widgetStates };
+      const root = includeRoot && thread.rootMessageId
+        ? await reader.one('messages', { threadId, id: thread.rootMessageId }) : undefined;
+      const newest = await reader.find('messages', { threadId }, {
+        descending: true, limit: limit + 1, before: cursor,
+        exclude: root ? { field: 'id', value: root.id } : undefined,
+      });
+      return { messages: newest.slice(0, limit).reverse(), hasMore: newest.length > limit, widgetStates, ...(includeRoot ? { root: root ?? null } : {}) };
     });
   }
 
@@ -117,7 +148,7 @@ export class Board {
       const timestamp = now();
       const next = {
         ...thread, updatedAt: timestamp, resolvedAt: resolved ? timestamp : undefined,
-        resolvedBy: resolved ? scope.ownerId : undefined,
+        resolvedBy: resolved ? scope.actorId ?? scope.ownerId : undefined,
       };
       await writer.save('threads', next);
       writer.emit({ ...scopeOf(scope), type: 'thread.updated', entityId: id, channelId: thread.channelId, threadId: id });

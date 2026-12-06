@@ -5,7 +5,7 @@ import { isDeepStrictEqual } from 'node:util';
 import pg, { type PoolClient } from 'pg';
 import { migrate } from './migrate.mjs';
 import { BoardEventBus, type BoardChange } from './board-events.js';
-import { isActive, widgetBlockId, type Notification, type PushSubscriptionRecord, type UiBlock, type WidgetStateSnapshot, type Agent, type Channel, type ChannelPrefs, type Data, type Message, type Run, type RunEvent, type Scope, type Thread, type ThreadAgentSession, type ThreadPrefs } from '../shared/domain.js';
+import { isActive, widgetBlockId, type AgentToken, type AuthPrincipal, type ChannelAgentPolicy, type ChannelInvite, type ChannelMember, type InboxItem, type WorkspaceUser, type Notification, type PushSubscriptionRecord, type UiBlock, type WidgetStateSnapshot, type Agent, type Channel, type ChannelPrefs, type Data, type Message, type Run, type RunEvent, type Scope, type Thread, type ThreadAgentSession, type ThreadPrefs } from '../shared/domain.js';
 export type { Agent, Channel, Message, Run, RunEvent } from '../shared/domain.js';
 
 export interface State {
@@ -20,6 +20,12 @@ export interface State {
   pushSubscriptions: PushSubscriptionRecord[];
   channelPrefs: ChannelPrefs[];
   threadPrefs: ThreadPrefs[];
+  workspaceUsers: (WorkspaceUser & { tokenHash?: string })[];
+  channelMembers: ChannelMember[];
+  channelInvites: (ChannelInvite & { codeHash: string })[];
+  agentTokens: (AgentToken & { tokenHash: string })[];
+  inbox: InboxItem[];
+  channelAgents: ChannelAgentPolicy[];
 }
 
 export interface Store {
@@ -30,7 +36,10 @@ export interface Store {
   close?(): Promise<void>;
 }
 
-export const localOwner: Scope = { workspaceId: 'local', ownerId: 'owner' };
+export const localOwner: Scope = { workspaceId: 'default', ownerId: 'local' };
+export const localPrincipal: AuthPrincipal = {
+  ...localOwner, actorId: localOwner.ownerId, actorName: 'Jason', actorType: 'human', role: 'owner',
+};
 export const now = () => new Date().toISOString();
 export const handleFor = (value: string) => value.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '');
 
@@ -39,7 +48,7 @@ export const owns = (scope: Scope, item: Scope) =>
   item.ownerId === scope.ownerId && item.workspaceId === scope.workspaceId;
 
 export type StoredAgent = Agent & { seedOverrides?: { name?: true; description?: true; enabled?: boolean } };
-type Harness = Agent['adapter'];
+type Harness = Run['adapter'];
 type SandboxIds = Record<string, string | undefined>;
 
 const legacyNames: Record<string, string> = {
@@ -127,7 +136,80 @@ function seed(harness: Harness, sandboxIds: SandboxIds, env: NodeJS.ProcessEnv):
       defaultAgent('main-dev', 'Main Dev', 'Additional workspace agent', env.BOAT_DEV_HARNESS),
     ],
     messages: [], runs: [], events: [], threads: [], sessions: [], notifications: [], pushSubscriptions: [], channelPrefs: [], threadPrefs: [],
+    workspaceUsers: [defaultUser(createdAt)], channelMembers: [], channelInvites: [], agentTokens: [], inbox: [], channelAgents: [],
   };
+}
+
+const defaultUser = (createdAt: string): WorkspaceUser => ({
+  id: localOwner.ownerId, workspaceId: localOwner.workspaceId, name: localPrincipal.actorName, handle: 'owner', role: 'owner', createdAt,
+});
+
+export const ownerMembership = (channel: Channel): ChannelMember => ({
+  channelId: channel.id, userId: channel.ownerId, role: 'owner', createdAt: channel.createdAt,
+});
+
+function backfillMembership(state: State) {
+  const legacyChannels = new Set(state.channels.filter(channel => channel.workspaceId === 'local' && channel.ownerId === 'owner').map(channel => channel.id));
+  for (const row of [...state.channels, ...state.threads, ...state.runs]) {
+    if (row.workspaceId === 'local' && row.ownerId === 'owner') Object.assign(row, localOwner);
+  }
+  for (const thread of state.threads.filter(thread => legacyChannels.has(thread.channelId))) {
+    if (thread.createdBy === 'owner') thread.createdBy = localOwner.ownerId;
+    if (thread.resolvedBy === 'owner') thread.resolvedBy = localOwner.ownerId;
+  }
+  for (const agent of state.targets.filter(agent => agent.workspaceId === 'local' &&
+      (!agent.ownerUserId || ['owner', 'local'].includes(agent.ownerUserId)))) {
+    agent.workspaceId = localOwner.workspaceId;
+    agent.ownerUserId = localOwner.ownerId;
+  }
+  const legacyThreadIds = new Set(state.threads.filter(thread => legacyChannels.has(thread.channelId)).map(thread => thread.id));
+  for (const session of state.sessions.filter(session => legacyThreadIds.has(session.threadId))) session.workspaceId = localOwner.workspaceId;
+  for (const message of state.messages.filter(message => legacyChannels.has(message.channelId))) {
+    if (message.ownerUserId === 'owner') message.ownerUserId = localOwner.ownerId;
+    if (message.actorType === 'human' && message.actorId === 'owner') {
+      message.actorId = localOwner.ownerId;
+      if (message.authorName === 'You') message.authorName = localPrincipal.actorName;
+    }
+    const meta = message.widgetMeta;
+    if (meta?.blockType === 'poll') {
+      const votes = meta.state.votes;
+      if (typeof votes === 'object' && votes && 'owner' in votes) {
+        const { owner, ...otherVotes } = votes;
+        meta.state.votes = { local: owner, ...otherVotes };
+      }
+    }
+    if (meta?.blockType === 'approval_card' && meta.state.decidedBy === 'owner') meta.state.decidedBy = localOwner.ownerId;
+    if (meta?.blockType === 'form_card' && meta.state.submittedBy === 'owner') meta.state.submittedBy = localOwner.ownerId;
+  }
+  for (const prefs of [...state.channelPrefs.filter(prefs => legacyChannels.has(prefs.channelId)),
+    ...state.threadPrefs.filter(prefs => legacyThreadIds.has(prefs.threadId))]) {
+    if (prefs.userId === 'owner') prefs.userId = localOwner.ownerId;
+  }
+  for (const row of [...state.notifications, ...state.pushSubscriptions]) {
+    if (row.workspaceId === 'local' && row.userId === 'owner') {
+      row.workspaceId = localOwner.workspaceId;
+      row.userId = localOwner.ownerId;
+    }
+  }
+  for (const threadId of legacyThreadIds) {
+    if (state.threadPrefs.some(prefs => prefs.threadId === threadId && prefs.userId === localOwner.ownerId)) continue;
+    const message = state.messages.find(item => item.threadId === threadId && item.actorType === 'human' && item.actorId === localOwner.ownerId);
+    if (message) state.threadPrefs.push({ threadId, userId: localOwner.ownerId, participating: true, updatedAt: message.createdAt });
+  }
+  state.workspaceUsers ??= [defaultUser(now())];
+  state.channelMembers ??= [];
+  state.channelInvites ??= [];
+  state.agentTokens ??= [];
+  state.inbox ??= [];
+  state.channelAgents ??= [];
+}
+
+function seedMembership(state: State) {
+  for (const channel of state.channels) {
+    if (!state.channelMembers.some(row => row.channelId === channel.id && row.userId === channel.ownerId)) {
+      state.channelMembers.push(ownerMembership(channel));
+    }
+  }
 }
 
 function seedDefaults(state: Pick<State, 'channels' | 'targets'>, harness: Harness, sandboxIds: SandboxIds, env: NodeJS.ProcessEnv) {
@@ -186,6 +268,7 @@ export class FileStore implements Store {
       const initial = seed(harness, sandboxIds, env);
       seedDefaults(initial, harness, sandboxIds, env);
       backfillFileHandles(initial);
+      seedMembership(initial);
       const store = new FileStore(file, initial);
       await store.persist(store.state);
       return store;
@@ -204,7 +287,9 @@ export class FileStore implements Store {
     state.channelPrefs ??= [];
     state.threadPrefs ??= [];
     backfillFileThreads(state);
+    backfillMembership(state);
     seedDefaults(state, harness, sandboxIds, env);
+    seedMembership(state);
     backfillFileHandles(state);
     backfillFileConversations(state);
     const store = new FileStore(file, state);
@@ -269,6 +354,18 @@ const tables = {
     columns: 'channel_id user_id mute_level last_read_at updated_at' },
   threadPrefs: { name: 'thread_user_prefs', keys: ['thread_id', 'user_id'], order: 'thread_id, user_id',
     columns: 'thread_id user_id mute_level last_read_at updated_at participating' },
+  workspaceUsers: { name: 'workspace_users', keys: ['id'], order: 'created_at, id',
+    columns: 'id workspace_id name handle role token_hash created_at revoked_at' },
+  channelMembers: { name: 'channel_members', keys: ['channel_id', 'user_id'], order: 'created_at, user_id',
+    columns: 'channel_id user_id role added_by created_at' },
+  channelInvites: { name: 'channel_invites', keys: ['id'], order: 'created_at, id',
+    columns: 'id workspace_id channel_id code_hash created_by role max_uses uses expires_at revoked_at created_at' },
+  agentTokens: { name: 'agent_tokens', keys: ['id'], order: 'created_at, id',
+    columns: 'id workspace_id target_id owner_user_id label token_hash allowed_channel_ids last_used_at revoked_at created_at' },
+  inbox: { name: 'external_agent_inbox', keys: ['id'], order: 'created_at, id',
+    columns: 'id workspace_id target_id owner_user_id channel_id thread_id message_id mentioned_by excerpt status acked_at created_at' },
+  channelAgents: { name: 'channel_agents', keys: ['channel_id', 'target_id'], order: 'channel_id, target_id',
+    columns: 'channel_id target_id invoke_policy updated_by updated_at' },
 } satisfies Record<keyof State, { name: string; keys: string[]; order: string; columns: string }>;
 
 const fieldName = (column: string) => column.replace(/_([a-z])/g, (_, letter: string) => letter.toUpperCase());
@@ -308,6 +405,7 @@ export interface StoreReader {
 
 export interface StoreWriter extends StoreReader {
   save<K extends Table>(table: K, row: Row<K>): Promise<Row<K>>;
+  removeChannelMember(channelId: string, userId: string): Promise<void>;
   removePushSubscription(id: string): Promise<void>;
   lockKey(key: string[]): Promise<void>;
   appendEvents(events: RunEvent[]): Promise<void>;
@@ -421,6 +519,9 @@ function fileAccess(state: State, changes: BoardChange[]): StoreWriter {
         }
       }
       return [...snapshots.values()];
+    },
+    async removeChannelMember(channelId, userId) {
+      state.channelMembers = state.channelMembers.filter(row => row.channelId !== channelId || row.userId !== userId);
     },
     async removePushSubscription(id) {
       state.pushSubscriptions = state.pushSubscriptions.filter(row => row.id !== id);
@@ -569,6 +670,9 @@ function postgresAccess(client: PoolClient, changes: BoardChange[]): StoreWriter
         ORDER BY (widget_meta->>'targetBlockId'), created_at DESC, id DESC`, blockId ? [threadId, blockId] : [threadId]);
       return rows.flatMap(row => widgetSnapshot(row.meta, row.updatedAt.replace(/(\.\d{3})000Z$/, '$1Z')));
     },
+    async removeChannelMember(channelId, userId) {
+      await client.query('DELETE FROM channel_members WHERE channel_id = $1 AND user_id = $2', [channelId, userId]);
+    },
     async removePushSubscription(id) {
       await client.query('DELETE FROM push_subscriptions WHERE id = $1', [id]);
     },
@@ -673,13 +777,16 @@ export class PostgresStore implements Store {
         client.release();
       }
       await store.atomic(async writer => {
-        const channels = await writer.find('channels', localOwner, { lock: true });
+        const channels = await writer.find('channels', scopeOf(localOwner), { lock: true });
         await writer.lockKey(agentHandleLock(localOwner.workspaceId));
         const targets = await writer.find('targets', { workspaceId: localOwner.workspaceId });
         const state = structuredClone({ channels, targets });
         seedDefaults(state, harness, sandboxIds, env);
         for (const channel of state.channels) {
-          if (!channels.some(previous => previous.id === channel.id)) await writer.save('channels', channel);
+          if (!channels.some(previous => previous.id === channel.id)) {
+            await writer.save('channels', channel);
+            await writer.save('channelMembers', ownerMembership(channel));
+          }
         }
         for (const agent of state.targets) {
           if (!isDeepStrictEqual(agent, targets.find(item => item.id === agent.id))) await writer.save('targets', agent);

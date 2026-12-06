@@ -6,7 +6,11 @@ import { fileURLToPath, pathToFileURL } from 'node:url';
 import { pipeline } from 'node:stream/promises';
 import { Board } from './board.js';
 import { BoatHarnessAdapter, FakeHarnessAdapter, type HarnessAdapter } from './boat.js';
-import { bearerAuth, createApi, json, type AuthProvider } from './http.js';
+import { bearerAuth, type AuthProvider } from './auth.js';
+import { createApi } from './http.js';
+import { json } from './http-io.js';
+import { createMcp } from './mcp.js';
+import { Multiplayer } from './multiplayer.js';
 import { NotificationService } from './notifications.js';
 import { HttpError, RunService } from './runs.js';
 import { createStore, type Store } from './store.js';
@@ -84,7 +88,12 @@ export async function createApp(options: {
     if (!options.store) await store.close?.();
     throw error;
   }
-  const api = createApi(options.auth ?? bearerAuth(token), new Workspace(store, harness, boat), runs, new Board(store), notifications);
+  const auth = options.auth ?? bearerAuth(token, store);
+  const workspace = new Workspace(store, harness, boat);
+  const board = new Board(store);
+  const multiplayer = new Multiplayer(store, harness);
+  const api = createApi(auth, workspace, runs, board, notifications, multiplayer);
+  const mcp = createMcp(auth, workspace, board, runs, multiplayer, env.PERSONAL_AGENT_PUBLIC_ORIGIN);
 
   const server = createServer(async (request, response) => {
     response.setHeader('X-Content-Type-Options', 'nosniff');
@@ -92,6 +101,10 @@ export async function createApp(options: {
       const url = new URL(request.url ?? '/', 'http://localhost');
       if (url.pathname === '/healthz' && request.method === 'GET') {
         return json(response, { ok: true, service: 'personal-agent', harness, store: store.kind });
+      }
+      if (url.pathname === '/api/mcp' || url.pathname === '/.well-known/oauth-protected-resource' ||
+          url.pathname === '/.well-known/oauth-protected-resource/api/mcp') {
+        return await mcp(request, response, url.pathname);
       }
       if (url.pathname === '/api' || url.pathname.startsWith('/api/')) return await api(request, response, url);
       if (request.method !== 'GET' && request.method !== 'HEAD') throw new HttpError(405, 'Method not allowed.');
