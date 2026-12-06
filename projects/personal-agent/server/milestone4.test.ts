@@ -276,7 +276,7 @@ it('proxies Gemini Live, persists a recap, and authorizes root and reply calls w
     inputAudioTranscription: {}, outputAudioTranscription: {},
     systemInstruction: { parts: [{ text: expect.stringContaining('Main') }] },
     tools: [{ functionDeclarations: expect.arrayContaining(['post_thread_reply', 'add_whiteboard_note', 'delegate_to_agent']
-      .map(name => expect.objectContaining({ name }))) }],
+      .map(name => expect.objectContaining({ name, parameters: expect.objectContaining({ type: 'OBJECT' }) }))) }],
   }) }));
   provider.send(JSON.stringify({ setupComplete: {} }));
   await vi.waitFor(() => expect(clientFrames).toContainEqual({ type: 'ready' }));

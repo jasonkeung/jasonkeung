@@ -143,7 +143,8 @@ export function useVoiceCall(client: Client, channelId: string, onChange: () => 
             'status' in frame && typeof frame.status === 'string') {
           const label = toolLabels[frame.name] ?? 'Tool';
           const status = frame.status;
-          setCall(previous => previous && { ...previous, tool: `${label} · ${status}` });
+          const detail = 'detail' in frame && typeof frame.detail === 'string' ? ` (${frame.detail})` : '';
+          setCall(previous => previous && { ...previous, tool: `${label} · ${status}${detail}` });
         } else if (frame.type === 'ended' && 'status' in frame && frame.status === 'failed') {
           setError('Voice connection ended unexpectedly.');
         }
