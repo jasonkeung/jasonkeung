@@ -267,8 +267,10 @@ it('restores a dispatch after restart and uses the completed conversation for sc
   const submissions = calls.filter(call => call.url.pathname.endsWith('/prompt'));
   expect(submissions[0].body).toMatchObject({
     conversationId: handle.conversationId,
-    prompt: `[pa-run:${followup.correlationToken}]\n\nFollow up`,
+    prompt: expect.stringContaining(`[pa-run:${followup.correlationToken}]\n\nFollow up`),
   });
+  expect(submissions[0].body?.prompt).toContain('board-ui');
+  expect(submissions[0].body?.prompt).toContain('board-html');
   expect(submissions.slice(1).map(call => call.body?.new)).toEqual([true, true]);
 
   const changedSandbox = new RunService(await FileStore.open(directory, 'boat', { [target.id]: 'other-box' }, env), adapters());

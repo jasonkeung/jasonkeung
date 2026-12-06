@@ -178,7 +178,7 @@ it.skipIf(!databaseUrl)('auto-migrates PostgreSQL and preserves channels, runs, 
       id: 'legacy:inbox', rootMessageId: 'legacy-root', rootSnippet: 'Legacy prompt', replyCount: 1,
       lastActivityAt: '2025-01-01T12:00:00.000002Z', participantIds: ['fake-local', 'owner'],
     })]);
-    expect(await board.messages(localOwner, 'legacy:inbox')).toMatchObject([
+    expect((await board.messages(localOwner, 'legacy:inbox')).messages).toMatchObject([
       { id: 'legacy-root', actorType: 'human' }, { id: 'legacy-reply', actorType: 'internal_agent', parentMessageId: 'legacy-root' },
     ]);
     const other = await open();
@@ -375,9 +375,9 @@ it.skipIf(!databaseUrl)('serializes appends per thread across Postgres pools and
     expect(new Set(triggers.map(message => message.createdAt)).size).toBe(10);
 
     const board = new Board(first);
-    const sorted = await board.messages(localOwner, threadId);
+    const sorted = (await board.messages(localOwner, threadId)).messages;
     for (let index = 1; index < sorted.length; index++) {
-      expect(await board.messages(localOwner, threadId, sorted[index].id, 1)).toEqual([sorted[index - 1]]);
+      expect((await board.messages(localOwner, threadId, sorted[index].id, 1)).messages).toEqual([sorted[index - 1]]);
     }
     const [run] = await left.activeRuns();
     const owner = run.dispatchOwner === 'right' ? right : left;
@@ -596,7 +596,7 @@ it.skipIf(!databaseUrl)('fences steer and cancel across pools and carries only u
       const packet = await steerEntered.promise;
       const inputs = [...packet.matchAll(/"id":"([^"]+)"/g)].map(match => match[1]);
       expect(inputs.slice(0, -1)).toEqual(backlog.map(message => message.id));
-      const pending = (await board.messages(localOwner, threadId)).at(-1);
+      const pending = (await board.messages(localOwner, threadId)).messages.at(-1);
       expect(inputs.at(-1)).toBe(pending?.id);
       expect(pending?.dispatchedAgents).toMatchObject([{ runId, status: 'steering' }]);
       clock += 1_001;
@@ -674,7 +674,7 @@ it.skipIf(!databaseUrl)('keeps an expired steer on its quarantined conversation 
       clock += 1_001;
       await right.reconcileInFlightRuns();
       expect(await right.get(localOwner, run.id)).toMatchObject({ status: 'indeterminate', control: { kind: 'unconfirmed' } });
-      expect((await new Board(second).messages(localOwner, threadId)).at(-1)?.dispatchedAgents)
+      expect((await new Board(second).messages(localOwner, threadId)).messages.at(-1)?.dispatchedAgents)
         .toMatchObject([{ status: 'steer_failed' }]);
       const next = await right.post(localOwner, { threadId, content: '@main Continue' });
       const nextRun = await right.get(localOwner, next.dispatchedAgents[0].runId);

@@ -2,9 +2,10 @@ import { createHash, timingSafeEqual } from 'node:crypto';
 import { once } from 'node:events';
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import { setTimeout } from 'node:timers/promises';
-import { agentHarnesses, isActive, machineTypes, type AgentUpdate, type Data, type Scope } from '../shared/domain.js';
+import { agentHarnesses, isActive, machineTypes, widgetActions, type AgentUpdate, type Data, type Scope } from '../shared/domain.js';
 import { HttpError, type RunService } from './runs.js';
 import { muteLevels, threadStatuses, type Board } from './board.js';
+import type { NotificationService } from './notifications.js';
 import { localOwner } from './store.js';
 import type { Workspace } from './workspace.js';
 
@@ -33,16 +34,16 @@ function object(value: unknown): Data {
   return value as Data;
 }
 
-async function body(request: IncomingMessage) {
+async function body(request: IncomingMessage, maxKiB = 64) {
   const chunks: Buffer[] = [];
   let size = 0;
   let oversized = false;
   for await (const chunk of request) {
     size += chunk.length;
-    if (size > 64 * 1024) oversized = true;
+    if (size > maxKiB * 1024) oversized = true;
     if (!oversized) chunks.push(chunk);
   }
-  if (oversized) throw new HttpError(413, 'Request body exceeds 64 KiB.');
+  if (oversized) throw new HttpError(413, `Request body exceeds ${maxKiB} KiB.`);
   let value: unknown;
   try {
     value = JSON.parse(Buffer.concat(chunks).toString('utf8'));
@@ -55,7 +56,7 @@ async function body(request: IncomingMessage) {
 function textField(data: Data, key: string, { allowEmpty = false, max = 50000 } = {}) {
   const value = data[key];
   if (value === undefined) return undefined;
-  if (typeof value !== 'string' || value.length > max || (!allowEmpty && !value.trim())) {
+  if (typeof value !== 'string' || value.includes('\0') || value.length > max || (!allowEmpty && !value.trim())) {
     throw new HttpError(400, `Invalid ${key}.`);
   }
   return allowEmpty ? value : value.trim();
@@ -179,7 +180,7 @@ function boardStream(request: IncomingMessage, response: ServerResponse, board: 
   });
 }
 
-export function createApi(auth: AuthProvider, workspace: Workspace, runs: RunService, board: Board) {
+export function createApi(auth: AuthProvider, workspace: Workspace, runs: RunService, board: Board, notifications: NotificationService) {
   return async (request: IncomingMessage, response: ServerResponse, url: URL) => {
     const scope = await auth.authenticate(request);
     if (!scope) {
@@ -197,16 +198,43 @@ export function createApi(auth: AuthProvider, workspace: Workspace, runs: RunSer
       case 'events':
         if (collection && method === 'GET') return boardStream(request, response, board, scope);
         break;
+      case 'notifications':
+        if (collection && method === 'GET') return json(response, await notifications.list(scope, url.searchParams.get('unreadOnly') === '1'));
+        if (item && id === 'read-all' && method === 'POST') return json(response, await notifications.read(scope));
+        if (subresource && action === 'read' && method === 'POST') return json(response, await notifications.read(scope, id));
+        break;
+      case 'push':
+        if (item && id === 'config' && method === 'GET') return json(response, notifications.config());
+        if (item && id === 'subscriptions' && (method === 'POST' || method === 'DELETE')) {
+          const data = await body(request);
+          const endpoint = required(data, 'endpoint', 4096);
+          if (method === 'DELETE') return json(response, await notifications.unsubscribe(scope, endpoint));
+          const keys = object(data.keys);
+          return json(response, await notifications.subscribe(scope, {
+            endpoint, p256dh: required(keys, 'p256dh', 128), auth: required(keys, 'auth', 64),
+            userAgent: request.headers['user-agent']?.slice(0, 512),
+          }), 201);
+        }
+        break;
       case 'threads':
+        if (id && parts.length === 5 && action === 'widgets' && parts[3] && parts[4] === 'interact' && method === 'POST') {
+          const data = await body(request, 128);
+          const action = choice(data, 'action', widgetActions);
+          if (!action) throw new HttpError(400, 'action is required.');
+          return json(response, await runs.interact(scope, id, parts[3], {
+            action, patch: object(data.patch), summary: textField(data, 'summary', { max: 500 }),
+          }), 201);
+        }
         if (subresource && action === 'messages' && method === 'GET') {
           const limit = integer(Number(url.searchParams.get('limit') ?? 50), 'limit');
           if (limit < 1 || limit > 100) throw new HttpError(400, 'limit must be between 1 and 100.');
           return json(response, await board.messages(scope, id, url.searchParams.get('before') ?? undefined, limit, url.searchParams.get('root') === '1'));
         }
         if (subresource && action === 'messages' && method === 'POST') {
-          const data = await body(request);
+          const data = await body(request, 128);
           return json(response, await runs.post(scope, {
-            threadId: id, content: required(data, 'content'), runId: textField(data, 'runId', { max: 100 }),
+            threadId: id, content: textField(data, 'content', { allowEmpty: true, max: 110000 }) ?? '',
+            uiBlocks: data.uiBlocks, runId: textField(data, 'runId', { max: 100 }),
           }), 201);
         }
         if (subresource && (action === 'resolve' || action === 'reopen') && method === 'POST') {
@@ -235,9 +263,10 @@ export function createApi(auth: AuthProvider, workspace: Workspace, runs: RunSer
           return json(response, await board.threads(scope, id, status));
         }
         if (subresource && action === 'threads' && method === 'POST') {
-          const data = await body(request);
+          const data = await body(request, 128);
           return json(response, await runs.post(scope, {
-            channelId: id, content: required(data, 'content'), runId: textField(data, 'runId', { max: 100 }),
+            channelId: id, content: textField(data, 'content', { allowEmpty: true, max: 110000 }) ?? '',
+            uiBlocks: data.uiBlocks, runId: textField(data, 'runId', { max: 100 }),
           }), 201);
         }
         if (subresource && action === 'prefs' && method === 'GET') {

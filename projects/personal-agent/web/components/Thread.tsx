@@ -1,20 +1,24 @@
 import { lazy, Suspense, useCallback, useEffect, useRef, useState } from 'react';
 import { Badge } from '@jasonkeung/design-system/badge';
 import { Button } from '@jasonkeung/design-system/button';
-import { Card } from '@jasonkeung/design-system/card';
-import { Dialog } from '@jasonkeung/design-system/dialog';
+import { Dialog, DialogContent, DialogTitle } from '@jasonkeung/design-system/dialog';
 import { SegmentedControl, SegmentedControlItem } from '@jasonkeung/design-system/segmented-control';
-import { Check, ChevronLeft, Circle, FileText } from 'lucide-react';
+import { Activity, ChevronLeft, FileText } from 'lucide-react';
 import {
   isActive, type Agent, type Channel, type ChannelPrefs, type Message, type MuteLevel,
-  type Run, type ThreadSummary, type UiBlock,
+  type Run, type ThreadMessagePage, type ThreadSummary, type WidgetStateSnapshot,
 } from '../../shared/domain.js';
 import { ApiError, errorMessage, type Client } from '../api.js';
 import { Choice } from './Choice.js';
 import { Composer, agentHandle } from './Composer.js';
+import type { ExpandWidget, WidgetInteraction } from './UiBlocks.js';
+import type { HtmlBlock } from './HtmlWidget.js';
+import type { Theme } from '../theme.js';
 
 const MessageMarkdown = lazy(() => import('./MessageMarkdown.js'));
 const RunsPanel = lazy(() => import('./RunsPanel.js'));
+const UiBlocks = lazy(() => import('./UiBlocks.js').then(module => ({ default: module.UiBlocks })));
+const WidgetCard = lazy(() => import('./UiBlocks.js').then(module => ({ default: module.WidgetCard })));
 const clock = new Intl.DateTimeFormat(undefined, { hour: 'numeric', minute: '2-digit' });
 const relative = new Intl.RelativeTimeFormat(undefined, { numeric: 'auto' });
 const pageSize = 50;
@@ -33,18 +37,49 @@ function relativeTime(value: string) {
   return Math.abs(hours) < 24 ? relative.format(hours, 'hour') : relative.format(Math.round(hours / 24), 'day');
 }
 
-function Block({ block }: { block: UiBlock }) {
-  return <Card className="response-card">
-    <strong>{block.type === 'artifact_preview' && <FileText size={16} aria-hidden="true" />} {block.title}</strong>
-    {block.type === 'status_card' && <p>{block.detail}</p>}
-    {block.type === 'artifact_preview' && <pre>{block.text}</pre>}
-    {block.type === 'checklist' && <ul>{block.items.map(item => (
-      <li key={item.label}>{item.done ? <Check size={16} aria-label="Done" /> : <Circle size={16} aria-label="Pending" />}{item.label}</li>
-    ))}</ul>}
-  </Card>;
+function mergeWidgetStates(previous: Map<string, WidgetStateSnapshot> | undefined, updates: WidgetStateSnapshot[]) {
+  const merged = new Map(previous);
+  for (const snapshot of updates) {
+    if ((merged.get(snapshot.blockId)?.version ?? 0) <= snapshot.version) merged.set(snapshot.blockId, snapshot);
+  }
+  return merged;
 }
 
-function MessageItem({ message, onTranscript }: { message: Message; onTranscript: (id: string, button: HTMLElement) => void }) {
+function groupActivity(messages: Message[]) {
+  const groups: (Message | Message[])[] = [];
+  for (const message of messages) {
+    const last = groups.at(-1);
+    if (message.kind !== 'widget_event') groups.push(message);
+    else if (Array.isArray(last)) last.push(message);
+    else groups.push([message]);
+  }
+  return groups;
+}
+
+function DispatchChips({ message }: { message: Message }) {
+  return message.dispatchedAgents.map(dispatch => <Badge key={dispatch.agentId} variant="info" title={dispatch.error}>
+    {dispatch.status === 'received' ? 'Received by' : dispatch.status === 'steered' ? 'Steered' :
+      dispatch.status === 'steering' ? 'Steering' : 'Could not steer'} @{dispatch.handle}
+  </Badge>);
+}
+
+function ActivityStrip({ events }: { events: Message[] }) {
+  return <li className="widget-activity">
+    <details>
+      <summary><span><Activity size={15} aria-hidden="true" />
+        {events.length === 1 ? events[0].content : `${events.length} widget updates`}</span></summary>
+      <ul>{events.map(event => <li key={event.id}>
+        <time dateTime={event.createdAt}>{clock.format(new Date(event.createdAt))}</time>
+        <span><strong>{event.authorName}</strong> · {event.content}</span>
+        <DispatchChips message={event} />
+      </li>)}</ul>
+    </details>
+  </li>;
+}
+
+function MessageItem({ message, onTranscript, ...widgets }: Parameters<typeof UiBlocks>[0] & {
+  onTranscript: (id: string, button: HTMLElement) => void;
+}) {
   const runId = message.authorType === 'agent' ? message.runId : undefined;
   return <li className="message">
     <span className="avatar" data-author={message.authorType} aria-hidden="true">{message.authorName.slice(0, 1)}</span>
@@ -53,15 +88,14 @@ function MessageItem({ message, onTranscript }: { message: Message; onTranscript
         <strong>{message.authorName}</strong>
         <time dateTime={message.createdAt}>{clock.format(new Date(message.createdAt))}</time>
       </div>
-      <div className="markdown">
+      {message.content && <div className="markdown">
         <Suspense fallback={<p>{message.content}</p>}><MessageMarkdown content={message.content} /></Suspense>
-      </div>
-      {message.uiBlocks.map(block => <Block key={`${block.type}-${block.title}`} block={block} />)}
+      </div>}
+      {message.uiBlocks.length > 0 && <Suspense fallback={<p role="status">Loading widgets…</p>}>
+        <UiBlocks message={message} {...widgets} />
+      </Suspense>}
       {(Boolean(message.dispatchedAgents.length) || runId) && <div className="board-chips message-chips">
-        {message.dispatchedAgents.map(dispatch => <Badge key={dispatch.agentId} variant="info" title={dispatch.error}>
-          {dispatch.status === 'received' ? 'Received by' : dispatch.status === 'steered' ? 'Steered' :
-            dispatch.status === 'steering' ? 'Steering' : 'Could not steer'} @{dispatch.handle}
-        </Badge>)}
+        <DispatchChips message={message} />
         {runId && <Button variant="outline" type="button" size="sm"
           onClick={event => onTranscript(runId, event.currentTarget)}><FileText aria-hidden="true" />Transcript</Button>}
       </div>}
@@ -77,17 +111,17 @@ function MuteChoice({ label, value, disabled, onChange }: {
     valueContent={`Mute: ${muteOptions.find(option => option.value === value)?.label}`} />;
 }
 
-function ThreadDetail({ thread, agents, client, revision, refresh, goBack }: {
-  thread: ThreadSummary; agents: Agent[]; client: Client; revision: number; refresh: () => void; goBack: () => void;
+function ThreadDetail({ thread, agents, client, revision, refresh, goBack, theme }: {
+  thread: ThreadSummary; agents: Agent[]; client: Client; revision: number; refresh: () => void; goBack: () => void; theme: Theme;
 }) {
   const id = thread.id;
-  const [detail, setDetail] = useState<{ messages: Message[]; root?: Message; runs: Run[]; end: boolean }>();
+  const [detail, setDetail] = useState<{ messages: Message[]; root?: Message; runs: Run[]; end: boolean; snapshots: Map<string, WidgetStateSnapshot> }>();
   const newestSeen = useRef<string>(undefined);
   const [loadingOlder, setLoadingOlder] = useState(false);
   const [error, setError] = useState('');
   const [pending, setPending] = useState(false);
-  const [transcript, setTranscript] = useState<string>();
-  const transcriptButton = useRef<HTMLElement>(null);
+  const [surface, setSurface] = useState<{ kind: 'transcript'; id: string } | { kind: 'widget'; id: string; block: HtmlBlock }>();
+  const surfaceButton = useRef<HTMLElement>(null);
   const markRead = useRef('');
   const scroll = useRef<HTMLDivElement>(null);
   const keepEnd = useRef(true);
@@ -97,26 +131,28 @@ function ThreadDetail({ thread, agents, client, revision, refresh, goBack }: {
     const signal = controller.signal;
     async function load() {
       const [newest, runs] = await Promise.all([
-        client.request<Message[]>(`/threads/${id}/messages?limit=${pageSize}`, 'GET', undefined, signal),
+        client.request<ThreadMessagePage>(`/threads/${id}/messages?limit=${pageSize}`, 'GET', undefined, signal),
         client.request<Run[]>(`/runs?threadId=${encodeURIComponent(id)}&active=1`, 'GET', undefined, signal),
       ]);
       const previousNewest = newestSeen.current;
       const pages = [newest];
       let page = newest;
-      while (!signal.aborted && previousNewest && page.length === pageSize && !page.some(item => item.id === previousNewest)) {
-        page = await client.request<Message[]>(
-          `/threads/${id}/messages?limit=${pageSize}&before=${encodeURIComponent(page[0].id)}`, 'GET', undefined, signal,
+      while (!signal.aborted && previousNewest && page.hasMore && !page.messages.some(item => item.id === previousNewest)) {
+        page = await client.request<ThreadMessagePage>(
+          `/threads/${id}/messages?limit=${pageSize}&before=${encodeURIComponent(page.messages[0].id)}`, 'GET', undefined, signal,
         );
         pages.push(page);
       }
-      const messages = pages.reverse().flat();
-      const root = messages.find(message => message.id === thread.rootMessageId) ??
-        (await client.request<Message[]>(`/threads/${id}/messages?root=1`, 'GET', undefined, signal))[0];
+      const messages = pages.reverse().flatMap(item => item.messages);
+      const root = messages.find(message => message.id === thread.rootMessageId);
+      const rootPage = root ? undefined :
+        await client.request<ThreadMessagePage>(`/threads/${id}/messages?root=1`, 'GET', undefined, signal);
       if (signal.aborted) return;
-      newestSeen.current = newest.at(-1)?.id;
+      newestSeen.current = newest.messages.at(-1)?.id;
       setDetail(previous => ({
-        messages: mergeMessages(previous?.messages ?? [], messages), root, runs,
-        end: previous?.end ?? newest.length < pageSize,
+        messages: mergeMessages(previous?.messages ?? [], messages), root: root ?? rootPage?.messages[0], runs,
+        end: previous?.end ?? !newest.hasMore,
+        snapshots: mergeWidgetStates(previous?.snapshots, [...pages.flatMap(item => item.widgetStates), ...(rootPage?.widgetStates ?? [])]),
       }));
     }
     void load().catch(failure => { if (!signal.aborted) setError(errorMessage(failure)); });
@@ -155,10 +191,11 @@ function ThreadDetail({ thread, agents, client, revision, refresh, goBack }: {
     setLoadingOlder(true);
     setError('');
     try {
-      const items = await client.request<Message[]>(`/threads/${id}/messages?limit=${pageSize}&before=${encodeURIComponent(before)}`);
+      const items = await client.request<ThreadMessagePage>(`/threads/${id}/messages?limit=${pageSize}&before=${encodeURIComponent(before)}`);
       keepEnd.current = false;
       setDetail(previous => previous && {
-        ...previous, messages: mergeMessages(items, previous.messages), end: items.length < pageSize,
+        ...previous, messages: mergeMessages(items.messages, previous.messages), end: !items.hasMore,
+        snapshots: mergeWidgetStates(previous.snapshots, items.widgetStates),
       });
     } catch (failure) {
       setError(errorMessage(failure));
@@ -167,6 +204,20 @@ function ThreadDetail({ thread, agents, client, revision, refresh, goBack }: {
     }
   }
 
+  const interact: WidgetInteraction = async (blockId, input) => {
+    const event = await client.request<Message>(`/threads/${id}/widgets/${encodeURIComponent(blockId)}/interact`, 'POST', input);
+    const meta = event.widgetMeta;
+    if (meta) setDetail(previous => previous && {
+      ...previous, snapshots: mergeWidgetStates(previous.snapshots, [{
+        blockId, version: meta.version, state: meta.state, updatedAt: event.createdAt,
+      }]),
+    });
+    refresh();
+  };
+  const expand: ExpandWidget = (block, blockId, button) => {
+    surfaceButton.current = button;
+    setSurface({ kind: 'widget', id: blockId, block });
+  };
   const active = detail?.runs.filter(isActive) ?? [];
   const loaded = mergeMessages(detail?.root ? [detail.root] : [], detail?.messages ?? []);
   const canLoadOlder = detail && !detail.end && detail.messages[0]?.id !== thread.rootMessageId;
@@ -201,10 +252,13 @@ function ThreadDetail({ thread, agents, client, revision, refresh, goBack }: {
       {canLoadOlder && <div className="board-pagination"><Button variant="outline" type="button" size="sm" disabled={loadingOlder}
         onClick={() => void loadOlder()}>{loadingOlder ? 'Loading…' : 'Load earlier replies'}</Button></div>}
       <ol className="message-list" aria-label="Thread messages">
-        {loaded.map(message => <MessageItem key={message.id} message={message} onTranscript={(id, button) => {
-          transcriptButton.current = button;
-          setTranscript(id);
-        }} />)}
+        {detail && groupActivity(loaded).map(group => Array.isArray(group)
+          ? <ActivityStrip key={group[0].id} events={group} />
+          : <MessageItem key={group.id} message={group} snapshots={detail.snapshots} userId={thread.ownerId}
+            onInteract={interact} onExpand={expand} theme={theme} onTranscript={(id, button) => {
+              surfaceButton.current = button;
+              setSurface({ kind: 'transcript', id });
+            }} />)}
       </ol>
 
     </div>
@@ -214,23 +268,32 @@ function ThreadDetail({ thread, agents, client, revision, refresh, goBack }: {
         keepEnd.current = true;
         refresh();
       }} />
-    <Dialog open={Boolean(transcript)} onOpenChange={open => {
+    <Dialog open={Boolean(surface)} onOpenChange={open => {
       if (!open) {
-        setTranscript(undefined);
-        requestAnimationFrame(() => transcriptButton.current?.focus());
+        setSurface(undefined);
+        requestAnimationFrame(() => surfaceButton.current?.focus());
       }
     }}>
-      {transcript && <Suspense fallback={null}><RunsPanel key={transcript} id={transcript} client={client} revision={revision} /></Suspense>}
+      {surface?.kind === 'transcript' && <Suspense fallback={null}><RunsPanel key={surface.id} id={surface.id} client={client} revision={revision} /></Suspense>}
+      {surface?.kind === 'widget' && <DialogContent className="transcript-drawer widget-drawer">
+        <DialogTitle className="p-4 pe-12">{surface.block.title}</DialogTitle>
+        <Suspense fallback={<p role="status">Loading widget…</p>}>
+          <WidgetCard key={surface.id} id={surface.id} block={surface.block} snapshot={detail?.snapshots.get(surface.id)}
+            userId={thread.ownerId} theme={theme} onInteract={interact} />
+        </Suspense>
+      </DialogContent>}
     </Dialog>
   </section>;
 }
 
-export function Thread({ channel, agents, client, boardRevision, mobile, hidden, onUnauthorized }: {
-  channel: Channel; agents: Agent[]; client: Client; boardRevision: number; mobile: boolean; hidden: boolean; onUnauthorized: () => void;
+export function Thread({ channel, agents, client, boardRevision, mobile, hidden, onUnauthorized, requestedThread, theme }: {
+  channel: Channel; agents: Agent[]; client: Client; boardRevision: number; mobile: boolean; hidden: boolean; onUnauthorized: () => void; requestedThread?: { thread?: string }; theme: Theme;
 }) {
   const [snapshot, setSnapshot] = useState<{ threads: ThreadSummary[]; prefs: ChannelPrefs }>();
   const [filter, setFilter] = useState<'open' | 'resolved'>('open');
-  const [selected, setSelected] = useState<string>();
+  const [selection, setSelection] = useState({ request: requestedThread, id: requestedThread?.thread });
+  const selected = selection.request === requestedThread ? selection.id : requestedThread?.thread;
+  const setSelected = (id?: string) => setSelection({ request: requestedThread, id });
   const [revision, setRevision] = useState(0);
   const [error, setError] = useState('');
   const [pending, setPending] = useState(false);
@@ -317,7 +380,7 @@ export function Thread({ channel, agents, client, boardRevision, mobile, hidden,
         refresh();
       }} />
     </section>
-    {thread && <ThreadDetail key={thread.id} thread={thread} agents={agents} client={client}
+    {thread && <ThreadDetail key={thread.id} thread={thread} agents={agents} client={client} theme={theme}
       revision={boardRevision + revision} refresh={refresh} goBack={() => {
         setSelected(undefined);
         requestAnimationFrame(() => heading.current?.focus());

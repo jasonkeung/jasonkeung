@@ -7,6 +7,7 @@ import { pipeline } from 'node:stream/promises';
 import { Board } from './board.js';
 import { BoatHarnessAdapter, FakeHarnessAdapter, type HarnessAdapter } from './boat.js';
 import { bearerAuth, createApi, json, type AuthProvider } from './http.js';
+import { NotificationService } from './notifications.js';
 import { HttpError, RunService } from './runs.js';
 import { createStore, type Store } from './store.js';
 import { Worker } from './worker.js';
@@ -74,13 +75,16 @@ export async function createApp(options: {
     boat,
   }, harness);
   const worker = new Worker(runs, harness === 'boat' ? 1000 : 100);
+  let notifications: NotificationService | undefined;
   try {
+    notifications = new NotificationService(store, env);
     await runs.reconcileInFlightRuns();
   } catch (error) {
+    await notifications?.close();
     if (!options.store) await store.close?.();
     throw error;
   }
-  const api = createApi(options.auth ?? bearerAuth(token), new Workspace(store, harness, boat), runs, new Board(store));
+  const api = createApi(options.auth ?? bearerAuth(token), new Workspace(store, harness, boat), runs, new Board(store), notifications);
 
   const server = createServer(async (request, response) => {
     response.setHeader('X-Content-Type-Options', 'nosniff');
@@ -102,11 +106,11 @@ export async function createApp(options: {
       json(response, { error: 'Internal server error.' }, 500);
     }
   });
-  return { server, store, worker };
+  return { server, store, worker, notifications };
 }
 
 if (process.argv[1] && pathToFileURL(resolve(process.argv[1])).href === import.meta.url) {
-  const { server, store, worker } = await createApp();
+  const { server, store, worker, notifications } = await createApp();
   const host = process.env.HOST ?? '0.0.0.0';
   const port = Number(process.env.PORT ?? 3030);
   server.listen(port, host, () => {
@@ -134,6 +138,7 @@ if (process.argv[1] && pathToFileURL(resolve(process.argv[1])).href === import.m
       }
     } finally {
       clearTimeout(timer);
+      await notifications.close();
       await store.close?.();
     }
   };

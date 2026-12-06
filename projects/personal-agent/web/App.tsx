@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type FormEvent } from 'react';
+import { lazy, Suspense, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type FormEvent } from 'react';
 import { Button } from '@jasonkeung/design-system/button';
 import { Input } from '@jasonkeung/design-system/input';
 import { ChevronLeft, Hash, PanelLeft, Sparkles } from 'lucide-react';
@@ -7,6 +7,8 @@ import { ApiError, createClient, errorMessage } from './api.js';
 import { Sidebar } from './components/Sidebar.js';
 import { Thread } from './components/Thread.js';
 import { useTheme } from './theme.js';
+
+const NotificationsMenu = lazy(() => import('./components/NotificationsMenu.js').then(module => ({ default: module.NotificationsMenu })));
 
 function TokenForm({ onToken }: { onToken: (token: string) => void }) {
   const [draft, setDraft] = useState('');
@@ -56,19 +58,32 @@ function readToken() {
 const emptyWorkspace: WorkspaceData = { channels: [], agents: [] };
 const mobileQuery = '(width < 768px)';
 
+function readDestination() {
+  const params = new URLSearchParams(window.location.search);
+  return { channel: params.get('channel') ?? '', thread: params.get('thread') ?? undefined };
+}
+
 export function App() {
   const [theme, changeTheme] = useTheme();
   const [token, setToken] = useState<string>();
-  useLayoutEffect(() => { setToken(readToken()); }, []);
+  useLayoutEffect(() => {
+    setToken(readToken());
+    const url = new URL(window.location.href);
+    if (!url.searchParams.has('channel') && !url.searchParams.has('thread')) return;
+    url.searchParams.delete('channel');
+    url.searchParams.delete('thread');
+    window.history.replaceState(window.history.state, '', url.pathname + url.search + url.hash);
+  }, []);
   const [locked, setLocked] = useState(false);
   const [error, setError] = useState('');
   const [data, setData] = useState(emptyWorkspace);
-  const [requestedChannel, setRequestedChannel] = useState('');
+  const [destination, setDestination] = useState(readDestination);
   const [revision, setRevision] = useState(0);
   const [sidebar, setSidebar] = useState(true);
   const [mobile, setMobile] = useState(() => window.matchMedia?.(mobileQuery).matches ?? false);
   const [showChannels, setShowChannels] = useState(false);
   const [boardRevision, setBoardRevision] = useState(0);
+  const [notificationRevision, setNotificationRevision] = useState(0);
   const workspace = useRef<HTMLDivElement>(null);
   const mobileHeading = useRef<HTMLHeadingElement>(null);
   const previousView = useRef(showChannels);
@@ -104,15 +119,26 @@ export function App() {
     previousView.current = showChannels;
   }, [mobile, showChannels]);
 
-  const signOut = useCallback(() => {
+  const signOut = useCallback((preserveDestination = false) => {
+    const activeClient = client;
+    if ('serviceWorker' in navigator && 'PushManager' in window) {
+      void navigator.serviceWorker.ready
+        .then(registration => registration.pushManager.getSubscription())
+        .then(async subscription => {
+          if (!subscription) return;
+          await activeClient.request('/push/subscriptions', 'DELETE', { endpoint: subscription.endpoint }).catch(() => undefined);
+          await subscription.unsubscribe().catch(() => undefined);
+        })
+        .catch(() => undefined);
+    }
     localStorage.removeItem(tokenKey);
     setToken('');
     setData(emptyWorkspace);
-    setRequestedChannel('');
+    if (!preserveDestination) setDestination({ channel: '', thread: undefined });
     setError('');
     setLocked(true);
     setShowChannels(false);
-  }, []);
+  }, [client]);
 
   useEffect(() => {
     if (locked || token === undefined) return;
@@ -128,7 +154,7 @@ export function App() {
       }
     }, failure => {
       if (signal.aborted) return;
-      if (failure instanceof ApiError && failure.status === 401) signOut();
+      if (failure instanceof ApiError && failure.status === 401) signOut(true);
       else setError(errorMessage(failure));
     });
     return () => controller.abort();
@@ -142,15 +168,22 @@ export function App() {
     let retry: ReturnType<typeof setTimeout>;
     let batch: ReturnType<typeof setTimeout> | undefined;
     let workspaceDirty = false;
+    let boardDirty = false;
+    let notificationsDirty = false;
 
     function receive(type: string, id?: string) {
       if (signal.aborted) return;
       lastId = id ?? lastId;
       workspaceDirty ||= type === 'ready' || type === 'channel.updated' || type === 'agent.updated';
+      notificationsDirty ||= type === 'ready' || type.startsWith('notification.');
+      boardDirty ||= !type.startsWith('notification.');
       batch ??= setTimeout(() => {
         if (workspaceDirty) refresh();
         workspaceDirty = false;
-        setBoardRevision(value => value + 1);
+        if (boardDirty) setBoardRevision(value => value + 1);
+        if (notificationsDirty) setNotificationRevision(value => value + 1);
+        boardDirty = false;
+        notificationsDirty = false;
         batch = undefined;
       }, 30);
     }
@@ -160,7 +193,7 @@ export function App() {
         await client.boardEvents(lastId, signal, receive);
       } catch (failure) {
         if (!signal.aborted && failure instanceof ApiError && failure.status === 401) {
-          signOut();
+          signOut(true);
           return;
         }
       }
@@ -175,18 +208,25 @@ export function App() {
     };
   }, [client, locked, refresh, signOut, token]);
 
+  const relock = useCallback(() => signOut(true), [signOut]);
+
+  function navigate(channel: string, thread?: string) {
+    setDestination({ channel, thread });
+    setShowChannels(false);
+  }
+
   if (locked) return <TokenForm onToken={next => {
     localStorage.setItem(tokenKey, next);
     setToken(next);
     setLocked(false);
   }} />;
 
-  const channel = data.channels.find(item => item.id === requestedChannel)
+  const channel = data.channels.find(item => item.id === destination.channel)
     ?? data.channels.find(item => item.slug === 'inbox') ?? data.channels[0];
   const navigation = {
     channels: data.channels, current: channel?.id ?? '', agents: data.agents, boatMode: data.boatMode,
-    onChannel: (id: string) => { setRequestedChannel(id); setShowChannels(false); },
-    onSignOut: token ? signOut : undefined,
+    onChannel: (id: string) => navigate(id),
+    onSignOut: token ? () => signOut() : undefined,
     onCreateAgent: async (fields: AgentCreation) => {
       const created = await client.request<Agent>('/agents', 'POST', fields);
       setData(current => ({ ...current, agents: [...current.agents, created] }));
@@ -200,11 +240,13 @@ export function App() {
     onCreate: async (name: string) => {
       const created = await client.request<Channel>('/channels', 'POST', { name });
       setData(current => ({ ...current, channels: [...current.channels, created] }));
-      setRequestedChannel(created.id);
-      setShowChannels(false);
+      navigate(created.id);
     },
   };
 
+  const bell = token === undefined ? null : <Suspense fallback={null}>
+    <NotificationsMenu client={client} revision={notificationRevision} navigate={navigate} />
+  </Suspense>;
   return (
     <div className="workspace" ref={workspace} data-sidebar={sidebar}>
       {mobile ? <header className="mobile-bar" data-view={showChannels ? 'home' : 'thread'}>
@@ -222,6 +264,7 @@ export function App() {
             <h1 ref={mobileHeading} tabIndex={-1}><Hash aria-hidden="true" /><span>{channel?.name ?? 'Workspace'}</span></h1>
           </div>
         </>}
+        {bell}
       </header> : <header className="workspace-bar">
         <div className="workspace-brand">
           <Button className="desktop-toggle" variant="ghost" size="icon" aria-label={sidebar ? 'Hide navigation' : 'Show navigation'}
@@ -231,13 +274,15 @@ export function App() {
           <Brand />
         </div>
         <div className="channel-title"><Hash size={20} aria-hidden="true" /><h1>{channel?.name ?? 'Workspace'}</h1></div>
+        {bell}
       </header>}
       {error && <div className="workspace-error" role="alert">{error} <Button size="sm" variant="outline" onClick={refresh}>Retry</Button></div>}
       <div className="workspace-grid">
         <Sidebar {...navigation} theme={theme} onThemeChange={changeTheme}
           mobile={mobile} hidden={mobile ? !showChannels : !sidebar} />
         {channel ? <Thread key={channel.id} channel={channel} agents={data.agents} client={client} boardRevision={boardRevision}
-          mobile={mobile} hidden={mobile && showChannels} onUnauthorized={signOut} />
+          mobile={mobile} hidden={mobile && showChannels} onUnauthorized={relock} theme={theme}
+          requestedThread={channel.id === destination.channel ? destination : undefined} />
           : (!mobile || !showChannels) && <main className="workspace-placeholder" role="status">{error ? 'Workspace unavailable' : 'Opening workspace…'}</main>}
       </div>
     </div>

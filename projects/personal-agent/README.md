@@ -53,6 +53,9 @@ npm run typecheck -w @jasonkeung/personal-agent
 | `PERSONAL_AGENT_ALLOW_INSECURE_LOCAL_AUTH` | _(unset)_ | Set to `1` to allow a local production-mode Docker run without a token. |
 | `PERSONAL_AGENT_DATA_DIR` | `./.data` | Local JSON persistence path when `DATABASE_URL` is unset |
 | `DATABASE_URL` | _(unset)_ | PostgreSQL connection string for runtime storage and migrations |
+| `VAPID_PUBLIC_KEY` | _(unset)_ | Web Push public key. Configure both keys to enable **Push alerts** in Notifications. |
+| `VAPID_PRIVATE_KEY` | _(unset)_ | Matching Web Push private key. Keep it on the server. |
+| `VAPID_SUBJECT` | `mailto:agent@jasonkeung.com` | Contact URI supplied to push providers. |
 | `PERSONAL_AGENT_HARNESS` | `fake` | Adapter for seeded and newly created agents (`fake` or `boat`) |
 | `BOAT_API_KEY` | _(unset)_ | Boat API key used to provision and run Boat agents |
 | `BOAT_API_URL` | `https://boat.dev/api/v1` | Boat API base URL |

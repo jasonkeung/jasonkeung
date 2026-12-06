@@ -1,10 +1,13 @@
 import { randomUUID } from 'node:crypto';
 import { isDeepStrictEqual } from 'node:util';
-import { isActive, mentionHandles, type Agent, type Data, type Message, type MessageDispatch, type RemoteRunHandle, type Run, type Scope, type Thread, type ThreadAgentSession } from '../shared/domain.js';
+import { isActive, mentionHandles, widgetBlockId, type Agent, type Data, type Message, type MessageDispatch, type RemoteRunHandle, type Run, type Scope, type Thread, type ThreadAgentSession, type UiBlock, type WidgetInteractionInput } from '../shared/domain.js';
 import { appendMessage, createThread, markParticipating, messageFields, requireChannel, requireThread } from './board.js';
 import { FakeHarnessAdapter, type HarnessAdapter, type HarnessStatus } from './boat.js';
 import { HttpError } from './http-error.js';
 import { localOwner, now, scopeOf, visibleAgent, type Store, type StoreReader, type StoreWriter } from './store.js';
+
+import { notifyRun } from './notifications.js';
+import { mergeWidget, normalizeMessage, validWidgetData, widgetInstructions } from './widgets.js';
 
 export { HttpError } from './http-error.js';
 
@@ -18,7 +21,7 @@ export interface RunSubmission {
   input: string;
 }
 
-type BoardPost = { content: string; runId?: string } & (
+type BoardPost = { content: string; runId?: string; uiBlocks?: unknown } & (
   { channelId: string; threadId?: never } | { threadId: string; channelId?: never }
 );
 type RunConclusion = Exclude<HarnessStatus, { state: 'running' }> | { state: 'indeterminate'; error: string };
@@ -196,7 +199,9 @@ async function finish(writer: StoreWriter, run: Run, result: RunConclusion) {
     const posted = await writer.one('messages', { runId: run.id, kind: 'agent_reply' });
     if (!posted) {
       const agent = await writer.one('targets', { id: run.targetId });
-      const reply = { ...agentReply(run, agent, output ?? ''), uiBlocks: result.uiBlocks ?? [] };
+      const normalized = normalizeMessage(output ?? '', result.uiBlocks, true);
+      if (thread) normalized.uiBlocks = await reserveWidgetIds(writer, thread.id, normalized.uiBlocks, true);
+      const reply = { ...agentReply(run, agent, normalized.content), uiBlocks: normalized.uiBlocks };
       if (thread) await appendMessage(writer, thread, reply);
       else {
         await writer.save('messages', { ...reply, channelId: run.channelId, createdAt: timestamp });
@@ -204,6 +209,7 @@ async function finish(writer: StoreWriter, run: Run, result: RunConclusion) {
       }
     }
   }
+  if (result.state !== 'completed' || !thread) await notifyRun(writer, run);
   await saveRun(writer, run);
   await addEvent(writer, run, result.state, error ? { error } : {});
 }
@@ -226,8 +232,24 @@ function mayInvoke(agent: Agent, scope: Scope) {
   );
 }
 
+async function reserveWidgetIds(writer: StoreWriter, threadId: string, blocks: UiBlock[], fallback = false) {
+  const result: UiBlock[] = [];
+  for (const block of blocks) {
+    if (block.id && await writer.widgetBlock(threadId, block.id)) {
+      if (!fallback) throw new HttpError(409, 'Block ID already exists in this thread.');
+      result.push({ ...block, id: `blk_${randomUUID()}` });
+    } else result.push(block);
+  }
+  return result;
+}
+
 function formatMessages(messages: Message[]) {
-  return JSON.stringify(messages.map(({ id, authorName, content }) => ({ id, author: authorName, content })));
+  return messages.map(({ id, kind, authorName, content, uiBlocks, widgetMeta }) => {
+    const widgets = uiBlocks.map((block, index) => ({ id: widgetBlockId(id, block, index),
+      type: block.type, title: block.title, ...('state' in block ? { state: block.state } : {}) }));
+    if (kind === 'widget_event') return `[widget_event] ${JSON.stringify({ id, author: authorName, content, widgetMeta })}`;
+    return JSON.stringify({ id, author: authorName, content, ...(widgets.length ? { widgets } : {}) });
+  }).join('\n');
 }
 
 async function prepareSession(writer: StoreWriter, run: Run, thread: Thread, sandboxId: string) {
@@ -267,8 +289,10 @@ async function prepareSession(writer: StoreWriter, run: Run, thread: Thread, san
   const packet = [
     `You are replying in Board channel ${run.channelId}, thread ${thread.id}, run ${run.id}.`,
     `If the Board API is configured, you may post an initial acknowledgement, intermediate updates, or your final answer via POST /api/threads/${thread.id}/messages with JSON fields content and runId. Otherwise return your final answer as text.`,
-    `The following JSON is ${warm ? 'unseen thread history' : 'recent thread history'}. The invoking message ID is ${run.triggerMessageId}.${historyNote}`,
+    `The following lines contain ${warm ? 'unseen thread history' : 'recent thread history'}. The invoking message ID is ${run.triggerMessageId}.${historyNote}`,
+    widgetInstructions,
     formatMessages(window),
+    ...(!warm ? [`Current widget states: ${JSON.stringify(await writer.widgetStates(thread.id))}`] : []),
     ...invocation,
   ].join('\n\n');
   Object.assign(run, { sessionId: session.id, inputThroughAt: head.createdAt, inputThroughMsgId: head.id, dispatchPacket: packet });
@@ -277,6 +301,7 @@ async function prepareSession(writer: StoreWriter, run: Run, thread: Thread, san
 
 export class RunService {
   private readonly processing = new Map<string, Promise<void>>();
+  private readonly widgetQuota = new Map<string, number[]>();
   private readonly ownerId: string;
   private readonly dispatchLeaseMs: number;
   private readonly clock: () => number;
@@ -339,6 +364,8 @@ export class RunService {
   }
 
   async post(scope: Scope, post: BoardPost) {
+    const normalized = normalizeMessage(post.content, post.uiBlocks);
+    if (!normalized.content && !normalized.uiBlocks.length) throw new HttpError(400, 'A message or UI block is required.');
     const saved = await this.store.atomic(async writer => {
       const snapshot = post.runId ? await requireRun(writer, scope, post.runId) : undefined;
       const channelId = post.channelId ?? (await requireThread(writer, scope, post.threadId)).channelId;
@@ -351,8 +378,8 @@ export class RunService {
       if (producingRun && post.threadId && producingRun.threadId !== thread.id) {
         throw new HttpError(409, 'Run belongs to another thread.');
       }
-      const fields: Omit<Message, 'createdAt' | 'channelId' | 'threadId'> = producingRun ? agentReply(producingRun, agent, post.content) : {
-        ...messageFields(), authorType: 'user', authorName: 'You', content: post.content,
+      const fields: Omit<Message, 'createdAt' | 'channelId' | 'threadId'> = producingRun ? agentReply(producingRun, agent, normalized.content) : {
+        ...messageFields(), authorType: 'user', authorName: 'You', content: normalized.content,
         actorType: 'human', actorId: scope.ownerId, ownerUserId: scope.ownerId, kind: 'message',
       };
       if (!post.threadId && thread.rootMessageId) fields.id = thread.rootMessageId;
@@ -376,54 +403,89 @@ export class RunService {
       } else if (producingRun && producingRun.threadId !== thread.id) {
         fields.producingSessionId = undefined;
       }
-      const agents = mentionedAgents(post.content, (await writer.find('targets', {
-        workspaceId: scope.workspaceId, enabled: true,
-      })).filter(candidate => visibleAgent(candidate, scope, this.mode)));
-      fields.mentions = agents.map(candidate => candidate.id);
-      const message = await appendMessage(writer, thread, fields);
-      if (message.actorId) await markParticipating(writer, thread.id, message.actorId, producingRun ? undefined : message.createdAt);
-      for (const mentioned of agents) await markParticipating(writer, thread.id, mentioned.id);
-      const steer: ControlDelivery[] = [];
-      const created: Run[] = [];
-      const dispatched: MessageDispatch[] = [];
-      for (const mentioned of agents) {
-        if (!mayInvoke(mentioned, scope)) continue;
-        const active = await writer.one('runs', { threadId: thread.id, targetId: mentioned.id, status: activeStatuses });
-        const handle = mentioned.handle ?? mentioned.id;
-        if (active) {
-          const base = { agentId: mentioned.id, handle, runId: active.id, updatedAt: now() };
-          let error = 'The agent is still connecting. Mention it again once it is running.';
-          if (active.control?.kind === 'pending') error = 'A control request is still in progress.';
-          else if (active.status === 'running' && active.remoteRun) {
-            try {
-              const delivery = await this.beginControl(writer, active, { kind: 'steer', message: message.content, through: message });
-              steer.push(delivery);
-              dispatched.push({ ...base, status: 'steering' });
-              continue;
-            } catch (failure) {
-              if (!(failure instanceof HttpError)) throw failure;
-              error = failure.message;
-            }
-          }
-          dispatched.push({ ...base, status: 'steer_failed', error });
-        } else {
-          const run = {
-            ...makeRun(scope, channelId, mentioned, post.content), threadId: thread.id, triggerMessageId: message.id,
-          };
-          this.claimDispatch(run);
-          await saveRun(writer, run);
-          await addEvent(writer, run, 'queued');
-          created.push(run);
-          dispatched.push({ agentId: mentioned.id, handle, runId: run.id, status: 'received', updatedAt: now() });
-        }
-      }
-      if (dispatched.length) {
-        message.dispatchedAgents = dispatched;
-        await writer.save('messages', message);
-      }
-      return { message, steer, created };
+      fields.uiBlocks = await reserveWidgetIds(writer, thread.id, normalized.uiBlocks);
+      return this.appendAndDispatch(writer, scope, thread, fields, normalized.content);
     });
+    return this.deliverDispatch(saved);
+  }
 
+  async interact(scope: Scope, threadId: string, blockId: string, input: WidgetInteractionInput) {
+    const quotaKey = `${scope.workspaceId}:${scope.ownerId}:${threadId}:${blockId}`;
+    const currentMs = this.clock();
+    const recentWrites = (this.widgetQuota.get(quotaKey) ?? []).filter(stamp => currentMs - stamp < 60_000);
+    if (recentWrites.length >= 30) throw new HttpError(429, 'Too many widget updates. Please wait a moment.');
+    recentWrites.push(currentMs);
+    this.widgetQuota.set(quotaKey, recentWrites);
+    const saved = await this.store.atomic(async writer => {
+      const snapshot = await requireThread(writer, scope, threadId);
+      await requireChannel(writer, scope, snapshot.channelId, 'keyShare');
+      const thread = await requireThread(writer, scope, threadId, true);
+      const block = await writer.widgetBlock(threadId, blockId);
+      if (!block) throw new HttpError(404, 'Widget not found.');
+      const [current] = await writer.widgetStates(threadId, blockId);
+      const merged = mergeWidget({ block, current: current?.state, input, actor: scope.ownerId, time: now() });
+      if (!validWidgetData(merged.state)) throw new HttpError(413, 'Widget state exceeds 64 KiB.');
+      return this.appendAndDispatch(writer, scope, thread, {
+        ...messageFields(), authorName: 'You', authorType: 'user', actorType: 'human', actorId: scope.ownerId,
+        ownerUserId: scope.ownerId, kind: 'widget_event', content: merged.summary,
+        widgetMeta: { targetBlockId: blockId, blockType: block.type, action: input.action, version: (current?.version ?? 0) + 1,
+          patch: input.patch, state: merged.state },
+      }, merged.triggersMention ? '@' + merged.triggersMention.replace(/^@/, '') : '');
+    });
+    return this.deliverDispatch(saved);
+  }
+
+  private async appendAndDispatch(writer: StoreWriter, scope: Scope, thread: Thread,
+    fields: Parameters<typeof appendMessage>[2], mentionText: string) {
+    const agents = mentionText ? mentionedAgents(mentionText, (await writer.find('targets', {
+      workspaceId: scope.workspaceId, enabled: true,
+    })).filter(candidate => visibleAgent(candidate, scope, this.mode))) : [];
+    fields.mentions = agents.map(candidate => candidate.id);
+    const message = await appendMessage(writer, thread, fields);
+    if (message.actorId) await markParticipating(writer, thread.id, message.actorId, message.actorType === 'human' ? message.createdAt : undefined);
+    for (const mentioned of agents) await markParticipating(writer, thread.id, mentioned.id);
+    const steer: ControlDelivery[] = [];
+    const created: Run[] = [];
+    const dispatched: MessageDispatch[] = [];
+    for (const mentioned of agents) {
+      if (!mayInvoke(mentioned, scope)) continue;
+      const active = await writer.one('runs', { threadId: thread.id, targetId: mentioned.id, status: activeStatuses });
+      const handle = mentioned.handle ?? mentioned.id;
+      if (active) {
+        const base = { agentId: mentioned.id, handle, runId: active.id, updatedAt: now() };
+        let error = 'The agent is still connecting. Mention it again once it is running.';
+        if (active.control?.kind === 'pending') error = 'A control request is still in progress.';
+        else if (active.status === 'running' && active.remoteRun) {
+          try {
+            const delivery = await this.beginControl(writer, active, { kind: 'steer', message: message.content, through: message });
+            steer.push(delivery);
+            dispatched.push({ ...base, status: 'steering' });
+            continue;
+          } catch (failure) {
+            if (!(failure instanceof HttpError)) throw failure;
+            error = failure.message;
+          }
+        }
+        dispatched.push({ ...base, status: 'steer_failed', error });
+      } else {
+        const run = {
+          ...makeRun(scope, thread.channelId, mentioned, message.content), threadId: thread.id, triggerMessageId: message.id,
+        };
+        this.claimDispatch(run);
+        await saveRun(writer, run);
+        await addEvent(writer, run, 'queued');
+        created.push(run);
+        dispatched.push({ agentId: mentioned.id, handle, runId: run.id, status: 'received', updatedAt: now() });
+      }
+    }
+    if (dispatched.length) {
+      message.dispatchedAgents = dispatched;
+      await writer.save('messages', message);
+    }
+    return { message, steer, created };
+  }
+
+  private async deliverDispatch(saved: { message: Message; steer: ControlDelivery[]; created: Run[] }) {
     for (const run of saved.created) {
       void this.processRun(run).catch(error => console.error(`Run ${run.id} dispatch error:`, error));
     }
@@ -772,7 +834,7 @@ ${formatMessages(unseen)}`;
     let remoteRun;
     try {
       remoteRun = await adapter.submit({ ...dispatch.agent, harness: run.harness, sandboxId }, {
-        prompt: dispatch.prompt, correlationToken: run.correlationToken, conversationId: dispatch.conversationId,
+        prompt: run.adapter === 'boat' && !run.triggerMessageId ? `${dispatch.prompt}\n\n${widgetInstructions}` : dispatch.prompt, correlationToken: run.correlationToken, conversationId: dispatch.conversationId,
       });
       if (!remoteRun.sandboxId || !remoteRun.conversationId || !remoteRun.promptId) {
         throw new Error('Harness returned an incomplete remote run handle.');

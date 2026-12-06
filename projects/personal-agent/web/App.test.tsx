@@ -3,6 +3,7 @@ import '@testing-library/jest-dom/vitest';
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import { StrictMode } from 'react';
+import type { UiBlock } from '../shared/domain.js';
 import { App } from './App.js';
 
 const getAnimations = Object.getOwnPropertyDescriptor(Element.prototype, 'getAnimations');
@@ -10,6 +11,7 @@ let reactMessages: unknown[][];
 
 beforeEach(() => {
   Object.defineProperty(Element.prototype, 'getAnimations', { configurable: true, value: () => [] });
+  vi.stubGlobal('CSS', { ...globalThis.CSS, supports: () => false });
   reactMessages = [];
   vi.spyOn(console, 'error').mockImplementation((...args) => reactMessages.push(args));
   vi.spyOn(console, 'warn').mockImplementation((...args) => reactMessages.push(args));
@@ -135,7 +137,8 @@ it('signs in using the hash, persists across remounts, and signs out', async () 
   expect(localStorage.getItem('personal-agent-token')).toBe(secret);
 });
 
-function mockBoard() {
+function mockBoard(initialNotifications: { id: string; title: string; body: string; channelId: string; threadId: string;
+  createdAt: string; readAt?: string }[] = [], widgets: UiBlock[] = []) {
   const timestamp = new Date().toISOString();
   const channel = { id: 'inbox', slug: 'inbox', name: 'Inbox' };
   const agents = [
@@ -143,10 +146,11 @@ function mockBoard() {
     { id: 'offline', name: 'Offline', handle: 'offline', enabled: false, harness: 'claude' },
   ];
   const messages = [
-    { id: 'root', authorType: 'user', authorName: 'You', content: 'Compare the sources', uiBlocks: [], createdAt: timestamp,
+    { id: 'root', authorType: 'user', authorName: 'You', content: 'Compare the sources', uiBlocks: widgets, createdAt: timestamp, kind: 'message',
       dispatchedAgents: [{ agentId: agents[0].id, handle: 'main', runId: 'original', status: 'received' }] },
   ];
   const run = { id: 'original', targetId: agents[0].id, status: 'running', input: messages[0].content };
+  let notifications = initialNotifications;
   let resolved = false;
   let threadExists = false;
   let stream: ReadableStreamDefaultController<Uint8Array> | undefined;
@@ -159,6 +163,12 @@ function mockBoard() {
         },
       });
       return new Response(connection, { headers: { 'Content-Type': 'text/event-stream; charset=utf-8' } });
+    }
+    if (path === '/api/notifications') return Response.json(notifications);
+    if (path.startsWith('/api/notifications/') && options?.method === 'POST') {
+      const id = path.split('/')[3];
+      notifications = notifications.map(item => id === 'read-all' || item.id === id ? { ...item, readAt: timestamp } : item);
+      return Response.json({ count: 1 });
     }
     if (path === '/api/channels') return Response.json([channel]);
     if (path === '/api/agents') return Response.json(agents);
@@ -186,11 +196,11 @@ function mockBoard() {
     }
     if (path.startsWith('/api/threads/thread/messages?')) {
       const params = new URL(path, 'http://localhost').searchParams;
-      if (params.has('root')) return Response.json(messages.slice(0, 1));
+      if (params.has('root')) return Response.json({ messages: messages.slice(0, 1), hasMore: false, widgetStates: [] });
       const before = params.get('before');
       const end = before ? messages.findIndex(message => message.id === before) : messages.length;
       const limit = Number(params.get('limit'));
-      return Response.json(messages.slice(Math.max(0, end - limit), end));
+      return Response.json({ messages: messages.slice(Math.max(0, end - limit), end), hasMore: end > limit, widgetStates: [] });
     }
     if (path === '/api/runs?threadId=thread&active=1') return Response.json(run.status === 'running' ? [run] : []);
     if (path === '/api/runs/original') return Response.json(run);
@@ -203,6 +213,11 @@ function mockBoard() {
   return {
     fetcher,
     showThread() { threadExists = true; },
+    appendWidgetActivity() {
+      messages.push(...['Updated chart', 'Changed scale'].map((content, index) => ({
+        ...messages[0], id: `event-${index}`, kind: 'widget_event', content, uiBlocks: [], dispatchedAgents: [],
+      })));
+    },
     appendReplies(first: number, last: number) {
       for (let index = first; index <= last; index++) {
         messages.push({ ...messages[0], id: `reply-${index}`, content: `Reply ${index}`, dispatchedAgents: [] });
@@ -303,4 +318,97 @@ it('merges a live refresh across multiple pages and keeps the oldest loaded repl
   await within(messages).findByText('Reply 1');
   expect(fetcher.mock.calls.some(([path]) => path.endsWith('before=reply-26'))).toBe(true);
   expect(contents()).toEqual(['Compare the sources', ...repliesFrom(1)]);
+});
+
+it('opens and cleans an initial thread deep link, and marks a notification read when reopening it', async () => {
+  const item = { id: 'notice', title: 'Main replied', body: 'See the comparison.', channelId: 'inbox', threadId: 'thread',
+    createdAt: new Date().toISOString() };
+  history.replaceState(null, '', '/?channel=inbox&thread=thread&keep=1');
+  const board = mockBoard([item]);
+  board.showThread();
+  render(<><style>{'[popover][data-open] { display: block !important }'}</style><App /></>);
+  expect(await screen.findByRole('textbox', { name: 'Reply to this thread…' })).toBeVisible();
+  expect(window.location.search).toBe('?keep=1');
+  fireEvent.click(screen.getByRole('button', { name: 'Back to threads' }));
+  fireEvent.click(await screen.findByRole('button', { name: 'Notifications (1 unread)' }));
+  const panel = await screen.findByRole('dialog', { name: 'Notifications' });
+  const link = within(panel).getByRole('link', { name: /Main replied/ });
+  expect(link).toHaveAttribute('href', '/?channel=inbox&thread=thread');
+  fireEvent.click(link);
+  expect(await screen.findByRole('textbox', { name: 'Reply to this thread…' })).toBeVisible();
+  expect(board.fetcher).toHaveBeenCalledWith('/api/notifications/notice/read', expect.objectContaining({ method: 'POST' }));
+  expect(await screen.findByRole('button', { name: 'Notifications' })).toBeVisible();
+});
+
+it('marks all notifications read and updates the bell count', async () => {
+  const item = { id: 'notice', title: 'Main replied', body: 'See the comparison.', channelId: 'inbox', threadId: 'thread',
+    createdAt: new Date().toISOString() };
+  const board = mockBoard([item, { ...item, id: 'notice-2' }]);
+  render(<><style>{'[popover][data-open] { display: block !important }'}</style><App /></>);
+  fireEvent.click(await screen.findByRole('button', { name: 'Notifications (2 unread)' }));
+  const panel = await screen.findByRole('dialog', { name: 'Notifications' });
+  fireEvent.click(within(panel).getByRole('button', { name: 'Mark all read' }));
+  await waitFor(() => expect(within(panel).queryByText('Unread')).not.toBeInTheDocument());
+  expect(board.fetcher).toHaveBeenCalledWith('/api/notifications/read-all', expect.objectContaining({ method: 'POST' }));
+});
+
+it('groups widget activity and expands HTML into the side panel', async () => {
+  const board = mockBoard([], [{ type: 'html_widget', id: 'chart', title: 'Chart', html: '<p>Chart</p>' }]);
+  board.showThread();
+  board.appendWidgetActivity();
+  history.replaceState(null, '', '/?channel=inbox&thread=thread');
+  render(<><style>{'[popover][data-open] { display: block !important }'}</style><App /></>);
+  const expand = await screen.findByRole('button', { name: 'Expand' });
+  const updates = screen.getByText('2 widget updates');
+  const summary = updates.closest('summary');
+  expect(summary).toBeInTheDocument();
+  if (!summary) throw new Error('Missing activity summary');
+  fireEvent.click(summary);
+  expect(screen.getByText(/Updated chart/)).toBeVisible();
+  fireEvent.click(expand);
+  const drawer = await screen.findByRole('dialog', { name: 'Chart' });
+  expect(await within(drawer).findByTitle('Chart')).toHaveAttribute('sandbox', 'allow-scripts');
+  fireEvent.click(within(drawer).getByRole('button', { name: 'Close dialog' }));
+  await waitFor(() => expect(expand).toHaveFocus());
+});
+
+it('registers and removes browser push from the notification panel', async () => {
+  const data = { endpoint: 'https://fcm.googleapis.com/fcm/send/test', keys: { p256dh: 'public', auth: 'auth' } };
+  const unsubscribe = vi.fn().mockResolvedValue(true);
+  const subscription = { endpoint: data.endpoint, toJSON: () => data, unsubscribe };
+  let subscribed = false;
+  const subscribe = vi.fn(async () => { subscribed = true; return subscription; });
+  vi.stubGlobal('PushManager', function PushManager() {});
+  vi.stubGlobal('Notification', { requestPermission: vi.fn().mockResolvedValue('granted') });
+  const descriptor = Object.getOwnPropertyDescriptor(navigator, 'serviceWorker');
+  Object.defineProperty(navigator, 'serviceWorker', { configurable: true, value: {
+    getRegistration: vi.fn().mockResolvedValue({ active: {}, pushManager: {
+      getSubscription: () => Promise.resolve(subscribed ? subscription : null), subscribe,
+    } }),
+  } });
+  try {
+    const { fetcher } = mockBoard();
+    vi.stubGlobal('fetch', vi.fn(async (path: string, options?: RequestInit) => {
+      if (path === '/api/push/config') return Response.json({ enabled: true, publicKey: 'AQIDBA' });
+      if (path === '/api/push/subscriptions') return Response.json({ subscribed: options?.method === 'POST' });
+      return fetcher(path, options);
+    }));
+    render(<><style>{'[popover][data-open] { display: block !important }'}</style><App /></>);
+    fireEvent.click(await screen.findByRole('button', { name: 'Notifications' }));
+    const push = await screen.findByRole('switch', { name: 'Push alerts' });
+    expect(push).not.toBeChecked();
+    fireEvent.click(push);
+    await waitFor(() => expect(push).toBeChecked());
+    expect(subscribe).toHaveBeenCalledWith({ userVisibleOnly: true, applicationServerKey: new Uint8Array([1, 2, 3, 4]) });
+    expect(fetch).toHaveBeenCalledWith('/api/push/subscriptions',
+      expect.objectContaining({ method: 'POST', body: JSON.stringify(data) }));
+    fireEvent.click(push);
+    await waitFor(() => expect(push).not.toBeChecked());
+    expect(unsubscribe).toHaveBeenCalledOnce();
+    expect(fetch).toHaveBeenCalledWith('/api/push/subscriptions',
+      expect.objectContaining({ method: 'DELETE', body: JSON.stringify({ endpoint: data.endpoint }) }));
+  } finally {
+    if (descriptor) Object.defineProperty(navigator, 'serviceWorker', descriptor);
+    else Reflect.deleteProperty(navigator, 'serviceWorker');
+  }
 });
