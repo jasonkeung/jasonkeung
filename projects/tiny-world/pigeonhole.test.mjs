@@ -1,9 +1,12 @@
 import assert from 'node:assert/strict'
-import {readFileSync} from 'node:fs'
+import {existsSync, readFileSync} from 'node:fs'
 import test from 'node:test'
 import {tokenizeWords} from './tts-engine.mjs'
 
 const audio = new URL('./studio/public/audio/pigeonhole/', import.meta.url)
+const skip = ['manifest.json', 'music.wav'].every(file => existsSync(new URL(file, audio)))
+  ? false
+  : 'Generated Pigeonhole audio artifacts are missing (manifest.json and music.wav)'
 const manifest = () => JSON.parse(readFileSync(new URL('manifest.json', audio), 'utf8'))
 
 test('Pigeonhole proof counts all bit strings and includes zero hairs', () => {
@@ -12,11 +15,13 @@ test('Pigeonhole proof counts all bit strings and includes zero hairs', () => {
   assert.equal(inputs, 16)
   assert.equal(shorter, 14)
   assert.ok(inputs > shorter)
-  assert.ok(8_300_000 > 150_001)
-  assert.equal(Math.ceil(8_300_000 / 150_001), 56)
+  const residents = 8_300_000
+  const hairCounts = 150_000 + 1
+  assert.ok(residents > hairCounts)
+  assert.equal(Math.ceil(residents / hairCounts), 56)
 })
 
-test('Six contiguous shots have bounded words, six-frame breaths and valid cues', () => {
+test('Six contiguous shots have bounded words, six-frame breaths and valid cues', {skip}, () => {
   const {fps, totalFrames, shots} = manifest()
   assert.equal(fps, 30)
   assert.deepEqual(shots.map(({id}) => id), [
@@ -44,7 +49,7 @@ test('Six contiguous shots have bounded words, six-frame breaths and valid cues'
   assert.equal(cursor, totalFrames)
 })
 
-test('The generated music is stereo 48 kHz PCM and drops out for the ZIP glitch', () => {
+test('The generated music is stereo 48 kHz PCM and drops out for the ZIP glitch', {skip}, () => {
   const wav = readFileSync(new URL('music.wav', audio))
   const {totalFrames, shots} = manifest()
   assert.equal(wav.toString('ascii', 0, 4), 'RIFF')
@@ -64,7 +69,7 @@ test('The generated music is stereo 48 kHz PCM and drops out for the ZIP glitch'
   assert.ok(wav.subarray(dropout, resume).every((byte) => byte === 0))
 })
 
-test('The v2 punchlines trigger the matching scene events', () => {
+test('The v2 punchlines trigger the matching scene events', {skip}, () => {
   const anchors = {
     hook_nyc: {pair: 'same'},
     socks_warmup: {sock3: 'third', match: 'matching'},

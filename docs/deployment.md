@@ -1,68 +1,123 @@
 # Coolify deployment
 
-Create two new Coolify applications for this repository on `main`. Keep the
-existing applications and routes on the server. Start with fresh hostnames so
-that both deployments can be verified independently.
+All four applications build from `main` in `jasonkeung/jasonkeung` using the
+Dockerfile build pack. Coolify treats Dockerfile locations as relative to the
+base directory. Deploy from a commit that passed **Dummi required checks**.
 
-| Application | Build strategy | Base directory | Dockerfile | Port | Health path |
-| --- | --- | --- | --- | --- | --- |
-| Web | Dockerfile | `/` | `/projects/site/web/Dockerfile` | 80 | `/healthz` |
-| API | Dockerfile | `/projects/media/backend` | `/Dockerfile` | 8000 | `/health` |
+| Coolify application | Base directory | Dockerfile location | Container port | Health probe |
+| --- | --- | --- | --- | --- |
+| `jasonkeung-web` | `/` | `/projects/site/web/Dockerfile` | 80 | Coolify HTTP `GET /healthz` |
+| `jasonkeung-api` | `/projects/media/backend` | `/Dockerfile` | 8000 | Coolify HTTP `GET /health` using container-local curl |
+| `jasonkeung-personal-agent` | `/` | `/projects/personal-agent/Dockerfile` | 3030 by default | Image HTTP `GET /healthz` on `PORT`. The Coolify probe is currently disabled. |
+| `jasonkeung-worker` | `/projects/media` | `/worker/Dockerfile` | None. The Coolify record lists 8000. | No HTTP listener or health probe. Check process logs and job progress. |
 
-Configure these watch paths for the web application:
+The web resource serves `jasonkeung.com` and `www.jasonkeung.com`. Personal Agent
+serves `agent.jasonkeung.com`. The web build uses `https://api.jasonkeung.com`
+as its API origin. The API resource has no hostname set in Coolify, so verify
+the external route separately from its in-container probe. The worker has no
+public route.
 
-```text
-projects/site/web/**
-packages/design-system/**
-package.json
-package-lock.json
-.npmrc
-```
+## Watch paths
 
-The API application watches `projects/media/backend/**`. Use a GitHub App
-source with access to this repository for automatic deployment. Keep
-deployments manual until the initial smoke tests pass, then enable Deploy on
-push on each resource. GitHub's protected `main` and required CI check gate
-updates before the push reaches Coolify.
+Existing Coolify watch paths and the target configuration for this release are
+below. Enter one glob per line in each resource's watch-path field.
 
-## Configuration and smoke checks
+| Resource | Current watch paths | Release update |
+| --- | --- | --- |
+| Web | `projects/site/web/**`, `packages/design-system/**`, `package.json`, `package-lock.json`, `.npmrc` | Remove `.npmrc` and add `projects/personal-agent/package.json`. |
+| API | `projects/media/backend/**` | Keep the current glob. |
+| Personal Agent | `projects/personal-agent/**`, `packages/design-system/**`, `package.json`, `package-lock.json`, `.npmrc` | Remove `.npmrc` and add `projects/site/web/package.json`. |
+| Worker | `projects/media/worker/**`, `projects/media/backend/media/config.py`, `projects/media/backend/media/storage.py` | Add `projects/media/backend/media/__init__.py`. Apply schema changes before any worker deployment that depends on them. |
 
-The web image serves Games and the Design Field Guide without a backend.
-Set the following browser-visible build arguments to enable the Media and
-signed-in Games features:
+Both Node images copy both workspace manifests before running `npm ci`.
+For releases that require a database change, coordinate Deploy on push and
+apply the migration before starting the dependent containers.
 
-- `VITE_API_URL` is the new API's HTTPS origin, without a trailing slash.
-- `VITE_SUPABASE_URL` and `VITE_SUPABASE_ANON_KEY` are the Supabase project URL
-  and its browser-safe publishable key.
+## Build arguments and runtime environment
 
-Set the API's environment at runtime. Use
-[its environment template](../projects/media/backend/.env.example) for the
-required names (`DATABASE_URL` for the Coolify PostgreSQL instance, `SUPABASE_URL`
-plus `SUPABASE_JWT_SECRET` or `SUPABASE_ANON_KEY` for Auth JWT verification).
-Set `MEDIA_WEB_ORIGINS` to the new web origin. Apply
-[standalone_schema.sql](../projects/media/backend/migrations/standalone_schema.sql)
-to the PostgreSQL database, configure the OAuth return URL in Supabase Auth, and
-configure the scoped R2 bucket before enabling Media. Keep API service credentials
-out of build arguments.
+- **Web** uses the browser-visible build arguments `VITE_API_URL`,
+  `VITE_SUPABASE_URL`, and `VITE_SUPABASE_ANON_KEY`. Use the HTTPS API origin
+  without a trailing slash and the Supabase publishable or legacy anon key.
+  Set `is_buildtime: true` for these variables and rebuild the image when they change.
+- **API** uses `DATABASE_URL` and `SUPABASE_URL`. For legacy HS256 tokens,
+  set `SUPABASE_JWT_SECRET` for local verification or `SUPABASE_ANON_KEY`
+  for verification through Supabase Auth. Set `MEDIA_WEB_ORIGINS` to the
+  allowed browser origins, `MEDIA_OWNER_ID` to the archive owner, and the
+  scoped `MEDIA_R2_*` settings from the environment template. Configure
+  optional `MEDIA_EMBEDDING_*` and `MEDIA_TRANSLATE_*` settings at runtime.
+  [API environment template](../projects/media/backend/.env.example)
+- **Personal Agent** uses its own `DATABASE_URL`, `PERSONAL_AGENT_AUTH_TOKEN`,
+  `PERSONAL_AGENT_HARNESS`, and the `BOAT_*` settings for Boat mode. Set
+  `PORT` to match Coolify's exposed port and probe if you override 3030.
+  If using the JSON store, mount a persistent volume at `/app/.data`.
+  [Personal Agent environment reference](../projects/personal-agent/README.md#environment-variables)
+- **Worker** uses the same Media `DATABASE_URL` as the API on the `coolify`
+  Docker network and the archive-scoped `MEDIA_R2_*` settings. Set the
+  `MEDIA_EMBEDDING_*`, `MEDIA_VISION_*`, and `MEDIA_STT_*` settings or
+  provider keys at runtime when the corresponding jobs are enabled.
+  [Worker configuration](../projects/media/worker/README.md#running-the-worker)
 
-Request the web root, `/games/wordle`, `/design`, `/media`, the Media manifest,
-and both health endpoints. Verify sign-in and one synthetic game history write
-and Media catalog read. The background Media worker uses `DATABASE_URL` (on the
-same `coolify` Docker network as PostgreSQL) and is configured and deployed
-separately after Media storage and the job schema are ready.
+**Keep runtime secrets set to `is_buildtime: false` and `is_runtime: true`
+in Coolify, including preview configurations.** Review the API, Personal Agent,
+and worker before redeploying. This covers database URLs, auth tokens, Boat
+keys, R2 keys, and provider credentials. Coolify passes build-time variables
+into the build environment.
 
-## Canonical Media cutover
+## Database ownership and release order
 
-Keep public Media at `https://drive.jasonkeung.com/`. The app selects the
-root Media route only on that hostname; preserve the original host when
-proxying it. The apex site points users to Drive, and localhost and temporary
-test hostnames still use `/media`. The Drive proxy must serve `/` and
-`/assets/*`, including `/assets/manifest-media-drive.json` and
-`/assets/media-icon.svg`. The Drive manifest starts at and is scoped to `/`.
+1. Record the last healthy deployment for each affected app and take a
+   database backup before schema changes.
+2. The database operator provisions the Media and Games PostgreSQL database
+   with pgvector and applies the
+   [standalone schema](../projects/media/backend/migrations/standalone_schema.sql)
+   on a fresh instance. This schema combines the Games and Media migrations
+   without Supabase-specific Auth tables and roles. Apply later schema changes
+   through the database release procedure before deploying the API and worker.
+   Supabase remains the identity provider.
+3. Deploy the API first and verify its health, authentication, and catalog
+   reads. Deploy the worker once the queue schema and scoped R2 configuration
+   are ready. Verify a synthetic job reaches completion.
+4. Deploy the web image with the verified API origin. Personal Agent can
+   deploy independently. Its server applies numbered migrations in order
+   at startup under a PostgreSQL advisory lock. To apply them separately from
+   a checkout of the release, use `npm run migrate -w @jasonkeung/personal-agent`
+   with that app's `DATABASE_URL` exported.
+   [Personal Agent migrations](../projects/personal-agent/migrations/)
 
-Before switching traffic, allow `https://drive.jasonkeung.com/` as a web
-OAuth return URL and include `https://drive.jasonkeung.com` in
-`MEDIA_WEB_ORIGINS`. The macOS app uses the same Drive origin, the verified
-HTTPS API origin, and its separate `com.jasonkeung.dummimedia://auth/callback`
-redirect. Leave the existing production route in place until the replacement
-deployment and its configuration are verified.
+## Drive canonical cutover
+
+Keep `https://drive.jasonkeung.com/` as the canonical Media origin. The web
+application renders Media at `/` for this hostname, so preserve the original
+Host in the Drive proxy. Route both `/` and `/assets/*` to the web image.
+The Drive manifest at `/assets/manifest-media-drive.json` starts at and is
+scoped to `/`. The apex site links to Drive. Local and temporary hosts can use
+`/media` and `/assets/manifest-media.json`.
+
+Before routing traffic, allow `https://drive.jasonkeung.com/` as a Supabase
+OAuth redirect URL and add `https://drive.jasonkeung.com` to the API's
+`MEDIA_WEB_ORIGINS`. The macOS app uses the Drive origin, the HTTPS API
+origin, and its own `com.jasonkeung.dummimedia://auth/callback` redirect.
+Keep the previous route available until the replacement passes verification.
+
+## Verify and roll back
+
+1. Verify web `/healthz`, `/games/wordle`, `/design`, and the Drive root.
+   Confirm that HTML uses `Cache-Control: no-cache`, both Media manifests
+   return JSON, hashed bundles are immutable, and missing assets return 404.
+2. Verify `https://api.jasonkeung.com/health` and run
+   `curl -fsS http://127.0.0.1:8000/health` inside the API container.
+   Use a test account to verify OAuth, a synthetic game-history write, and a
+   Media catalog read from Drive.
+3. Verify `https://agent.jasonkeung.com/healthz` and that `/api/channels`
+   returns 401 without a token and 200 with a valid token. Check startup logs
+   for migration failures and confirm that the expected store is in use.
+4. Check worker logs for queue and storage errors and confirm that a synthetic
+   upload produces its derivative. Preserve pending jobs and original objects
+   during rollback.
+5. On a regression, redeploy the last healthy image or commit for the affected
+   resource and restore the previous proxy route if traffic was switched.
+   Pause the worker if its image and the queue schema are incompatible.
+   Verify schema compatibility before rolling back an API or worker image.
+   Coordinate any schema reversal or backup restore separately with the
+   database operator to protect writes made since deployment. Repeat the smoke
+   checks before resuming traffic and job processing.

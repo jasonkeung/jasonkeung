@@ -7,9 +7,13 @@
     "dev": "npm run dev -w @jasonkeung/web",
     "build": "npm run build -w @jasonkeung/web",
     "test": "npm run test -w @jasonkeung/web",
-    "lint:design-system": "node scripts/lint-design-system.mjs"
+    "lint:design-system": "node scripts/lint-design-system.mjs",
+    "lint": "npm run lint:js && npm run lint:design-system",
+    "lint:js": "oxlint",
+    "typecheck": "npm run typecheck -w @jasonkeung/personal-agent"
   },
   "devDependencies": {
+    "oxlint": "1.96.0",
     "typescript": "^5.9.0"
   }
 }

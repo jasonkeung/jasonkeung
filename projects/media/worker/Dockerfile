@@ -1,4 +1,5 @@
 FROM python:3.12-slim-bookworm
+LABEL org.opencontainers.image.source="https://github.com/jasonkeung/jasonkeung"
 
 RUN apt-get update \
     && apt-get install -y --no-install-recommends ffmpeg libgomp1 \
@@ -9,7 +10,7 @@ WORKDIR /app
 COPY worker/requirements.txt ./requirements.txt
 RUN pip install --no-cache-dir -r requirements.txt
 COPY worker/runner.py worker/queue.py worker/backfill_audio.py ./worker/
-COPY worker/jobs/ ./worker/jobs/
+COPY worker/jobs/*.py ./worker/jobs/
 COPY backend/media/__init__.py backend/media/config.py backend/media/storage.py ./backend/media/
 
 ENV PYTHONUNBUFFERED=1 PYTHONDONTWRITEBYTECODE=1 \

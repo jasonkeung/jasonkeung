@@ -396,14 +396,13 @@ class RenderEditTest(TestCase):
         register_asset(queue, store, ASSET_ID_1, content1, "video", "one.mp4")
         register_asset(queue, store, ASSET_ID_2, content2, "video", "two.mp4")
 
-        generate_proxy(
-            queue, store, make_job("generate_proxy", ASSET_ID_1),
-            queue.assets[ASSET_ID_1], self.scratch,
-        )
-        generate_proxy(
-            queue, store, make_job("generate_proxy", ASSET_ID_2),
-            queue.assets[ASSET_ID_2], self.scratch,
-        )
+        for asset_id in (ASSET_ID_1, ASSET_ID_2):
+            # The worker gives each job its own scratch directory.
+            with TemporaryDirectory(dir=self.scratch) as workdir:
+                generate_proxy(
+                    queue, store, make_job("generate_proxy", asset_id),
+                    queue.assets[asset_id], Path(workdir),
+                )
 
         edit = {
             "id": str(EDIT_ID),

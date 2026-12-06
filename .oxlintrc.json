@@ -1,0 +1,13 @@
+{
+  "categories": {
+    "correctness": "error"
+  },
+  "ignorePatterns": [
+    "**/node_modules/**",
+    "**/dist/**",
+    "**/vendor/**",
+    "**/external/**",
+    "projects/tiny-world/studio/out/**",
+    "projects/media/macos/.build/**"
+  ]
+}

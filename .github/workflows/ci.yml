@@ -7,107 +7,306 @@ on:
   push:
     branches: [main]
 
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 permissions:
   contents: read
 
 jobs:
-  web:
+  changes:
     runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      lint: ${{ steps.select.outputs.lint }}
+      web: ${{ steps.select.outputs.web }}
+      personal_agent: ${{ steps.select.outputs.personal_agent }}
+      media: ${{ steps.select.outputs.media }}
+      tiny_world: ${{ steps.select.outputs.tiny_world }}
+      macos_swift: ${{ steps.select.outputs.macos_swift }}
+      images: ${{ steps.select.outputs.images }}
+      image_matrix: ${{ steps.select.outputs.image_matrix }}
+      image_web: ${{ steps.select.outputs.image_web }}
+      image_personal_agent: ${{ steps.select.outputs.image_personal_agent }}
+      image_api: ${{ steps.select.outputs.image_api }}
+      image_worker: ${{ steps.select.outputs.image_worker }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: actions/setup-node@v4
+          fetch-depth: 0
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: '24'
+          package-manager-cache: false
+      - run: node --test scripts/ci-select.test.mjs
+      - id: select
+        env:
+          CI_BASE_SHA: ${{ github.event.pull_request.base.sha || github.event.merge_group.base_sha || github.event.before }}
+          CI_HEAD_SHA: ${{ github.event.pull_request.head.sha || github.event.merge_group.head_sha || github.sha }}
+        run: node scripts/ci-select.mjs
+
+  lint:
+    needs: changes
+    if: needs.changes.outputs.lint == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: '24'
+          cache: npm
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: '3.12'
+          cache: pip
+          cache-dependency-path: projects/media/requirements-ci.txt
+      - run: npm ci
+      - run: npm run lint
+      - run: python -m pip install -r projects/media/requirements-ci.txt
+      - run: ruff check projects/media
+      - name: Lint workflows and smoke-test script
+        run: |
+          if ! command -v shellcheck > /dev/null; then
+            sudo apt-get update
+            sudo apt-get install -y shellcheck
+          fi
+          curl -fsSL https://github.com/rhysd/actionlint/releases/download/v1.7.12/actionlint_1.7.12_linux_amd64.tar.gz \
+            -o "$RUNNER_TEMP/actionlint.tar.gz"
+          echo "8aca8db96f1b94770f1b0d72b6dddcb1ebb8123cb3712530b08cc387b349a3d8  $RUNNER_TEMP/actionlint.tar.gz" | sha256sum -c -
+          tar -xzf "$RUNNER_TEMP/actionlint.tar.gz" -C "$RUNNER_TEMP" actionlint
+          "$RUNNER_TEMP/actionlint" -shellcheck "$(command -v shellcheck)"
+          shellcheck scripts/ci-smoke-image.sh
+      - name: Lint Dockerfiles
+        run: |
+          curl -fsSL https://github.com/hadolint/hadolint/releases/download/v2.15.1/hadolint-linux-x86_64 \
+            -o "$RUNNER_TEMP/hadolint"
+          echo "c7187db94eeeeca956519a6af171adc31453941a1e777961f6e680f697c8c507  $RUNNER_TEMP/hadolint" | sha256sum -c -
+          chmod +x "$RUNNER_TEMP/hadolint"
+          "$RUNNER_TEMP/hadolint" --config .hadolint.yaml \
+            projects/site/web/Dockerfile projects/personal-agent/Dockerfile \
+            projects/media/backend/Dockerfile projects/media/worker/Dockerfile
+
+  web:
+    needs: changes
+    if: needs.changes.outputs.web == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: '24'
           cache: npm
       - run: npm ci
-      - run: npm run lint:design-system
       - run: npm test
       - run: npm run build
+
+  personal_agent:
+    needs: changes
+    if: needs.changes.outputs.personal_agent == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    services:
+      postgres:
+        image: pgvector/pgvector:pg16
+        env:
+          POSTGRES_PASSWORD: ci-test
+        ports: ['5432:5432']
+        options: >-
+          --health-cmd "pg_isready -U postgres"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: '24'
+          cache: npm
+      - run: npm ci
+      - run: npm run typecheck -w @jasonkeung/personal-agent
       - run: npm test -w @jasonkeung/personal-agent
+        env:
+          DATABASE_URL: postgresql://postgres:ci-test@127.0.0.1:5432/postgres
       - run: npm run build -w @jasonkeung/personal-agent
 
   media:
+    needs: changes
+    if: needs.changes.outputs.media == 'true'
     runs-on: ubuntu-latest
+    timeout-minutes: 15
+    services:
+      postgres:
+        image: pgvector/pgvector:pg16
+        env:
+          POSTGRES_PASSWORD: ci-test
+        ports: ['5432:5432']
+        options: >-
+          --health-cmd "pg_isready -U postgres"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: '3.12'
-      - run: python -m pip install -r projects/media/backend/requirements.txt -r projects/media/worker/requirements.txt pytest
-      - name: Install FFmpeg
-        run: sudo apt-get update && sudo apt-get install -y ffmpeg
+          cache: pip
+          cache-dependency-path: |
+            projects/media/backend/requirements.txt
+            projects/media/worker/requirements.txt
+            projects/media/requirements-ci.txt
+      - run: |
+          python -m pip install -r projects/media/backend/requirements.txt \
+            -r projects/media/worker/requirements.txt -r projects/media/requirements-ci.txt
+      - name: Install FFmpeg if needed
+        run: |
+          if ! command -v ffmpeg > /dev/null || ! command -v ffprobe > /dev/null; then
+            sudo apt-get update
+            sudo apt-get install -y ffmpeg
+          fi
+      - name: Smoke-test the standalone PostgreSQL schema
+        env:
+          DATABASE_URL: postgresql://postgres:ci-test@127.0.0.1:5432/postgres
+        working-directory: projects/media/backend
+        run: |
+          python - <<'PY'
+          import os
+          from pathlib import Path
+
+          import psycopg
+
+          with psycopg.connect(os.environ["DATABASE_URL"], autocommit=True) as db:
+              db.execute(Path("migrations/standalone_schema.sql").read_text())
+              result = db.execute(
+                  "SELECT * FROM public.claim_next_media_job(%s, %s)",
+                  ("ci-smoke", ["generate_proxy"]),
+              ).fetchall()
+              assert result == [], f"Expected an empty queue, got {result!r}"
+          PY
       - run: python -m pytest tests -q
         working-directory: projects/media/backend
       - run: python -m unittest discover -s worker/tests -v
         working-directory: projects/media
+      - run: python -m unittest discover -s agent/tests -v
+        working-directory: projects/media
       - run: python -m unittest discover -s Tests -v
         working-directory: projects/media/macos
 
-  images:
+  tiny_world:
+    needs: changes
+    if: needs.changes.outputs.tiny_world == 'true'
     runs-on: ubuntu-latest
-    strategy:
-      matrix:
-        include:
-          - service: web
-            dockerfile: projects/site/web/Dockerfile
-            context: .
-            port: 80
-            health: /healthz
-          - service: personal-agent
-            dockerfile: projects/personal-agent/Dockerfile
-            context: .
-            port: 3030
-            health: /healthz
-          - service: api
-            dockerfile: projects/media/backend/Dockerfile
-            context: projects/media/backend
-            port: 8000
-            health: /health
+    timeout-minutes: 10
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - name: Build image
-        env:
-          DOCKERFILE: ${{ matrix.dockerfile }}
-          CONTEXT: ${{ matrix.context }}
-        run: docker build --tag jasonkeung-ci --file "$DOCKERFILE" "$CONTEXT"
-      - name: Verify container health
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: '24'
+          package-manager-cache: false
+      - name: Install FFmpeg if needed
+        run: |
+          if ! command -v ffmpeg > /dev/null || ! command -v ffprobe > /dev/null; then
+            sudo apt-get update
+            sudo apt-get install -y ffmpeg
+          fi
+      - run: node --test projects/tiny-world/*.test.mjs
+
+  macos_swift:
+    needs: changes
+    if: needs.changes.outputs.macos_swift == 'true'
+    runs-on: macos-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: swift build
+        working-directory: projects/media/macos
+
+  images:
+    needs: changes
+    if: needs.changes.outputs.images == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        include: ${{ fromJSON(needs.changes.outputs.image_matrix) }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+      - uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: ${{ matrix.context }}
+          file: ${{ matrix.dockerfile }}
+          tags: jasonkeung-ci
+          load: true
+          cache-from: type=gha,scope=${{ matrix.service }}
+          cache-to: type=gha,mode=max,scope=${{ matrix.service }}
+      - name: Smoke-test the image
         env:
           SERVICE: ${{ matrix.service }}
-          PORT: ${{ matrix.port }}
-          HEALTH_PATH: ${{ matrix.health }}
-        run: |
-          docker run --detach --publish "127.0.0.1:8080:$PORT" --name jasonkeung-ci jasonkeung-ci
-          base=http://127.0.0.1:8080
-          curl --fail --silent --show-error --max-time 5 --retry 12 --retry-all-errors --retry-delay 2 "$base$HEALTH_PATH"
-          if [ "$SERVICE" = web ]; then
-            curl --fail --silent --show-error "$base/games/wordle" > response.html
-            grep -Fq '<title>Jason Keung</title>' response.html
-            curl --fail --silent --show-error "$base/assets/manifest-media.json" > /dev/null
-          elif [ "$SERVICE" = personal-agent ]; then
-            curl --fail --silent --show-error "$base/" > response.html
-            grep -Fq '<title>Personal Agent</title>' response.html
-            curl --fail --silent --show-error "$base/api/channels" > channels.json
-            grep -Fq '"slug":"inbox"' channels.json
-          fi
-      - name: Container logs
-        if: failure()
-        run: docker logs jasonkeung-ci
+        run: bash scripts/ci-smoke-image.sh "$SERVICE" jasonkeung-ci
 
   required:
-    # This name matches the required status check in the Protect main ruleset.
+    # GitHub ruleset 28291483 requires this exact display name.
     name: Dummi required checks
     runs-on: ubuntu-latest
+    timeout-minutes: 5
     if: always()
-    needs: [web, media, images]
+    needs: [changes, lint, web, personal_agent, media, tiny_world, macos_swift, images]
     env:
-      WEB_RESULT: ${{ needs.web.result }}
-      MEDIA_RESULT: ${{ needs.media.result }}
-      IMAGES_RESULT: ${{ needs.images.result }}
+      JOBS: ${{ toJSON(needs) }}
     steps:
-      - run: test "$WEB_RESULT" = success && test "$MEDIA_RESULT" = success && test "$IMAGES_RESULT" = success
+      - name: Validate selected and skipped jobs
+        run: |
+          changes_result=$(jq -r '.changes.result' <<< "$JOBS")
+          if [[ $changes_result != success ]]; then
+            echo "changes: expected success, got $changes_result" >&2
+            exit 1
+          fi
+          for job in lint web personal_agent media tiny_world macos_swift images; do
+            flag=$(jq -r --arg job "$job" '.changes.outputs[$job]' <<< "$JOBS")
+            result=$(jq -r --arg job "$job" '.[$job].result' <<< "$JOBS")
+            case "$flag:$result" in
+              true:success|false:skipped) ;;
+              *) echo "$job: unexpected result '$result' for selector output '$flag'" >&2; exit 1 ;;
+            esac
+          done
+
+          expected_images=()
+          for service in web personal-agent api worker; do
+            flag=$(jq -r --arg key "image_${service//-/_}" '.changes.outputs[$key]' <<< "$JOBS")
+            case "$flag" in
+              true) expected_images+=("$service") ;;
+              false) ;;
+              *) echo "$service: invalid image selector output '$flag'" >&2; exit 1 ;;
+            esac
+          done
+          matrix_services=$(jq -r '.changes.outputs.image_matrix | fromjson | map(.service) | join(" ")' <<< "$JOBS")
+          if [[ $matrix_services != "${expected_images[*]}" ]]; then
+            echo "Image matrix '$matrix_services' differs from selected images '${expected_images[*]}'" >&2
+            exit 1
+          fi
+          images=$(jq -r '.changes.outputs.images' <<< "$JOBS")
+          if [[ ( $images == true && ${#expected_images[@]} == 0 ) ||
+                ( $images == false && ${#expected_images[@]} != 0 ) ]]; then
+            echo "Image job selector '$images' disagrees with image matrix '$matrix_services'" >&2
+            exit 1
+          fi

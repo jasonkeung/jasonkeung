@@ -378,7 +378,7 @@ export function normalizeAudio(input, output) {
   const filter = `${loudnorm}:measured_I=${fields.input_i}:measured_TP=${fields.input_tp}`
     + `:measured_LRA=${fields.input_lra}:measured_thresh=${fields.input_thresh}:offset=${fields.target_offset}:linear=true`
   ffmpeg(['-loglevel', 'error', '-i', input, '-map', '0:v:0', '-map', '0:a:0', '-c:v', 'copy',
-    '-af', filter, '-c:a', 'aac', '-b:a', '192k', '-ar', '48000', '-movflags', '+faststart', output])
+    '-af', filter, '-c:a', 'aac', '-b:a', '192k', '-ar', '48000', '-shortest', '-movflags', '+faststart', output])
 }
 
 export function verifyFinal(file, expectedFrames) {
@@ -392,7 +392,11 @@ export function verifyFinal(file, expectedFrames) {
   if (video?.codec_name !== 'h264' || video.width !== 1080 || video.height !== 1920
     || numerator / denominator !== fps || audio?.codec_name !== 'aac'
     || ![duration, video.duration, audio.duration].every(onTimeline)) {
-    throw new Error(`ffprobe did not find a 1080×1920 / 30 fps H.264 video and AAC audio at ${expected.toFixed(2)}s.`)
+    throw new Error(
+      `ffprobe did not find a 1080×1920 / 30 fps H.264 video and AAC audio at ${expected.toFixed(2)}s `
+      + `(got video=${video?.codec_name} ${video?.width}x${video?.height}@${video?.avg_frame_rate} `
+      + `${video?.duration}s, audio=${audio?.codec_name} ${audio?.duration}s, format=${format.duration}s).`,
+    )
   }
   console.log(`ffprobe: H.264 1080×1920 @ 30 fps, AAC audio, ${duration.toFixed(2)}s.`)
 }

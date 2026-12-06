@@ -1,12 +1,9 @@
 **
-!worker/
 !worker/requirements.txt
 !worker/runner.py
 !worker/queue.py
-!worker/jobs/
+!worker/backfill_audio.py
 !worker/jobs/*.py
-!backend/
-!backend/media/
 !backend/media/__init__.py
 !backend/media/config.py
 !backend/media/storage.py

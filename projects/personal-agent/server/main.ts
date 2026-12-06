@@ -112,11 +112,22 @@ if (process.argv[1] && pathToFileURL(resolve(process.argv[1])).href === import.m
     if (stopping) return;
     stopping = true;
     const closed = new Promise<void>(resolve => server.close(() => resolve()));
-    server.closeAllConnections();
+    server.closeIdleConnections();
+
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const timeout = new Promise<'timeout'>(resolve => {
+      timer = setTimeout(() => resolve('timeout'), 10_000);
+    });
     try {
-      await worker.stop();
-      await closed;
+      const workerStopped = worker.stop().catch(error => console.error('Personal Agent worker shutdown failed:', error));
+      const drained = Promise.all([closed, workerStopped]);
+      if (await Promise.race([drained, timeout]) === 'timeout') {
+        console.warn('Personal Agent shutdown exceeded 10 seconds.');
+        server.closeAllConnections();
+        await closed;
+      }
     } finally {
+      clearTimeout(timer);
       await store.close?.();
     }
   };
