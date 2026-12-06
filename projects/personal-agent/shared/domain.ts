@@ -87,6 +87,8 @@ export interface Run extends Scope {
   error?: string;
   remoteRun?: RemoteRunHandle;
   remoteCursor?: number;
+  dispatchOwner?: string;
+  dispatchLeaseExpiresAt?: string;
   createdAt: string;
   updatedAt: string;
   completedAt?: string;

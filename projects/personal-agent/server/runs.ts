@@ -1,5 +1,5 @@
 import { randomUUID } from 'node:crypto';
-import { isActive, type Run, type Scope } from '../shared/domain.js';
+import { isActive, type RemoteRunHandle, type Run, type Scope } from '../shared/domain.js';
 import { FakeHarnessAdapter, type HarnessAdapter, type HarnessStatus } from './boat.js';
 import { appendEvent, now, owns, visibleAgent, type State, type Store } from './store.js';
 
@@ -28,6 +28,29 @@ function boatTurnInFlight(state: Readonly<State>, run: Run) {
 
 type RunConclusion = Exclude<HarnessStatus, { state: 'running' }> | { state: 'indeterminate'; error: string };
 
+interface RunServiceOptions {
+  ownerId?: string;
+  dispatchLeaseMs?: number;
+  clock?: () => number;
+}
+
+function hasLiveDispatchLease(run: Run, nowMs: number) {
+  const expiresAt = Date.parse(run.dispatchLeaseExpiresAt ?? '');
+  return Boolean(run.dispatchOwner) && Number.isFinite(expiresAt) && expiresAt > nowMs;
+}
+
+function needsReconciliation(run: Run, nowMs: number) {
+  return (run.status === 'dispatching' || (run.status === 'running' && !run.remoteRun)) &&
+    !hasLiveDispatchLease(run, nowMs);
+}
+
+function markRunning(state: State, run: Run, remoteRun: RemoteRunHandle) {
+  Object.assign(run, { remoteRun, status: 'running', updatedAt: now() });
+  delete run.dispatchOwner;
+  delete run.dispatchLeaseExpiresAt;
+  appendEvent(state, run, 'running');
+}
+
 function finish(state: State, run: Run, result: RunConclusion) {
   const timestamp = now();
   const error = result.state === 'failed' || result.state === 'indeterminate' ? result.error : undefined;
@@ -35,6 +58,8 @@ function finish(state: State, run: Run, result: RunConclusion) {
   Object.assign(run, {
     status: result.state, updatedAt: timestamp, completedAt: timestamp, output, error,
   });
+  delete run.dispatchOwner;
+  delete run.dispatchLeaseExpiresAt;
   appendEvent(state, run, result.state, error ? { error } : {});
   if (result.state === 'completed') {
     state.messages.push({
@@ -47,12 +72,20 @@ function finish(state: State, run: Run, result: RunConclusion) {
 
 export class RunService {
   private operations = new Map<string, Promise<unknown>>();
+  private readonly ownerId: string;
+  private readonly dispatchLeaseMs: number;
+  private readonly clock: () => number;
 
   constructor(
     private readonly store: Store,
     private readonly adapters: Record<Run['adapter'], HarnessAdapter>,
     private readonly mode: Run['adapter'] = 'fake',
-  ) {}
+    { ownerId = randomUUID(), dispatchLeaseMs = 45_000, clock = Date.now }: RunServiceOptions = {},
+  ) {
+    this.ownerId = ownerId;
+    this.dispatchLeaseMs = dispatchLeaseMs;
+    this.clock = clock;
+  }
 
   submitRun(scope: Scope, request: RunSubmission) {
     const { agentId, targetId, ...fields } = request;
@@ -164,29 +197,10 @@ export class RunService {
   }
 
   async reconcileInFlightRuns() {
-    const candidates = await this.store.read(state => state.runs.filter(run =>
-      run.status === 'dispatching' || (run.status === 'running' && !run.remoteRun),
-    ).map(run => ({
-      run,
-      agent: state.targets.find(agent => agent.id === run.targetId),
-      sandboxId: state.events.findLast(event => event.runId === run.id && event.kind === 'dispatching')?.payload.sandboxId,
-    })));
-    for (const { run, agent, sandboxId } of candidates) {
-      const adapter = this.adapters[run.adapter];
-      const remoteRun = run.remoteRun ?? (agent && await adapter.reconcile?.({
-        ...agent, harness: run.harness, sandboxId: typeof sandboxId === 'string' ? sandboxId : agent.sandboxId,
-      }, run.correlationToken).catch(() => undefined));
-      await this.store.transact(state => {
-        const current = this.requireRun(state, run, run.id);
-        if (current.status !== 'dispatching' && (current.status !== 'running' || current.remoteRun)) return;
-        const handle = current.remoteRun ?? remoteRun;
-        if (handle) {
-          Object.assign(current, { remoteRun: handle, status: 'running', updatedAt: now() });
-          appendEvent(state, current, 'running');
-        } else {
-          finish(state, current, { state: 'indeterminate', error: 'Remote submission could not be confirmed after restart.' });
-        }
-      });
+    const candidates = await this.store.read(state =>
+      state.runs.filter(run => needsReconciliation(run, this.clock())));
+    for (const run of candidates) {
+      await this.reconcileRun(run);
     }
     const snapshot = await this.store.read(state => ({
       runs: state.runs.filter(run => run.status === 'running'), events: state.events,
@@ -197,6 +211,28 @@ export class RunService {
     }
   }
 
+  private async reconcileRun(run: Run) {
+    const { agent, sandboxId } = await this.store.read(state => ({
+      agent: state.targets.find(agent => agent.id === run.targetId),
+      sandboxId: state.events.findLast(event => event.runId === run.id && event.kind === 'dispatching')?.payload.sandboxId,
+    }));
+    const adapter = this.adapters[run.adapter];
+    const remoteRun = run.remoteRun ?? (agent && await adapter.reconcile?.({
+      ...agent, harness: run.harness, sandboxId: typeof sandboxId === 'string' ? sandboxId : agent.sandboxId,
+    }, run.correlationToken).catch(() => undefined));
+    await this.store.transact(state => {
+      const current = this.requireRun(state, run, run.id);
+      if (current.status !== run.status || current.dispatchOwner !== run.dispatchOwner ||
+          !needsReconciliation(current, this.clock())) return;
+      const handle = current.remoteRun ?? remoteRun;
+      if (handle) {
+        markRunning(state, current, handle);
+      } else {
+        finish(state, current, { state: 'indeterminate', error: 'Remote submission could not be confirmed during reconciliation.' });
+      }
+    });
+  }
+
   activeRuns() {
     return this.store.read(state => state.runs.filter(isActive));
   }
@@ -205,7 +241,8 @@ export class RunService {
     return this.exclusive(candidate.id, async () => {
       const run = await this.get(candidate, candidate.id);
       if (run.status === 'queued') await this.dispatch(run);
-      if (run.status === 'running') await this.poll(run);
+      else if (needsReconciliation(run, this.clock())) await this.reconcileRun(run);
+      else if (run.status === 'running') await this.poll(run);
     });
   }
 
@@ -219,6 +256,7 @@ export class RunService {
     const fail = (status: 'failed' | 'indeterminate', error: unknown) => this.store.transact(state => {
       const current = this.requireRun(state, run, run.id);
       if (current.status !== (status === 'failed' ? 'queued' : 'dispatching')) return;
+      if (status === 'indeterminate' && current.dispatchOwner !== this.ownerId) return;
       finish(state, current, { state: status, error: error instanceof Error ? error.message : String(error) });
     });
     if (!agent || !channel || agent.adapter !== run.adapter) {
@@ -245,6 +283,8 @@ export class RunService {
       ).reduce<Run | undefined>((latest, candidate) =>
         !latest || (candidate.completedAt ?? candidate.updatedAt) >= (latest.completedAt ?? latest.updatedAt) ? candidate : latest, undefined);
       current.status = 'dispatching';
+      current.dispatchOwner = this.ownerId;
+      current.dispatchLeaseExpiresAt = new Date(this.clock() + this.dispatchLeaseMs).toISOString();
       current.updatedAt = now();
       appendEvent(state, current, 'dispatching', { correlationToken: current.correlationToken, sandboxId });
       return { agent: currentAgent, conversationId: previous ? previous.remoteRun?.conversationId : undefined };
@@ -266,9 +306,8 @@ export class RunService {
     try {
       await this.store.transact(state => {
         const current = this.requireRun(state, run, run.id);
-        if (current.status !== 'dispatching') return;
-        Object.assign(current, { remoteRun, status: 'running', updatedAt: now() });
-        appendEvent(state, current, 'running');
+        if (current.status !== 'dispatching' || current.dispatchOwner !== this.ownerId) return;
+        markRunning(state, current, remoteRun);
       });
     } catch (error) {
       await fail('indeterminate', error);

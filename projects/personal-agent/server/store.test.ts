@@ -1,9 +1,10 @@
 import { randomUUID } from 'node:crypto';
+import { EventEmitter, once } from 'node:events';
 import { mkdtemp, readdir, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import pg from 'pg';
-import { expect, it } from 'vitest';
+import { expect, it, vi } from 'vitest';
 import { FakeHarnessAdapter } from './boat.js';
 import { migrations } from './migrate.mjs';
 import { RunService } from './runs.js';
@@ -199,6 +200,71 @@ it.skipIf(!databaseUrl)('auto-migrates PostgreSQL and preserves channels, runs, 
   } finally {
     try {
       await Promise.all([...stores].map(store => store.close()));
+      await admin.query(`DROP SCHEMA IF EXISTS "${schema}" CASCADE`);
+    } finally {
+      await admin.end();
+    }
+  }
+}, 30_000);
+
+it.skipIf(!databaseUrl)('preserves a live dispatch across PostgreSQL instances during startup', async () => {
+  if (!databaseUrl) throw new Error('A PostgreSQL test URL is required.');
+  const admin = new pg.Pool({ connectionString: databaseUrl });
+  const schema = 'pa_test_' + randomUUID().replaceAll('-', '');
+  const isolated = new URL(databaseUrl);
+  isolated.searchParams.set('options', `-c search_path=${schema}`);
+  const stores: PostgresStore[] = [];
+  const open = async () => {
+    const store = await PostgresStore.open(isolated.href, 'fake', {}, {});
+    stores.push(store);
+    return store;
+  };
+
+  try {
+    await admin.query(`CREATE SCHEMA "${schema}"`);
+    const first = await open();
+    const gate = new EventEmitter();
+    const entered = once(gate, 'entered');
+    const release = once(gate, 'release');
+    const handle = { sandboxId: 'fake-main-personal-agent', conversationId: 'conversation', promptId: randomUUID() };
+    const fake = new FakeHarnessAdapter();
+    vi.spyOn(fake, 'submit').mockImplementation(async () => {
+      gate.emit('entered');
+      await release;
+      return handle;
+    });
+    const original = new RunService(first, { fake, boat: fake }, 'fake', { ownerId: 'original' });
+    const run = await original.submitRun(localOwner, { channelId: 'inbox', input: 'Keep the remote handle' });
+    const dispatch = original.processRun(run);
+    try {
+      await Promise.race([
+        entered,
+        dispatch.then(() => { throw new Error('Dispatch finished without entering submit.'); }),
+      ]);
+      const second = await open();
+      const replacementAdapter = new FakeHarnessAdapter();
+      const replacement = new RunService(second, { fake: replacementAdapter, boat: replacementAdapter });
+      await replacement.reconcileInFlightRuns();
+      expect(await replacement.get(localOwner, run.id)).toMatchObject({
+        status: 'dispatching',
+        dispatchOwner: 'original',
+        dispatchLeaseExpiresAt: expect.any(String),
+      });
+    } finally {
+      gate.emit('release');
+      await dispatch;
+    }
+
+    const { rows } = await admin.query(
+      `SELECT status, remote_run, dispatch_owner, dispatch_lease_expires_at FROM "${schema}".runs WHERE id = $1`,
+      [run.id],
+    );
+    expect(rows).toEqual([{
+      status: 'running', remote_run: handle, dispatch_owner: null, dispatch_lease_expires_at: null,
+    }]);
+  } finally {
+    try {
+      await Promise.all(stores.map(store => store.close()));
       await admin.query(`DROP SCHEMA IF EXISTS "${schema}" CASCADE`);
     } finally {
       await admin.end();
