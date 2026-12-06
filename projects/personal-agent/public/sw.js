@@ -10,7 +10,7 @@ self.addEventListener('push', event => {
   event.waitUntil(self.registration.showNotification(payload.title || 'Personal Agent', {
     body: payload.body || '',
     icon: '/icon.svg',
-    data: { path: payload.path || '/' },
+    data: { url: payload.url || payload.path || '/' },
   }));
 });
 
@@ -18,15 +18,19 @@ self.addEventListener('notificationclick', event => {
   event.notification.close();
   let destination = new URL('/', self.location.origin);
   try {
-    const candidate = new URL(event.notification.data?.path || '/', destination);
+    const candidate = new URL(event.notification.data?.url || event.notification.data?.path || '/', destination);
     if (candidate.origin === destination.origin) destination = candidate;
-  } catch {
-    // Invalid push links fall back to the workspace.
-  }
+  } catch {}
   event.waitUntil((async () => {
     const windows = await self.clients.matchAll({ type: 'window', includeUncontrolled: true });
-    const existing = windows.find(client => client.url === destination.href);
-    if (existing) await existing.focus();
+    const exact = windows.find(client => client.url === destination.href);
+    if (exact) {
+      await exact.focus();
+      return;
+    }
+    const existing = windows.find(client => new URL(client.url).origin === destination.origin);
+    const navigated = await existing?.navigate(destination.href).catch(() => null);
+    if (navigated) await navigated.focus();
     else await self.clients.openWindow(destination.href);
   })());
 });

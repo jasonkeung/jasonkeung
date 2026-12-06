@@ -9,11 +9,19 @@ export class BoardEventBus {
   private history: BoardEvent[] = [];
   private listeners = new Set<(event: BoardEvent) => void>();
 
-  publish(change: BoardChange) {
+  private localListeners = new Set<(event: BoardEvent) => void>();
+
+  onLocalChange(listener: (event: BoardEvent) => void) {
+    this.localListeners.add(listener);
+    return () => this.localListeners.delete(listener);
+  }
+
+  publish(change: BoardChange, local = true) {
     const event = { ...change, id: `${this.instanceId}:${++this.sequence}` };
     this.history.push(event);
     if (this.history.length > 256) this.history.shift();
     for (const listener of this.listeners) listener(event);
+    if (local) for (const listener of this.localListeners) listener(event);
   }
 
   subscribe(scope: Scope, after: string | undefined, send: (event: BoardEvent) => void) {

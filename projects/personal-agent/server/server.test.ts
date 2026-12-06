@@ -2,9 +2,10 @@ import { EventEmitter, once } from 'node:events';
 import { mkdtemp, readdir, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import * as webPush from 'web-push';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { AddressInfo } from 'node:net';
-import type { Agent, Channel, Message, Run, RunEvent, ThreadSummary } from '../shared/domain.js';
+import type { Agent, Channel, Message, Notification, Run, RunEvent, ThreadMessagePage, ThreadSummary } from '../shared/domain.js';
 import { BoatHarnessAdapter, FakeHarnessAdapter } from './boat.js';
 import { createApp } from './main.js';
 import { addEvent, RunService } from './runs.js';
@@ -36,6 +37,7 @@ async function stop() {
   app.server.close();
   app.server.closeAllConnections();
   await closed;
+  await app.notifications.close();
   app = undefined;
 }
 
@@ -442,6 +444,117 @@ describe('thread Board API', () => {
   const reply = async (threadId: string, content: string, runId?: string) =>
     read<Message>(await request(`/api/threads/${threadId}/messages`, 'POST', { content, runId }), 201);
 
+  it('accepts fenced blocks and reopens threads with append-only widget interactions', async () => {
+    const { worker } = await start();
+    const post = [
+      'Review the plan.', '', '```board-ui',
+      JSON.stringify([{ type: 'checklist', title: 'Steps', items: [{ label: 'Inspect', done: false }] },
+        { id: 'approval', type: 'approval_card', title: 'Release', detail: 'Proceed?', triggersMention: '@main' },
+        { id: 'form', type: 'form_card', title: 'Form', triggersMention: 'main',
+          fields: [{ name: 'priority', kind: 'number', label: 'Priority', required: true }] },
+        { id: 'poll', type: 'poll', title: 'Pick', options: [{ id: 'a', label: 'A' }, { id: 'b', label: 'B' }] }]),
+      '```', '```board-html', '<!-- title: Chart -->', '<strong>Chart</strong>', '```', '', 'Thanks.',
+    ].join('\n');
+    const original = await root(post);
+    const thread = `/api/threads/${original.threadId}`;
+    const [checklist, , , , html] = original.uiBlocks;
+    expect(original.content).toBe('Review the plan.\n\nThanks.');
+    expect(checklist.id).toMatch(/^blk_/);
+    expect(html).toMatchObject({ type: 'html_widget', title: 'Chart', html: '<strong>Chart</strong>' });
+    await read(await request(`${thread}/resolve`, 'POST'));
+    const interact = async (id: string | undefined, action: string, patch: unknown, status = 201, summary?: string) =>
+      read<Message>(await request(`${thread}/widgets/${id}/interact`, 'POST', { action, patch, summary }), status);
+    await interact(checklist.id, 'toggle_checklist', { itemId: '0' });
+    const patches = await Promise.all([
+      interact(html.id, 'patch_state', { chart: { x: 1 } }, 201, 'Added x'),
+      interact(html.id, 'patch_state', { chart: { y: 2 } }),
+    ]);
+    expect(patches.map(event => event.widgetMeta?.version).sort()).toEqual([1, 2]);
+    expect(patches.find(event => event.widgetMeta?.version === 2)?.widgetMeta?.state).toEqual({ chart: { x: 1, y: 2 } });
+    expect(patches[0].content).toBe('Added x');
+    await interact('poll', 'vote', { optionIds: ['invalid'] }, 400);
+    await interact('poll', 'vote', { optionId: 'b' });
+    const approval = await interact('approval', 'decide', { decision: 'approved' });
+    expect(approval.dispatchedAgents).toMatchObject([{ handle: 'main', status: 'received' }]);
+    await interact('approval', 'decide', { decision: 'rejected' }, 409);
+    await worker.tick();
+    const [dispatch] = approval.dispatchedAgents;
+    const run = await read<Run>(await request(`/api/runs/${dispatch.runId}`));
+    expect(run.dispatchPacket).toContain('[widget_event]');
+    expect(run.dispatchPacket).toContain('Current widget states:');
+    expect(run.dispatchPacket).toContain('board-html');
+    await interact('form', 'submit_form', { values: { priority: 'wrong' } }, 400);
+    const form = await interact('form', 'submit_form', { values: { priority: 2 } });
+    expect(form.dispatchedAgents).toMatchObject([{ runId: run.id, status: 'steered' }]);
+    const page = await read<ThreadMessagePage>(await request(`${thread}/messages?before=${patches[0].id}&limit=1`));
+    expect(page.hasMore).toBe(true);
+    expect(page.widgetStates).toEqual(expect.arrayContaining([
+      expect.objectContaining({ blockId: checklist.id, version: 1, state: { done: { 0: true } } }),
+      expect.objectContaining({ blockId: html.id, version: 2, state: { chart: { x: 1, y: 2 } } }),
+      expect.objectContaining({ blockId: 'poll', state: { votes: { owner: ['b'] } } }),
+      expect.objectContaining({ blockId: 'approval', state: expect.objectContaining({ decision: 'approved', decidedBy: 'owner' }) }),
+      expect.objectContaining({ blockId: 'form', state: expect.objectContaining({ values: { priority: 2 } }) }),
+    ]));
+    expect((await read<ThreadMessagePage>(await request(`${thread}/messages?root=1`))).messages).toEqual([original]);
+    expect(await read(await request('/api/channels/inbox/threads?status=resolved'))).toEqual([]);
+    await read(await request(`${thread}/messages`, 'POST', { uiBlocks: [{ id: 'poll', type: 'metric_grid',
+      items: [{ label: 'Count', value: '1' }] }] }), 409);
+    await read(await request(`${thread}/messages`, 'POST', { uiBlocks: [{ type: 'html_widget',
+      title: 'Oversized', html: 'é'.repeat(32769) }] }), 400);
+    await read(await request(`${thread}/messages`, 'POST', { content: '```board-ui\nno json\n```' }), 400);
+  });
+
+  it('routes roots and replies using participation and inherited mute levels, then marks notifications read', async () => {
+    const { worker } = await start();
+    const run = await read<Run>(await submit(), 202);
+    await worker.tick();
+    const announcement = await root('An agent announcement', run.id);
+    const id = announcement.threadId;
+    if (!id) throw new Error('Missing thread');
+    await reply(id, 'Participant-only update', run.id);
+    const list = (unread = false) => request('/api/notifications' + (unread ? '?unreadOnly=1' : '')).then(response => read<Notification[]>(response));
+    expect(await list()).toMatchObject([{ kind: 'thread_root', messageId: announcement.id }]);
+    await reply(id, 'Joining the conversation');
+    await reply(id, 'An update for participants', run.id);
+    await read(await request('/api/channels/inbox/prefs', 'PATCH', { muteLevel: 'mentions' }));
+    await reply(id, 'Quiet update', run.id);
+    const mention = await reply(id, 'Take a look, @owner', run.id);
+    await read(await request(`/api/threads/${id}/prefs`, 'PATCH', { muteLevel: 'none' }));
+    await reply(id, 'Still muted @owner', run.id);
+    const rootMention = await root('Separate announcement @owner', run.id);
+    await read(await request('/api/channels/inbox/prefs', 'PATCH', { muteLevel: 'none' }));
+    await root('Muted root @owner', run.id);
+    await read(await request(`/api/threads/${id}/prefs`, 'PATCH', { muteLevel: 'all' }));
+    const overridden = await reply(id, 'Thread override', run.id);
+    const unread = await list(true);
+    expect(unread).toHaveLength(5);
+    expect(unread).toEqual(expect.arrayContaining([
+      expect.objectContaining({ kind: 'mention', messageId: mention.id }),
+      expect.objectContaining({ kind: 'mention', messageId: rootMention.id }),
+      expect.objectContaining({ kind: 'thread_reply', messageId: overridden.id }),
+    ]));
+    expect(await read(await request(`/api/notifications/${unread[0].id}/read`, 'POST'))).toEqual({ count: 1 });
+    expect(await list(true)).toHaveLength(4);
+    expect(await read(await request('/api/notifications/read-all', 'POST'))).toEqual({ count: 4 });
+    expect(await list(true)).toEqual([]);
+    expect(await list()).toHaveLength(5);
+    await read(await request('/api/notifications/unknown/read', 'POST'), 404);
+  });
+
+  it('scopes push subscription CRUD and rejects unsupported endpoints', async () => {
+    const keys = webPush.generateVAPIDKeys();
+    const { store } = await start({ VAPID_PUBLIC_KEY: keys.publicKey, VAPID_PRIVATE_KEY: keys.privateKey });
+    expect(await read(await request('/api/push/config'))).toEqual({ enabled: true, publicKey: keys.publicKey });
+    const endpoint = 'https://fcm.googleapis.com/fcm/send/subscription';
+    const subscription = { endpoint, keys: { p256dh: webPush.generateVAPIDKeys().publicKey, auth: 'AAECAwQFBgcICQoLDA0ODw' } };
+    await read(await request('/api/push/subscriptions', 'POST', { ...subscription, endpoint: 'https://example.com/push' }), 400);
+    await read(await request('/api/push/subscriptions', 'POST', subscription), 201);
+    await read(await request('/api/push/subscriptions', 'POST', subscription), 201);
+    expect(await store.query(reader => reader.find('pushSubscriptions'))).toMatchObject([{ workspaceId: localOwner.workspaceId, userId: localOwner.ownerId, endpoint }]);
+    await read(await request('/api/push/subscriptions', 'DELETE', { endpoint }));
+    expect(await store.query(reader => reader.find('pushSubscriptions'))).toEqual([]);
+  });
+
   it('creates human threads, ignores email mentions, steers directly, and renders one fallback reply', async () => {
     const { worker } = await start();
     const plain = await root('Send the notes to a@main.com. Then check @missing.');
@@ -467,7 +580,7 @@ describe('thread Board API', () => {
     expect(await read(await request(`/api/runs?threadId=${threadId}`))).toHaveLength(1);
     clock += 20;
     await worker.tick();
-    const messages = await read<Message[]>(await request(`/api/threads/${threadId}/messages`));
+    const { messages } = await read<ThreadMessagePage>(await request(`/api/threads/${threadId}/messages`));
     expect(messages.map(message => message.id).slice(0, 3)).toEqual([first.id, connecting.id, steered.id]);
     expect(messages.at(-1)).toMatchObject({
       kind: 'agent_reply', runId, producingSessionId: expect.any(String),
@@ -504,8 +617,8 @@ describe('thread Board API', () => {
     const response = await reply(id, 'The reply reopens the thread.');
     expect(response.parentMessageId).toBe(first.id);
     expect(await read(await request(`${threads}?status=resolved`))).toEqual([]);
-    expect(await read(await request(`${thread}/messages?limit=1`))).toEqual([response]);
-    expect(await read(await request(`${thread}/messages?before=${response.id}&limit=1`))).toEqual([first]);
+    expect(await read(await request(`${thread}/messages?limit=1`))).toEqual({ messages: [response], hasMore: true, widgetStates: [] });
+    expect(await read(await request(`${thread}/messages?before=${response.id}&limit=1`))).toEqual({ messages: [first], hasMore: false, widgetStates: [] });
     await read(await request(`${thread}/messages?before=${second.id}`), 400);
     for (const muteLevel of ['all', 'mentions', 'none']) {
       expect(await read(await request('/api/channels/inbox/prefs', 'PATCH', { muteLevel }))).toMatchObject({ muteLevel });
@@ -533,8 +646,8 @@ describe('thread Board API', () => {
     await read(await request(`/api/threads/${newThread.threadId}/messages`, 'POST', { content: 'Wrong thread', runId: legacy.id }), 409);
     clock += 20;
     await worker.tick();
-    expect(await read(await request(`/api/threads/${id}/messages`))).toEqual([initial, update]);
-    expect(await read(await request(`/api/threads/${newThread.threadId}/messages`))).toEqual([newThread]);
+    expect(await read(await request(`/api/threads/${id}/messages`))).toEqual({ messages: [initial, update], hasMore: false, widgetStates: [] });
+    expect(await read(await request(`/api/threads/${newThread.threadId}/messages`))).toEqual({ messages: [newThread], hasMore: false, widgetStates: [] });
   });
 
   it('binds a root posted during submission and retains the binding when the remote handle arrives', async () => {

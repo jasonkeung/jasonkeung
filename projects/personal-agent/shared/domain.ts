@@ -10,10 +10,69 @@ export interface Channel extends Scope {
   updatedAt: string;
 }
 
-export type UiBlock =
-  | { type: 'status_card'; title: string; detail: string }
-  | { type: 'checklist'; title: string; items: { label: string; done: boolean }[] }
-  | { type: 'artifact_preview'; title: string; text: string };
+export type UiBlock = { id?: string } & (
+  | { type: 'status_card'; title: string; detail: string; tone?: 'neutral' | 'success' | 'warning' | 'danger' }
+  | { type: 'checklist'; title: string; items: { id?: string; label: string; done: boolean }[] }
+  | { type: 'poll'; title: string; description?: string; multiple?: boolean;
+      options: { id: string; label: string; detail?: string }[]; state?: { votes: Record<string, string[]> } }
+  | { type: 'approval_card'; title: string; detail: string; approveLabel?: string; rejectLabel?: string; triggersMention?: string;
+      state?: { decision?: 'approved' | 'rejected'; decidedBy?: string; decidedAt?: string; note?: string } }
+  | { type: 'form_card'; title: string; description?: string; submitLabel?: string; triggersMention?: string;
+      fields: { name: string; label: string; kind: 'text' | 'textarea' | 'number' | 'select' | 'checkbox';
+        options?: string[]; placeholder?: string; required?: boolean }[];
+      state?: { values: Data; submittedBy?: string; submittedAt?: string } }
+  | { type: 'metric_grid'; title?: string; items: { label: string; value: string; delta?: string }[] }
+  | { type: 'artifact_preview'; title: string; text: string; language?: string }
+  | { type: 'html_widget'; title: string; html: string; height?: number; state?: Data }
+);
+
+export interface WidgetStateSnapshot {
+  blockId: string;
+  version: number;
+  state: Data;
+  updatedAt: string;
+}
+
+export interface ThreadMessagePage {
+  messages: Message[];
+  hasMore: boolean;
+  widgetStates: WidgetStateSnapshot[];
+}
+
+export const widgetActions = ['toggle_checklist', 'vote', 'decide', 'submit_form', 'patch_state'] as const;
+export type WidgetInteractionInput = { action: typeof widgetActions[number]; patch: Data; summary?: string };
+
+export const widgetBlockId = (messageId: string, block: UiBlock, index: number) => block.id ?? `blk_${messageId}_${index}`;
+export const checklistItemId = (item: { id?: string }, index: number) => item.id ?? String(index);
+
+export interface Notification {
+  id: string;
+  workspaceId: string;
+  userId: string;
+  channelId: string;
+  threadId?: string;
+  messageId?: string;
+  kind: 'thread_root' | 'thread_reply' | 'mention' | 'widget_event' | 'run_completed' | 'run_failed';
+  title: string;
+  body: string;
+  readAt?: string;
+  createdAt: string;
+}
+
+export interface PushSubscriptionRecord {
+  id: string;
+  workspaceId: string;
+  userId: string;
+  endpoint: string;
+  p256dh: string;
+  auth: string;
+  userAgent?: string;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export const threadUrl = (channelId: string, threadId?: string) =>
+  '/?' + new URLSearchParams({ channel: channelId, ...(threadId ? { thread: threadId } : {}) });
 
 export type ActorType = 'human' | 'internal_agent' | 'external_agent' | 'system';
 export type MuteLevel = 'all' | 'mentions' | 'none';
@@ -49,7 +108,8 @@ export interface ChannelPrefs {
   updatedAt: string;
 }
 
-export interface ThreadPrefs extends Omit<ChannelPrefs, 'channelId'> {
+export interface ThreadPrefs extends Omit<ChannelPrefs, 'channelId' | 'muteLevel'> {
+  muteLevel?: MuteLevel;
   threadId: string;
   participating: boolean;
 }
@@ -80,7 +140,7 @@ export interface MessageDispatch {
 }
 
 export type BoardEventType = 'thread.updated' | 'message.created' | 'message.updated' |
-  'run.updated' | 'channel.updated' | 'agent.updated';
+  'run.updated' | 'channel.updated' | 'agent.updated' | 'notification.created' | 'notification.updated';
 
 export interface BoardEvent extends Scope {
   id: string;
@@ -103,7 +163,9 @@ export interface Message {
   producingSessionId?: string;
   mentions: string[];
   dispatchedAgents: MessageDispatch[];
-  widgetMeta?: Data;
+  widgetMeta?: {
+    targetBlockId: string; blockType: UiBlock['type']; action: WidgetInteractionInput['action']; version: number; patch: Data; state: Data;
+  };
   authorType: 'user' | 'agent' | 'system';
   authorName: string;
   content: string;

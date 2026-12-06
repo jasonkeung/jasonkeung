@@ -1,5 +1,6 @@
 import { randomUUID } from 'node:crypto';
-import { type ChannelPrefs, type Message, type MuteLevel, type Scope, type Thread, type ThreadPrefs, type ThreadSummary } from '../shared/domain.js';
+import { mentionHandles, type ChannelPrefs, type Message, type MuteLevel, type Scope, type Thread, type ThreadPrefs, type ThreadSummary } from '../shared/domain.js';
+import { notifyMessage } from './notifications.js';
 import { HttpError } from './http-error.js';
 import { now, scopeOf, timestampKey, type RowLock, type Store, type StoreReader, type StoreWriter } from './store.js';
 
@@ -48,13 +49,17 @@ export async function appendMessage(writer: StoreWriter, thread: Thread, fields:
   const context = { ...scopeOf(thread), channelId: thread.channelId, threadId: thread.id };
   writer.emit({ ...context, type: 'message.created', entityId: message.id });
   writer.emit({ ...context, type: 'thread.updated', entityId: thread.id });
+  if (message.kind !== 'widget_event' && mentionHandles(message.content).has(thread.ownerId.toLowerCase())) {
+    await markParticipating(writer, thread.id, thread.ownerId);
+  }
+  await notifyMessage(writer, thread, message, root);
   return message;
 }
 
 export async function markParticipating(writer: StoreWriter, threadId: string, userId: string, lastReadAt?: string) {
   const previous = await writer.one('threadPrefs', { threadId, userId });
   await writer.save('threadPrefs', {
-    threadId, userId, muteLevel: 'all', ...previous, participating: true, updatedAt: now(),
+    threadId, userId, ...previous, participating: true, updatedAt: now(),
     lastReadAt: lastReadAt ?? previous?.lastReadAt,
   });
 }
@@ -83,7 +88,7 @@ export class Board {
         return {
           ...thread, rootSnippet: metric?.rootSnippet ?? '', replyCount: metric?.replyCount ?? 0,
           activeRunCount: metric?.activeRunCount ?? 0, participantIds: metric?.participantIds ?? [],
-          muteLevel: metric?.muteLevel ?? 'all',
+          muteLevel: metric?.muteLevel ?? channelPrefs?.muteLevel ?? 'all',
           unread: timestampKey(thread.lastActivityAt) > timestampKey(lastReadAt),
         };
       });
@@ -93,11 +98,15 @@ export class Board {
   messages(scope: Scope, threadId: string, before?: string, limit = 50, rootOnly = false) {
     return this.store.query(async reader => {
       const thread = await requireThread(reader, scope, threadId);
-      if (rootOnly) return thread.rootMessageId ? reader.find('messages', { threadId, id: thread.rootMessageId }) : [];
+      const widgetStates = await reader.widgetStates(threadId);
+      if (rootOnly) {
+        const messages = thread.rootMessageId ? await reader.find('messages', { threadId, id: thread.rootMessageId }) : [];
+        return { messages, hasMore: false, widgetStates };
+      }
       const cursor = before ? await reader.one('messages', { id: before, threadId }) : undefined;
       if (before && !cursor) throw new HttpError(400, 'Invalid message cursor.');
-      const newest = await reader.find('messages', { threadId }, { descending: true, limit, before: cursor });
-      return newest.reverse();
+      const newest = await reader.find('messages', { threadId }, { descending: true, limit: limit + 1, before: cursor });
+      return { messages: newest.slice(0, limit).reverse(), hasMore: newest.length > limit, widgetStates };
     });
   }
 
@@ -142,7 +151,7 @@ export class Board {
       const userId = scope.ownerId;
       const previous = await writer.one('threadPrefs', { threadId: id, userId });
       const prefs: ThreadPrefs = {
-        threadId: id, userId, muteLevel: 'all', participating: false, ...previous, ...patch, updatedAt: now(),
+        threadId: id, userId, participating: false, ...previous, ...patch, updatedAt: now(),
       };
       await writer.save('threadPrefs', prefs);
       writer.emit({ ...scopeOf(scope), type: 'thread.updated', entityId: id, threadId: id, channelId: thread.channelId });

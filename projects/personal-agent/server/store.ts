@@ -5,7 +5,7 @@ import { isDeepStrictEqual } from 'node:util';
 import pg, { type PoolClient } from 'pg';
 import { migrate } from './migrate.mjs';
 import { BoardEventBus, type BoardChange } from './board-events.js';
-import { isActive, type Agent, type Channel, type ChannelPrefs, type Data, type Message, type Run, type RunEvent, type Scope, type Thread, type ThreadAgentSession, type ThreadPrefs } from '../shared/domain.js';
+import { isActive, widgetBlockId, type Notification, type PushSubscriptionRecord, type UiBlock, type WidgetStateSnapshot, type Agent, type Channel, type ChannelPrefs, type Data, type Message, type Run, type RunEvent, type Scope, type Thread, type ThreadAgentSession, type ThreadPrefs } from '../shared/domain.js';
 export type { Agent, Channel, Message, Run, RunEvent } from '../shared/domain.js';
 
 export interface State {
@@ -16,6 +16,8 @@ export interface State {
   events: RunEvent[];
   threads: Thread[];
   sessions: ThreadAgentSession[];
+  notifications: Notification[];
+  pushSubscriptions: PushSubscriptionRecord[];
   channelPrefs: ChannelPrefs[];
   threadPrefs: ThreadPrefs[];
 }
@@ -124,7 +126,7 @@ function seed(harness: Harness, sandboxIds: SandboxIds, env: NodeJS.ProcessEnv):
       defaultAgent('main-personal-agent', 'Main', 'Primary workspace agent', env.BOAT_PERSONAL_HARNESS),
       defaultAgent('main-dev', 'Main Dev', 'Additional workspace agent', env.BOAT_DEV_HARNESS),
     ],
-    messages: [], runs: [], events: [], threads: [], sessions: [], channelPrefs: [], threadPrefs: [],
+    messages: [], runs: [], events: [], threads: [], sessions: [], notifications: [], pushSubscriptions: [], channelPrefs: [], threadPrefs: [],
   };
 }
 
@@ -197,6 +199,8 @@ export class FileStore implements Store {
     }
     state.threads ??= [];
     state.sessions ??= [];
+    state.notifications ??= [];
+    state.pushSubscriptions ??= [];
     state.channelPrefs ??= [];
     state.threadPrefs ??= [];
     backfillFileThreads(state);
@@ -257,6 +261,10 @@ const tables = {
     columns: 'id channel_id run_id author_type author_name content ui_blocks created_at thread_id parent_message_id kind actor_type actor_id owner_user_id producing_session_id mentions dispatched_agents widget_meta' },
   events: { name: 'run_events', keys: ['id'], order: 'run_id, seq',
     columns: 'id run_id seq kind payload created_at' },
+  notifications: { name: 'notifications', keys: ['id'], order: 'created_at, id',
+    columns: 'id workspace_id user_id channel_id thread_id message_id kind title body read_at created_at' },
+  pushSubscriptions: { name: 'push_subscriptions', keys: ['id'], order: 'created_at, id',
+    columns: 'id workspace_id user_id endpoint p256dh auth user_agent created_at updated_at' },
   channelPrefs: { name: 'channel_user_prefs', keys: ['channel_id', 'user_id'], order: 'channel_id, user_id',
     columns: 'channel_id user_id mute_level last_read_at updated_at' },
   threadPrefs: { name: 'thread_user_prefs', keys: ['thread_id', 'user_id'], order: 'thread_id, user_id',
@@ -291,6 +299,8 @@ type ThreadMetrics = ReturnType<typeof summarizeFileThread>;
 
 export interface StoreReader {
   legacyConversation(run: Run, sandboxId: string): Promise<Run | undefined>;
+  widgetBlock(threadId: string, blockId: string): Promise<UiBlock | undefined>;
+  widgetStates(threadId: string, blockId?: string): Promise<WidgetStateSnapshot[]>;
   threadMetrics(ids: string[], userId: string): Promise<Map<string, ThreadMetrics>>;
   find<K extends Table>(table: K, filters?: Filters<K>, options?: FindOptions<K>): Promise<Row<K>[]>;
   one<K extends Table>(table: K, filters: Filters<K>, options?: FindOptions<K>): Promise<Row<K> | undefined>;
@@ -298,6 +308,7 @@ export interface StoreReader {
 
 export interface StoreWriter extends StoreReader {
   save<K extends Table>(table: K, row: Row<K>): Promise<Row<K>>;
+  removePushSubscription(id: string): Promise<void>;
   lockKey(key: string[]): Promise<void>;
   appendEvents(events: RunEvent[]): Promise<void>;
   messageTime(thread: Thread): Promise<string>;
@@ -348,6 +359,15 @@ function summarizeFileThread(thread: Thread, messages: Message[], runs: Run[], p
   };
 }
 
+function widgetSnapshot(meta: Data | undefined, updatedAt: string): WidgetStateSnapshot[] {
+  const blockId = meta?.targetBlockId;
+  const version = meta?.version;
+  const state = meta?.state;
+  if (typeof blockId !== 'string' || typeof version !== 'number' || !state ||
+      typeof state !== 'object' || Array.isArray(state)) return [];
+  return [{ blockId, version, state: Object.fromEntries(Object.entries(state)), updatedAt }];
+}
+
 function fileAccess(state: State, changes: BoardChange[]): StoreWriter {
   async function find<K extends Table>(table: K, filters?: Filters<K>, options?: FindOptions<K>) {
     let rows = rowsOf(state, table).filter(row => {
@@ -385,6 +405,26 @@ function fileAccess(state: State, changes: BoardChange[]): StoreWriter {
     return structuredClone(rows);
   }
   return {
+    async widgetBlock(threadId, blockId) {
+      for (const message of state.messages) {
+        if (message.threadId !== threadId) continue;
+        const block = message.uiBlocks.find((candidate, index) => widgetBlockId(message.id, candidate, index) === blockId);
+        if (block) return structuredClone(block);
+      }
+    },
+    async widgetStates(threadId, blockId) {
+      const events = await find('messages', { threadId, kind: 'widget_event' }, { descending: true, present: 'widgetMeta' });
+      const snapshots = new Map<string, WidgetStateSnapshot>();
+      for (const event of events) {
+        for (const snapshot of widgetSnapshot(event.widgetMeta, event.createdAt)) {
+          if ((!blockId || snapshot.blockId === blockId) && !snapshots.has(snapshot.blockId)) snapshots.set(snapshot.blockId, snapshot);
+        }
+      }
+      return [...snapshots.values()];
+    },
+    async removePushSubscription(id) {
+      state.pushSubscriptions = state.pushSubscriptions.filter(row => row.id !== id);
+    },
     async threadMetrics(ids, userId) {
       return new Map(state.threads.filter(thread => ids.includes(thread.id)).map(thread => [
         thread.id,
@@ -512,6 +552,26 @@ function postgresAccess(client: PoolClient, changes: BoardChange[]): StoreWriter
 
   return {
     lockKey,
+    async widgetBlock(threadId, blockId) {
+      const { rows } = await client.query<{ block: UiBlock }>(`
+        SELECT blocks.block FROM messages
+        CROSS JOIN LATERAL jsonb_array_elements(ui_blocks) WITH ORDINALITY AS blocks(block, position)
+        WHERE thread_id = $1 AND COALESCE(blocks.block->>'id', 'blk_' || messages.id || '_' || (position - 1)) = $2
+        ORDER BY created_at, id LIMIT 1`, [threadId, blockId]);
+      return rows[0]?.block;
+    },
+    async widgetStates(threadId, blockId) {
+      const { rows } = await client.query<{ meta: Data; updatedAt: string }>(`
+        SELECT DISTINCT ON (widget_meta->>'targetBlockId') widget_meta AS meta,
+          to_char(created_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"') AS "updatedAt"
+        FROM messages WHERE thread_id = $1 AND kind = 'widget_event' AND widget_meta IS NOT NULL
+          ${blockId ? "AND widget_meta->>'targetBlockId' = $2" : ''}
+        ORDER BY (widget_meta->>'targetBlockId'), created_at DESC, id DESC`, blockId ? [threadId, blockId] : [threadId]);
+      return rows.flatMap(row => widgetSnapshot(row.meta, row.updatedAt.replace(/(\.\d{3})000Z$/, '$1Z')));
+    },
+    async removePushSubscription(id) {
+      await client.query('DELETE FROM push_subscriptions WHERE id = $1', [id]);
+    },
     async threadMetrics(ids, userId) {
       const { rows } = await client.query<ThreadMetrics & { id: string }>(`
         SELECT t.id, coalesce(left(root.content, 180), '') AS "rootSnippet",
@@ -578,7 +638,7 @@ function postgresAccess(client: PoolClient, changes: BoardChange[]): StoreWriter
 }
 
 const boardChangeTypes = ['thread.updated', 'message.created', 'message.updated', 'run.updated',
-  'channel.updated', 'agent.updated'];
+  'channel.updated', 'agent.updated', 'notification.created', 'notification.updated'];
 
 function isBoardChange(value: unknown): value is BoardChange {
   return typeof value === 'object' && value !== null &&
@@ -658,7 +718,7 @@ export class PostgresStore implements Store {
           const value: unknown = JSON.parse(payload);
           if (typeof value === 'object' && value !== null && 'schema' in value && value.schema === database.schema &&
               'source' in value && value.source !== this.instanceId && 'change' in value && isBoardChange(value.change)) {
-            this.boardEvents.publish(value.change);
+            this.boardEvents.publish(value.change, false);
           }
         } catch (error) {
           console.error('Personal agent PostgreSQL board notification error:', error);
