@@ -35,7 +35,7 @@ it('switches themes and restores the saved selection over the system preference'
     path === '/api/channels' ? [{ id: 'inbox', name: 'Inbox', slug: 'inbox' }] : [],
   )));
   const { unmount } = render(<StrictMode><meta name="theme-color" content="#F9F4EC" /><App /></StrictMode>);
-  await screen.findByRole('textbox', { name: 'Message Inbox' });
+  await screen.findByRole('textbox', { name: 'Start a new thread…' });
   const group = within(screen.getByRole('radiogroup', { name: 'Theme' }));
   const meta = document.querySelector('meta[name="theme-color"]');
 
@@ -58,13 +58,13 @@ it('switches themes and restores the saved selection over the system preference'
 
   unmount();
   render(<><meta name="theme-color" content="#02020A" /><App /></>);
-  await screen.findByRole('textbox', { name: 'Message Inbox' });
+  await screen.findByRole('textbox', { name: 'Start a new thread…' });
   expect(screen.getByRole('radio', { name: 'Jaycee' })).toBeChecked();
   expect(document.documentElement).toHaveAttribute('data-theme', 'jaycee');
   expect(document.querySelector('meta[name="theme-color"]')).toHaveAttribute('content', '#FCEEF6');
 });
 
-it('creates and edits an agent, selects it, and sends a prompt to it', async () => {
+it('creates and edits an agent through workspace navigation', async () => {
   const agents = [
     { id: 'main-personal-agent', name: 'Main', enabled: true, harness: 'codex', adapter: 'fake', config: {}, description: '' },
   ];
@@ -78,12 +78,11 @@ it('creates and edits an agent, selects it, and sends a prompt to it', async () 
       return Response.json(agents[1]);
     }
     if (path === '/api/agents') return Response.json(agents);
-    if (path === '/api/runs' && options?.method === 'POST') return Response.json({ id: 'run' }, { status: 202 });
     return Response.json([]);
   });
   vi.stubGlobal('fetch', fetcher);
   render(<StrictMode><App /></StrictMode>);
-  expect(await screen.findByRole('combobox', { name: 'Agent' })).toHaveTextContent('Main · codex');
+  await screen.findByRole('textbox', { name: 'Start a new thread…' });
   expect(screen.getByRole('heading', { name: 'Agents' })).toBeVisible();
   fireEvent.click(screen.getByRole('button', { name: 'New agent' }));
   const form = within(screen.getByRole('form', { name: 'New agent' }));
@@ -95,84 +94,16 @@ it('creates and edits an agent, selects it, and sends a prompt to it', async () 
 
   agents.push({ ...agents[0], id: 'scout', name: 'Scout' });
   await act(async () => finishCreation(Response.json(agents[1], { status: 201 })));
-  expect(await screen.findByRole('button', { name: 'Scout' })).toHaveAttribute('aria-pressed', 'true');
+  expect(await screen.findByRole('button', { name: 'Edit Scout' })).toBeVisible();
   fireEvent.click(screen.getByRole('button', { name: 'Edit Scout' }));
   const editor = within(screen.getByRole('form', { name: 'Edit agent' }));
   fireEvent.change(editor.getByRole('textbox', { name: 'Agent name' }), { target: { value: 'Research Scout' } });
   fireEvent.click(editor.getByRole('button', { name: 'Save agent' }));
-  const scout = await screen.findByRole('button', { name: 'Research Scout' });
-  fireEvent.click(screen.getByRole('button', { name: 'Main' }));
-  fireEvent.click(scout);
-  expect(screen.getByRole('combobox', { name: 'Agent' })).toHaveTextContent('Research Scout · codex');
-  fireEvent.input(screen.getByRole('textbox', { name: 'Message Inbox' }), { target: { value: 'Find the sources' } });
-  fireEvent.click(screen.getByRole('button', { name: 'Send prompt' }));
-  await waitFor(() => {
-    const submission = fetcher.mock.calls.find(([path, options]) => path === '/api/runs' && options?.method === 'POST');
-    expect(JSON.parse(String(submission?.[1]?.body))).toMatchObject({ agentId: 'scout', input: 'Find the sources' });
-  });
-  await waitFor(() => expect(screen.getByRole('textbox', { name: 'Message Inbox' })).toHaveValue(''));
-  fireEvent.click(screen.getByRole('button', { name: 'Edit Research Scout' }));
+  fireEvent.click(await screen.findByRole('button', { name: 'Edit Research Scout' }));
   const disableForm = within(screen.getByRole('form', { name: 'Edit agent' }));
   fireEvent.click(disableForm.getByRole('checkbox', { name: 'Enabled' }));
   fireEvent.click(disableForm.getByRole('button', { name: 'Save agent' }));
-  await waitFor(() => expect(scout).toBeDisabled());
-  expect(screen.getByRole('combobox', { name: 'Agent' })).toHaveTextContent('Main · codex');
-});
-
-it('loads channels and submits a prompt through the named controls', async () => {
-  const timestamps = { createdAt: new Date().toISOString(), updatedAt: new Date().toISOString() };
-  const channels = [
-    { ...timestamps, id: 'inbox', name: 'Inbox', slug: 'inbox', description: 'A place to start anything.' },
-    { ...timestamps, id: 'research', name: 'Research', slug: 'research', description: 'Collect findings.' },
-  ];
-  let sent: Record<string, unknown> | undefined;
-  const fetcher = vi.fn(async (path: string, options?: RequestInit) => {
-    if (path === '/api/channels') return Response.json(channels);
-    if (path === '/api/agents') return Response.json([
-      { id: 'main-personal-agent', name: 'Main', enabled: true, harness: 'codex', adapter: 'fake' },
-    ]);
-    if (path === '/api/runs' && options?.method === 'POST') {
-      sent = JSON.parse(String(options.body));
-      return Response.json({ id: 'run' }, { status: 202 });
-    }
-    if (path === '/api/channels/research/messages' && sent) {
-      return Response.json([
-        { ...timestamps, id: 'prompt', runId: 'run', authorType: 'user', authorName: 'You', content: sent.input, uiBlocks: [] },
-        { ...timestamps, id: 'answer', runId: 'run', authorType: 'agent', authorName: 'Main', content: '**Local run complete**',
-          uiBlocks: [{ type: 'checklist', title: 'Run summary', items: [{ label: 'Prompt received', done: true }] }] },
-      ]);
-    }
-    return Response.json([]);
-  });
-  vi.stubGlobal('fetch', fetcher);
-  render(<App />);
-  const navigation = await screen.findByRole('navigation', { name: 'Workspace navigation' });
-  expect(within(navigation).getByRole('button', { name: 'Inbox' })).toHaveAttribute('aria-current', 'page');
-  fireEvent.click(within(navigation).getByRole('button', { name: 'Research' }));
-  const composer = await screen.findByRole('textbox', { name: 'Message Research' });
-  const button = screen.getByRole('button', { name: 'Send prompt' });
-  expect(button).toBeDisabled();
-  const fresh = screen.getByRole('button', { name: 'New conversation' });
-  expect(fresh).toHaveAttribute('aria-pressed', 'false');
-  fireEvent.click(fresh);
-  expect(fresh).toHaveAttribute('aria-pressed', 'true');
-  fireEvent.input(composer, { target: { value: 'Compare the sources' } });
-  fireEvent.click(button);
-  await waitFor(() => expect(sent).toMatchObject({
-    channelId: 'research', agentId: 'main-personal-agent', input: 'Compare the sources',
-    idempotencyKey: expect.any(String), newConversation: true,
-  }));
-  expect(await screen.findByText('Local run complete')).toBeVisible();
-  expect(screen.getByText('Prompt received')).toBeVisible();
-  expect(fresh).toHaveAttribute('aria-pressed', 'false');
-  const panel = screen.getByRole('complementary', { name: 'Channel runs' });
-  fireEvent.click(within(panel).getByRole('button', { name: 'Hide runs' }));
-  expect(panel).not.toBeVisible();
-  fireEvent.click(screen.getByRole('button', { name: 'Open runs' }));
-  expect(panel).toBeVisible();
-  fireEvent.click(screen.getByRole('button', { name: 'Toggle runs panel' }));
-  expect(panel).not.toBeVisible();
-  expect(fetcher.mock.calls.every(([path]) => !path.startsWith('/api/notes'))).toBe(true);
+  await screen.findByText(/codex · Disabled/);
 });
 
 it('signs in using the hash, persists across remounts, and signs out', async () => {
@@ -204,216 +135,172 @@ it('signs in using the hash, persists across remounts, and signs out', async () 
   expect(localStorage.getItem('personal-agent-token')).toBe(secret);
 });
 
-it('navigates Home, Chat and Runs on mobile and sends with composer options', async () => {
-  vi.stubGlobal('matchMedia', (media: string) => ({
-    media, matches: media === '(width < 768px)', addEventListener: vi.fn(), removeEventListener: vi.fn(),
-  }));
-  vi.stubGlobal('CSS', { ...CSS, supports: (property: string, value: string) => property === 'field-sizing' && value === 'content' });
-  vi.stubGlobal('ResizeObserver', class {
-    observe() {}
-    unobserve() {}
-    disconnect() {}
-  });
-  const channels = [
-    { id: 'research', name: 'Research', slug: 'research', description: 'Collect findings.' },
-    { id: 'inbox', name: 'Inbox', slug: 'inbox', description: 'A place to start anything.' },
-  ];
-  const agents = [
-    { id: 'main-personal-agent', name: 'Main', enabled: true, harness: 'codex', adapter: 'boat' },
-    { id: 'writer', name: 'Writer', enabled: true, harness: 'claude', adapter: 'boat' },
-    { id: 'offline', name: 'Offline', enabled: false, harness: 'codex', adapter: 'boat' },
-  ];
+function mockBoard() {
   const timestamp = new Date().toISOString();
-  const runFields = { status: 'completed', targetId: 'writer', harness: 'claude', createdAt: timestamp, updatedAt: timestamp };
-  const runs = [
-    { ...runFields, id: 'parent', channelId: 'research', input: 'Collect sources', depth: 0 },
-    { ...runFields, id: 'child', channelId: 'research', input: 'Compare findings', depth: 1, parentRunId: 'parent',
-      remoteRun: { conversationId: 'remote-conversation' } },
-    { ...runFields, id: 'unrelated', channelId: 'inbox', input: 'Inbox prompt', depth: 0 },
+  const channel = { id: 'inbox', slug: 'inbox', name: 'Inbox' };
+  const agents = [
+    { id: 'main-personal-agent', name: 'Main', handle: 'main', enabled: true, harness: 'codex' },
+    { id: 'offline', name: 'Offline', handle: 'offline', enabled: false, harness: 'claude' },
   ];
-  let sent: Record<string, unknown> | undefined;
+  const messages = [
+    { id: 'root', authorType: 'user', authorName: 'You', content: 'Compare the sources', uiBlocks: [], createdAt: timestamp,
+      dispatchedAgents: [{ agentId: agents[0].id, handle: 'main', runId: 'original', status: 'received' }] },
+  ];
+  const run = { id: 'original', targetId: agents[0].id, status: 'running', input: messages[0].content };
+  let resolved = false;
+  let threadExists = false;
+  let stream: ReadableStreamDefaultController<Uint8Array> | undefined;
   const fetcher = vi.fn(async (path: string, options?: RequestInit) => {
-    if (path === '/api/channels' && options?.method === 'POST') {
-      const { name } = JSON.parse(String(options.body));
-      const channel = { id: 'project', slug: 'project', name, description: '' };
-      channels.push(channel);
-      return Response.json(channel, { status: 201 });
+    if (path === '/api/events') {
+      const connection = new ReadableStream<Uint8Array>({
+        start(controller) {
+          stream = controller;
+          options?.signal?.addEventListener('abort', () => controller.error(new DOMException('Aborted', 'AbortError')), { once: true });
+        },
+      });
+      return new Response(connection, { headers: { 'Content-Type': 'text/event-stream; charset=utf-8' } });
     }
-    if (path === '/api/channels') return Response.json(channels);
-    if (path === '/api/agents' && options?.method === 'POST') {
-      const { name, harness, sandboxId } = JSON.parse(String(options.body));
-      const agent = { id: 'scout', name, harness, sandboxId, enabled: true, adapter: 'boat' };
-      agents.push(agent);
-      return Response.json(agent, { status: 201 });
+    if (path === '/api/channels') return Response.json([channel]);
+    if (path === '/api/agents') return Response.json(agents);
+    if (path === '/api/channels/inbox/prefs') return Response.json({ muteLevel: 'all' });
+    if (path === '/api/channels/inbox/threads' && options?.method === 'POST') {
+      threadExists = true;
+      return Response.json({ ...messages[0], threadId: 'thread' }, { status: 201 });
     }
-    if (path === '/api/agents') return Response.json(agents, { headers: { 'X-Agent-Mode': 'boat' } });
-    if (path === '/api/runs' && options?.method === 'POST') {
-      sent = JSON.parse(String(options.body));
-      return Response.json({ id: 'run' }, { status: 202 });
+    if (path === '/api/channels/inbox/threads?status=all') return Response.json(threadExists ? [{
+      id: 'thread', rootMessageId: 'root', rootSnippet: messages[0].content, lastActivityAt: timestamp,
+      replyCount: messages.length - 1, activeRunCount: run.status === 'running' ? 1 : 0,
+      muteLevel: 'all', participantIds: [agents[0].id], unread: false, resolvedAt: resolved ? timestamp : undefined,
+    }] : []);
+    if (path === '/api/threads/thread/resolve' || path === '/api/threads/thread/reopen') {
+      resolved = path.endsWith('/resolve');
+      return Response.json({});
     }
-    if (path === '/api/runs') return Response.json(runs);
-    if (path === '/api/runs/child/events') return Response.json([
-      { id: 'child-event', seq: 1, kind: 'progress', payload: { message: 'Sources compared' }, createdAt: timestamp },
-    ]);
-    if (path === '/api/runs/parent/events') return Response.json([
-      { id: 'parent-event', seq: 1, kind: 'progress', payload: { message: 'Sources collected' }, createdAt: timestamp },
+    if (path === '/api/threads/thread/messages' && options?.method === 'POST') {
+      const { content } = JSON.parse(String(options.body));
+      messages.push({
+        ...messages[0], id: 'steer', content,
+        dispatchedAgents: [{ ...messages[0].dispatchedAgents[0], status: 'steered' }],
+      });
+      return Response.json({ id: 'steer' }, { status: 201 });
+    }
+    if (path.startsWith('/api/threads/thread/messages?')) {
+      const params = new URL(path, 'http://localhost').searchParams;
+      if (params.has('root')) return Response.json(messages.slice(0, 1));
+      const before = params.get('before');
+      const end = before ? messages.findIndex(message => message.id === before) : messages.length;
+      const limit = Number(params.get('limit'));
+      return Response.json(messages.slice(Math.max(0, end - limit), end));
+    }
+    if (path === '/api/runs?threadId=thread&active=1') return Response.json(run.status === 'running' ? [run] : []);
+    if (path === '/api/runs/original') return Response.json(run);
+    if (path === '/api/runs/original/events') return Response.json([
+      { id: 'trace', seq: 1, kind: 'progress', payload: { message: 'Boat checked both sources' }, createdAt: timestamp },
     ]);
     return Response.json([]);
   });
   vi.stubGlobal('fetch', fetcher);
-  // jsdom keeps native popovers hidden even after the UI SDK opens them.
+  return {
+    fetcher,
+    showThread() { threadExists = true; },
+    appendReplies(first: number, last: number) {
+      for (let index = first; index <= last; index++) {
+        messages.push({ ...messages[0], id: `reply-${index}`, content: `Reply ${index}`, dispatchedAgents: [] });
+      }
+      stream?.enqueue(new TextEncoder().encode(`id: test:${last}\nevent: message.created\ndata: {}\n\n`));
+    },
+    finish() {
+      const agentReply = {
+        ...messages[0], id: 'answer', authorType: 'agent', authorName: 'Main', runId: run.id,
+        content: '**Sources compared**', dispatchedAgents: [],
+      };
+      messages.push(agentReply);
+      run.status = 'completed';
+      stream?.enqueue(new TextEncoder().encode('id: test:1\nevent: message.created\ndata: {}\n\n'));
+    },
+  };
+}
+
+it('starts a thread using keyboard autocomplete, steers in place, and opens the exact live transcript', async () => {
+  const { fetcher, finish } = mockBoard();
   render(<><style>{'[popover][data-open] { display: block !important }'}</style><App /></>);
-
-  expect(await screen.findByRole('textbox', { name: 'Message Inbox' })).toHaveAttribute('rows', '1');
-  expect(within(screen.getByRole('banner')).getByText('Main ·', { selector: 'p' })).toHaveTextContent('Main · codex');
-  const tabs = screen.getByRole('navigation', { name: 'Workspace views' });
-  const tab = (name: string) => within(tabs).getByRole('button', { name });
-  expect(within(tabs).getAllByRole('button')).toHaveLength(3);
-  expect(tab('Chat')).toHaveAttribute('aria-current', 'page');
-  fireEvent.click(tab('Home'));
-  const home = screen.getByRole('navigation', { name: 'Workspace navigation' });
-  expect(tab('Home')).toHaveAttribute('aria-current', 'page');
-  expect(screen.getByRole('radiogroup', { name: 'Theme' })).toBeVisible();
-  expect(within(home).getByRole('heading', { name: 'Agents' })).toBeVisible();
-  fireEvent.click(within(home).getByRole('button', { name: 'New agent' }));
-  const form = within(screen.getByRole('form', { name: 'New agent' }));
-  const sandbox = form.getByRole('combobox', { name: 'Sandbox' });
-  expect(sandbox).toHaveTextContent('Create new Boat box');
-  expect(form.queryByRole('textbox', { name: 'Boat box ID' })).not.toBeInTheDocument();
-  fireEvent.keyDown(sandbox, { key: 'ArrowDown' });
-  fireEvent.click(await screen.findByRole('option', { name: 'Use existing box ID' }));
-  fireEvent.change(form.getByRole('textbox', { name: 'Boat box ID' }), { target: { value: 'bx_scout' } });
-  fireEvent.change(form.getByRole('textbox', { name: 'Agent name' }), { target: { value: 'Scout' } });
-  fireEvent.click(form.getByRole('button', { name: 'Create agent' }));
-  const scout = await within(home).findByRole('button', { name: 'Scout' });
-  expect(scout).toHaveAccessibleDescription('codex · bx_scout');
-  expect(scout).toHaveAttribute('aria-pressed', 'true');
-  const [, attachRequest] = fetcher.mock.calls.find(([path, options]) => path === '/api/agents' && options?.method === 'POST')!;
-  expect(JSON.parse(String(attachRequest?.body))).toEqual({
-    name: 'Scout', harness: 'codex', sandboxMode: 'existing', sandboxId: 'bx_scout',
-  });
-  expect(within(home).getByRole('button', { name: 'Inbox' })).toHaveAccessibleDescription('A place to start anything.');
-  expect(within(home).getByRole('button', { name: 'Offline' })).toBeDisabled();
-  fireEvent.click(within(home).getByRole('button', { name: 'Research' }));
-  await screen.findByRole('textbox', { name: 'Message Research' });
-
-  fireEvent.click(screen.getByRole('button', { name: 'Open runs' }));
-  expect(screen.getByRole('heading', { name: 'Research · Runs' })).toHaveFocus();
-  expect(tab('Runs')).toHaveAttribute('aria-current', 'page');
-  const panel = within(screen.getByRole('complementary', { name: 'Channel runs' }));
-  const selector = panel.getByRole('combobox', { name: 'Inspect run' });
-  expect(selector).toHaveTextContent('Compare findings');
-  expect(panel.getByText('completed')).toBeVisible();
-  expect(panel.getByText('Agent', { selector: 'dt' })).toBeVisible();
-  expect(panel.getByText('Writer')).toBeVisible();
-  expect(panel.getByText('claude')).toBeVisible();
-  expect(panel.getByText('1')).toBeVisible();
-  expect(panel.getByText('child', { selector: 'code' })).toBeVisible();
-  expect(panel.getByText('remote-conversation')).toBeVisible();
-  expect(await panel.findByText('Sources compared')).toBeVisible();
-
-  fireEvent.click(panel.getByRole('button', { name: 'Collect sources' }));
-  expect(selector).toHaveTextContent('Collect sources');
-  expect(await panel.findByText('Sources collected')).toBeVisible();
-  expect(panel.queryByText('Sources compared')).not.toBeInTheDocument();
-  fireEvent.click(panel.getByRole('button', { name: 'Compare findings' }));
-  expect(await panel.findByText('Sources compared')).toBeVisible();
-
-  fireEvent.keyDown(selector, { key: 'ArrowDown' });
-  const picker = await screen.findByRole('listbox');
-  expect(within(picker).getAllByRole('option')).toHaveLength(2);
-  fireEvent.click(within(picker).getByRole('option', { name: 'Collect sources' }));
-  await waitFor(() => expect(selector).toHaveTextContent('Collect sources'));
-
-  fireEvent.click(screen.getByRole('button', { name: 'Back to chat' }));
-  expect(screen.getByRole('textbox', { name: 'Message Research' })).toBeVisible();
-  fireEvent.click(tab('Runs'));
-  expect(screen.getByRole('heading', { name: 'Research · Runs' })).toBeVisible();
-  fireEvent.click(tab('Chat'));
-  expect(screen.getByRole('textbox', { name: 'Message Research' })).toBeVisible();
-  fireEvent.click(tab('Home'));
-  fireEvent.click(screen.getByRole('button', { name: 'New channel' }));
-  fireEvent.change(screen.getByRole('textbox', { name: 'Channel name' }), { target: { value: 'Project' } });
-  fireEvent.click(screen.getByRole('button', { name: 'Create channel' }));
-
-  const composer = await screen.findByRole('textbox', { name: 'Message Project' });
-  const [, createRequest] = fetcher.mock.calls.find(([path, options]) => path === '/api/channels' && options?.method === 'POST')!;
-  expect(JSON.parse(String(createRequest?.body))).toEqual({ name: 'Project' });
-  const options = screen.getByRole('button', { name: 'Composer options' });
-  fireEvent.click(options);
-  let sheet = await screen.findByRole('dialog', { name: 'Composer options' });
-  expect(sheet).toHaveAttribute('data-presentation', 'sheet');
-  expect(within(sheet).getByRole('heading', { name: 'Agent' })).toBeVisible();
-  expect(within(sheet).queryByRole('button', { name: /Offline/ })).not.toBeInTheDocument();
-  const writer = within(sheet).getByRole('button', { name: /Writer/ });
-  fireEvent.click(writer);
-  expect(writer).toHaveAttribute('aria-pressed', 'true');
-  fireEvent.click(within(sheet).getByRole('button', { name: 'New conversation' }));
-  fireEvent.click(within(sheet).getByRole('button', { name: 'Done' }));
-  await waitFor(() => expect(screen.queryByRole('dialog')).not.toBeInTheDocument());
-  expect(within(options).getByText('Writer · claude').closest('[data-slot="badge"]')).toBeVisible();
-  expect(within(options).getByText('New')).toBeVisible();
-  fireEvent.click(screen.getByRole('button', { name: 'Remove new conversation' }));
-  expect(options).toHaveFocus();
-  expect(within(options).queryByText('New')).not.toBeInTheDocument();
-  fireEvent.click(options);
-  sheet = await screen.findByRole('dialog', { name: 'Composer options' });
-  const fresh = within(sheet).getByRole('button', { name: 'New conversation' });
-  expect(fresh).toHaveAttribute('aria-pressed', 'false');
-  fireEvent.click(fresh);
-  fireEvent.click(within(sheet).getByRole('button', { name: 'Done' }));
-  await waitFor(() => expect(screen.queryByRole('dialog')).not.toBeInTheDocument());
-  fireEvent.input(composer, { target: { value: 'Draft a plan' } });
+  await screen.findByText('No open threads.');
+  const composer = screen.getByRole('textbox', { name: 'Start a new thread…' });
+  fireEvent.change(composer, { target: { value: 'Compare the sources @' } });
+  expect(screen.getByRole('button', { name: '@main codex' })).toBeVisible();
+  expect(screen.queryByRole('button', { name: '@offline claude' })).not.toBeInTheDocument();
   fireEvent.keyDown(composer, { key: 'Enter' });
-  expect(sent).toBeUndefined();
-  fireEvent.click(screen.getByRole('button', { name: 'Send prompt' }));
-  await waitFor(() => expect(sent).toMatchObject({
-    channelId: 'project', agentId: 'writer', input: 'Draft a plan', newConversation: true,
-  }));
-  await waitFor(() => expect(screen.queryByRole('button', { name: 'Remove new conversation' })).not.toBeInTheDocument());
+  expect(composer).toHaveValue('Compare the sources @main ');
+  fireEvent.click(screen.getByRole('button', { name: 'Start thread' }));
+  expect(await screen.findByText('Received by @main')).toBeVisible();
+  expect(screen.getByRole('button', { name: 'Stop @main' })).toBeVisible();
+  expect(fetcher.mock.calls).toContainEqual(['/api/channels/inbox/threads', expect.objectContaining({
+    method: 'POST', body: JSON.stringify({ content: 'Compare the sources @main' }),
+  })]);
+
+  fireEvent.change(screen.getByRole('textbox', { name: 'Reply to this thread…' }), { target: { value: '@main Include the appendix' } });
+  expect(screen.getByText('Steer @main')).toBeVisible();
+  fireEvent.click(screen.getByRole('button', { name: 'Reply' }));
+  expect(await screen.findByText('Steered @main')).toBeVisible();
+
+  await act(async () => finish());
+  expect(await screen.findByText('Sources compared')).toBeVisible();
+  expect(screen.queryByText('Boat checked both sources')).not.toBeInTheDocument();
+  const transcript = screen.getByRole('button', { name: 'Transcript' });
+  fireEvent.click(transcript);
+  const drawer = await screen.findByRole('dialog', { name: 'Run transcript' });
+  expect(await within(drawer).findByText('Boat checked both sources')).toBeVisible();
+  expect(fetcher.mock.calls.some(([path]) => path === '/api/runs/original/events')).toBe(true);
+  fireEvent.click(within(drawer).getByRole('button', { name: 'Close transcript' }));
+  await waitFor(() => expect(screen.queryByRole('dialog', { name: 'Run transcript' })).not.toBeInTheDocument());
+  await waitFor(() => expect(transcript).toHaveFocus());
 });
 
-it('groups adjacent messages within five minutes and separates dates and active runs', async () => {
-  const today = new Date();
-  today.setHours(0, 1, 0, 0);
-  const yesterday = new Date(today);
-  yesterday.setDate(yesterday.getDate() - 1);
-  const older = new Date(today);
-  older.setDate(older.getDate() - 2);
-
-  const markdown = '| Topic | Details |\n| --- | --- |\n| Notes | Collected |';
-  function message(content: string, date: Date, minutes = 0, runId = '', authorType = 'user') {
-    return { id: content, authorType, authorName: 'Alex', runId, content, uiBlocks: [],
-      createdAt: new Date(date.getTime() + minutes * 60_000).toISOString() };
-  }
-  vi.stubGlobal('fetch', vi.fn(async (path: string) => {
-    if (path === '/api/channels') return Response.json([
-      { id: 'inbox', name: 'Inbox', slug: 'inbox' },
-    ]);
-    if (path === '/api/runs') return Response.json([{ id: 'live', channelId: 'inbox', status: 'running', input: 'With run' }]);
-    if (path === '/api/runs/live/events') return Response.json([]);
-    if (path.startsWith('/api/runs/live/events?')) return new Response('event: run-end\n\n');
-    if (path === '/api/channels/inbox/messages') return Response.json([
-      message('Older', older), message('Just before midnight', yesterday, 23 * 60 + 58), message('First today', today),
-      message('Grouped', today, 5), message('Gap', today, 11),
-      message('With run', today, 12, 'live'), message('After run', today, 13), message(markdown, today, 14, '', 'agent'),
-    ]);
-    return Response.json([]);
+it('switches between a channel, its thread, and the resolved filter on mobile', async () => {
+  vi.stubGlobal('matchMedia', (media: string) => ({
+    media, matches: media === '(width < 768px)', addEventListener: vi.fn(), removeEventListener: vi.fn(),
   }));
+  mockBoard().showThread();
   render(<App />);
+  const list = await screen.findByRole('list', { name: 'Channel threads' });
+  fireEvent.click(await within(list).findByRole('button', { name: /Compare the sources/ }));
+  expect(await screen.findByRole('list', { name: 'Thread messages' })).toBeVisible();
+  expect(list).not.toBeVisible();
+  fireEvent.click(screen.getByRole('button', { name: 'Resolve' }));
+  expect(await screen.findByRole('button', { name: 'Reopen' })).toBeVisible();
+  fireEvent.click(screen.getByRole('button', { name: 'Back to threads' }));
+  expect(screen.getByText('No open threads.')).toBeVisible();
+  fireEvent.click(screen.getByRole('radio', { name: 'Resolved' }));
+  expect(within(list).getByRole('button', { name: /Compare the sources/ })).toBeVisible();
+  fireEvent.click(screen.getByRole('button', { name: 'Back to channels' }));
+  expect(screen.getByRole('navigation', { name: 'Workspace navigation' })).toBeVisible();
+  expect(list).not.toBeVisible();
+  fireEvent.click(screen.getByRole('button', { name: 'Inbox' }));
+  expect(list).toBeVisible();
+});
 
-  const thread = await screen.findByRole('region', { name: 'Channel thread' });
-  const days = within(thread).getAllByRole('heading', { level: 2 });
-  expect(days.map(day => day.textContent)).toEqual([
-    new Intl.DateTimeFormat(undefined, { month: 'short', day: 'numeric' }).format(older), 'Yesterday', 'Today',
-  ]);
-  const articles = within(thread).getAllByRole('article');
-  expect(articles).toHaveLength(8);
-  expect(articles.map(article => article.getAttribute('data-grouped'))).toEqual([
-    'false', 'false', 'false', 'true', 'false', 'false', 'false', 'false',
-  ]);
-  expect(within(articles[3]).queryByText('Alex')).not.toBeInTheDocument();
-  expect(articles[3]).toHaveAccessibleName(/^Alex,/);
-  expect(within(articles[5]).getByRole('button', { name: 'Steer' })).toBeVisible();
-  expect(within(articles[7]).getByRole('table').parentElement).toHaveClass('markdown-table');
+it('merges a live refresh across multiple pages and keeps the oldest loaded reply cursor', async () => {
+  const { fetcher, showThread, appendReplies } = mockBoard();
+  showThread();
+  appendReplies(1, 125);
+  render(<App />);
+  const threads = await screen.findByRole('list', { name: 'Channel threads' });
+  fireEvent.click(await within(threads).findByRole('button', { name: /Compare the sources/ }));
+  const messages = await screen.findByRole('list', { name: 'Thread messages' });
+  await within(messages).findByText('Reply 125');
+  expect(within(messages).queryByText('Reply 75')).not.toBeInTheDocument();
+
+  fireEvent.click(screen.getByRole('button', { name: 'Load earlier replies' }));
+  await within(messages).findByText('Reply 26');
+  await act(async () => appendReplies(126, 180));
+  await within(messages).findByText('Reply 180');
+  const contents = () => within(messages).getAllByRole('listitem').map(item => item.querySelector('.markdown')?.textContent);
+  const repliesFrom = (start: number) => Array.from({ length: 181 - start }, (_, offset) => `Reply ${start + offset}`);
+  expect(contents()).toEqual(['Compare the sources', ...repliesFrom(26)]);
+  expect(fetcher.mock.calls.some(([path]) => path.endsWith('before=reply-131'))).toBe(true);
+
+  fireEvent.click(screen.getByRole('button', { name: 'Load earlier replies' }));
+  await within(messages).findByText('Reply 1');
+  expect(fetcher.mock.calls.some(([path]) => path.endsWith('before=reply-26'))).toBe(true);
+  expect(contents()).toEqual(['Compare the sources', ...repliesFrom(1)]);
 });

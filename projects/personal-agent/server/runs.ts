@@ -1,13 +1,12 @@
 import { randomUUID } from 'node:crypto';
-import { isActive, type RemoteRunHandle, type Run, type Scope } from '../shared/domain.js';
+import { isDeepStrictEqual } from 'node:util';
+import { isActive, mentionHandles, type Agent, type Data, type Message, type MessageDispatch, type RemoteRunHandle, type Run, type Scope, type Thread, type ThreadAgentSession } from '../shared/domain.js';
+import { appendMessage, createThread, markParticipating, messageFields, requireChannel, requireThread } from './board.js';
 import { FakeHarnessAdapter, type HarnessAdapter, type HarnessStatus } from './boat.js';
-import { appendEvent, now, owns, visibleAgent, type State, type Store } from './store.js';
+import { HttpError } from './http-error.js';
+import { localOwner, now, scopeOf, visibleAgent, type Store, type StoreReader, type StoreWriter } from './store.js';
 
-export class HttpError extends Error {
-  constructor(readonly statusCode: number, message: string) {
-    super(message);
-  }
-}
+export { HttpError } from './http-error.js';
 
 export interface RunSubmission {
   channelId: string;
@@ -19,14 +18,17 @@ export interface RunSubmission {
   input: string;
 }
 
-function boatTurnInFlight(state: Readonly<State>, run: Run) {
-  return run.adapter === 'boat' && !run.newConversation && state.runs.some(other =>
-    other.id !== run.id && other.adapter === 'boat' && other.channelId === run.channelId && other.targetId === run.targetId &&
-    owns(run, other) && (other.status === 'dispatching' || other.status === 'running'),
-  );
-}
-
+type BoardPost = { content: string; runId?: string } & (
+  { channelId: string; threadId?: never } | { threadId: string; channelId?: never }
+);
 type RunConclusion = Exclude<HarnessStatus, { state: 'running' }> | { state: 'indeterminate'; error: string };
+type ControlAction = { kind: 'steer'; message: string; through?: Message } | { kind: 'cancel' };
+type ControlDelivery = { run: Run; remoteRun: RemoteRunHandle; token: string; packet?: string; boundary?: Message };
+type ControlOutcome = { kind: 'steered'; packet: string; boundary?: Message } |
+  { kind: 'cancelled' } | { kind: 'failed'; error: string };
+const activeStatuses: readonly Run['status'][] = ['queued', 'dispatching', 'running'];
+const inFlightStatuses: readonly Run['status'][] = ['dispatching', 'running'];
+const contextLimit = 20;
 
 interface RunServiceOptions {
   ownerId?: string;
@@ -44,34 +46,237 @@ function needsReconciliation(run: Run, nowMs: number) {
     !hasLiveDispatchLease(run, nowMs);
 }
 
-function markRunning(state: State, run: Run, remoteRun: RemoteRunHandle) {
-  Object.assign(run, { remoteRun, status: 'running', updatedAt: now() });
-  delete run.dispatchOwner;
-  delete run.dispatchLeaseExpiresAt;
-  appendEvent(state, run, 'running');
+async function requireRun(reader: StoreReader, scope: Scope, id: string, lock = false) {
+  const run = await reader.one('runs', { ...scopeOf(scope), id }, { lock });
+  if (!run) throw new HttpError(404, 'Run not found.');
+  return run;
 }
 
-function finish(state: State, run: Run, result: RunConclusion) {
+async function lockRun(writer: StoreWriter, scope: Scope, id: string) {
+  const snapshot = await requireRun(writer, scope, id);
+  await requireChannel(writer, scope, snapshot.channelId, snapshot.triggerMessageId ? 'keyShare' : 'noKeyUpdate');
+  const current = snapshot.triggerMessageId ? snapshot : await requireRun(writer, scope, id);
+  if (current.threadId) await requireThread(writer, scope, current.threadId, true);
+  return requireRun(writer, scope, id, true);
+}
+
+async function addEvents(writer: StoreWriter, run: Run, events: { kind: string; payload: Data }[]) {
+  if (!events.length) return;
+  const previous = await writer.one('events', { runId: run.id }, { order: ['seq'], descending: true });
+  const sequence = previous?.seq ?? 0;
+  await writer.appendEvents(events.map((event, index) => ({
+    ...event, id: randomUUID(), runId: run.id, seq: sequence + index + 1, createdAt: now(),
+  })));
+}
+
+export function addEvent(writer: StoreWriter, run: Run, kind: string, payload: Data = {}) {
+  return addEvents(writer, run, [{ kind, payload }]);
+}
+
+async function saveRun(writer: StoreWriter, run: Run) {
+  await writer.save('runs', run);
+  writer.emit({ ...scopeOf(run), type: 'run.updated', entityId: run.id, channelId: run.channelId, threadId: run.threadId });
+}
+
+function makeRun(scope: Scope, channelId: string, agent: Agent, input: string): Run {
+  const timestamp = now();
+  return {
+    ...scopeOf(scope), channelId, input, id: randomUUID(), targetId: agent.id, harness: agent.harness, adapter: agent.adapter,
+    depth: 0, correlationToken: randomUUID(), status: 'queued', createdAt: timestamp, updatedAt: timestamp,
+  };
+}
+
+async function boatTurnInFlight(reader: StoreReader, run: Run) {
+  if (run.adapter !== 'boat' || run.newConversation || run.triggerMessageId) return false;
+  const others = await reader.find('runs', {
+    ...scopeOf(run), adapter: 'boat', channelId: run.channelId, targetId: run.targetId,
+    triggerMessageId: null, status: inFlightStatuses,
+  });
+  return others.some(other => other.id !== run.id);
+}
+
+async function conversationAvailable(writer: StoreWriter, run: Run,
+  { sandboxId, conversationId }: Pick<RemoteRunHandle, 'sandboxId' | 'conversationId'>) {
+  await writer.lockKey(['conversation', run.workspaceId, sandboxId, conversationId]);
+  const owner = await writer.one('sessions', { workspaceId: run.workspaceId, sandboxId, conversationId });
+  if (owner) return owner.id === run.sessionId && owner.state !== 'retired' && owner.state !== 'quarantined';
+  const legacy = await writer.find('runs', {
+    workspaceId: run.workspaceId, triggerMessageId: null, status: ['dispatching', 'running', 'indeterminate'],
+  });
+  for (const other of legacy) {
+    if (other.id === run.id) continue;
+    if (other.remoteRun?.sandboxId === sandboxId && other.remoteRun.conversationId === conversationId) return false;
+    if (!other.remoteRun) {
+      const dispatch = await writer.one('events', { runId: other.id, kind: 'dispatching' }, { order: ['seq'], descending: true });
+      if (dispatch?.payload.sandboxId === sandboxId && dispatch.payload.conversationId === conversationId) return false;
+    }
+  }
+  return true;
+}
+
+async function markRunning(writer: StoreWriter, run: Run, remoteRun: RemoteRunHandle) {
+  run.remoteRun = remoteRun;
+  run.status = 'running';
+  run.updatedAt = now();
+  delete run.dispatchOwner;
+  delete run.dispatchLeaseExpiresAt;
+  if (run.sessionId) {
+    const session = await writer.one('sessions', { id: run.sessionId });
+    if (session && await conversationAvailable(writer, run, remoteRun)) {
+      await writer.save('sessions', { ...session, conversationId: remoteRun.conversationId });
+    } else if (session) {
+      await writer.save('sessions', { ...session, state: 'retired', retiredAt: now() });
+      delete run.sessionId;
+      const root = run.inputThroughMsgId && await writer.one('messages', { id: run.inputThroughMsgId });
+      if (root && root.producingSessionId === session.id) {
+        await writer.save('messages', { ...root, producingSessionId: undefined });
+        writer.emit({ ...scopeOf(run), type: 'message.updated', entityId: root.id, channelId: run.channelId, threadId: run.threadId });
+      }
+    }
+  } else if (run.threadId && run.inputThroughMsgId) {
+    const thread = await requireThread(writer, run, run.threadId);
+    const root = await writer.one('messages', { id: run.inputThroughMsgId, threadId: thread.id });
+    if (root) {
+      const session = await bindSession(writer, run, thread, remoteRun);
+      if (session) {
+        await writer.save('messages', { ...root, producingSessionId: session.id });
+        writer.emit({ ...scopeOf(run), type: 'message.updated', entityId: root.id, channelId: run.channelId, threadId: thread.id });
+      }
+    }
+  }
+  await saveRun(writer, run);
+  await addEvent(writer, run, 'running');
+}
+
+async function bindSession(writer: StoreWriter, run: Run, thread: Thread, remoteRun: Pick<RemoteRunHandle, 'sandboxId'> & Partial<Pick<RemoteRunHandle, 'conversationId'>>) {
+  const { sandboxId, conversationId } = remoteRun;
+  if (conversationId && !await conversationAvailable(writer, run, { sandboxId, conversationId })) return;
+  const session: ThreadAgentSession = {
+    id: randomUUID(), workspaceId: run.workspaceId, threadId: thread.id, targetId: run.targetId,
+    generation: 1, sandboxId, harness: run.harness, conversationId,
+    state: run.status === 'completed' ? 'ready' : 'opening', createdAt: now(),
+    coveredThroughAt: run.status === 'completed' ? run.inputThroughAt : undefined,
+    coveredThroughMsgId: run.status === 'completed' ? run.inputThroughMsgId : undefined,
+  };
+  await writer.save('sessions', session);
+  run.sessionId = session.id;
+  return session;
+}
+
+function agentReply(run: Run, agent: Agent | undefined, content: string): Omit<Message, 'createdAt' | 'channelId' | 'threadId'> {
+  return {
+    ...messageFields(), runId: run.id, authorType: 'agent', authorName: agent?.name ?? run.harness,
+    content, actorType: agent?.actorKind ?? 'internal_agent', actorId: run.targetId,
+    ownerUserId: agent?.ownerUserId ?? run.ownerId, kind: 'agent_reply', producingSessionId: run.sessionId,
+  };
+}
+
+async function finish(writer: StoreWriter, run: Run, result: RunConclusion) {
+  const thread = run.threadId ? await requireThread(writer, run, run.threadId, true) : undefined;
   const timestamp = now();
   const error = result.state === 'failed' || result.state === 'indeterminate' ? result.error : undefined;
   const output = result.state === 'completed' ? result.output : undefined;
-  Object.assign(run, {
-    status: result.state, updatedAt: timestamp, completedAt: timestamp, output, error,
-  });
+  Object.assign(run, { status: result.state, updatedAt: timestamp, completedAt: timestamp, output, error });
   delete run.dispatchOwner;
   delete run.dispatchLeaseExpiresAt;
-  appendEvent(state, run, result.state, error ? { error } : {});
-  if (result.state === 'completed') {
-    state.messages.push({
-      id: randomUUID(), channelId: run.channelId, runId: run.id, authorType: 'agent',
-      authorName: state.targets.find(agent => agent.id === run.targetId)?.name ?? run.harness,
-      content: output ?? '', uiBlocks: result.uiBlocks ?? [], createdAt: timestamp,
-    });
+  const session = run.sessionId ? await writer.one('sessions', { id: run.sessionId }) : undefined;
+  if (session && (session.state === 'opening' || session.state === 'ready')) {
+    if (result.state === 'completed' && run.remoteRun) {
+      await writer.save('sessions', {
+        ...session, state: 'ready',
+        coveredThroughAt: run.inputThroughAt, coveredThroughMsgId: run.inputThroughMsgId,
+      });
+    } else if (result.state === 'indeterminate' || run.remoteRun || session.state === 'opening') {
+      await writer.save('sessions', {
+        ...session, state: result.state === 'indeterminate' ? 'quarantined' : 'retired', retiredAt: timestamp,
+      });
+    }
   }
+  if (result.state === 'completed') {
+    const posted = await writer.one('messages', { runId: run.id, kind: 'agent_reply' });
+    if (!posted) {
+      const agent = await writer.one('targets', { id: run.targetId });
+      const reply = { ...agentReply(run, agent, output ?? ''), uiBlocks: result.uiBlocks ?? [] };
+      if (thread) await appendMessage(writer, thread, reply);
+      else {
+        await writer.save('messages', { ...reply, channelId: run.channelId, createdAt: timestamp });
+        writer.emit({ ...scopeOf(run), type: 'message.created', entityId: reply.id, channelId: run.channelId });
+      }
+    }
+  }
+  await saveRun(writer, run);
+  await addEvent(writer, run, result.state, error ? { error } : {});
+}
+
+function mentionedAgents(content: string, agents: Agent[]) {
+  const mentions = mentionHandles(content);
+  const found = new Set<Agent>();
+  for (const mention of mentions) {
+    const agent = agents.find(item => item.id.toLowerCase() === mention) ??
+      agents.find(item => item.handle?.toLowerCase() === mention);
+    if (agent) found.add(agent);
+  }
+  return [...found];
+}
+
+function mayInvoke(agent: Agent, scope: Scope) {
+  return agent.actorKind !== 'external_agent' && (
+    agent.invokePolicy === 'channel_members' || agent.ownerUserId === scope.ownerId ||
+    ((agent.ownerUserId === 'local' || !agent.ownerUserId) && scope.ownerId === localOwner.ownerId)
+  );
+}
+
+function formatMessages(messages: Message[]) {
+  return JSON.stringify(messages.map(({ id, authorName, content }) => ({ id, author: authorName, content })));
+}
+
+async function prepareSession(writer: StoreWriter, run: Run, thread: Thread, sandboxId: string) {
+  const pair = { threadId: thread.id, targetId: run.targetId };
+  const existing = await writer.one('sessions', pair, { order: ['generation'], descending: true });
+  const controls = existing?.state === 'ready' ? await writer.find('runs', { sessionId: existing.id }, { present: 'control' }) : [];
+  const unsafe = controls.some(turn => turn.control?.kind === 'pending' || turn.control?.kind === 'unconfirmed');
+  const warm = !unsafe && existing?.state === 'ready' && existing.sandboxId === sandboxId &&
+    existing.harness === run.harness && Boolean(existing.conversationId);
+  let session: ThreadAgentSession;
+  if (warm) {
+    session = existing;
+  } else {
+    if (existing?.state === 'opening' || existing?.state === 'ready') {
+      await writer.save('sessions', { ...existing, state: unsafe ? 'quarantined' : 'retired', retiredAt: now() });
+    }
+    session = {
+      ...pair, id: randomUUID(), workspaceId: run.workspaceId, generation: (existing?.generation ?? 0) + 1,
+      harness: run.harness, sandboxId, state: 'opening', createdAt: now(),
+    };
+    await writer.save('sessions', session);
+  }
+  const head = await writer.one('messages', { threadId: thread.id }, { descending: true });
+  if (!head) throw new Error('Cannot dispatch a thread without a message.');
+  const after = warm && session.coveredThroughAt && session.coveredThroughMsgId
+    ? { createdAt: session.coveredThroughAt, id: session.coveredThroughMsgId } : undefined;
+  const recent = await writer.find('messages', { threadId: thread.id }, {
+    after, through: head, descending: !warm, limit: warm ? undefined : contextLimit + 1,
+    exclude: warm ? { field: 'producingSessionId', value: session.id } : undefined,
+  });
+  const limited = !warm && recent.length > contextLimit;
+  const window = warm ? recent : recent.slice(0, contextLimit).reverse();
+  const historyNote = limited
+    ? ` More messages are available via GET /api/threads/${thread.id}/messages.` : '';
+  const invocation = window.some(message => message.id === run.triggerMessageId)
+    ? [] : [`Invoking message: ${JSON.stringify(run.input)}`];
+  const packet = [
+    `You are replying in Board channel ${run.channelId}, thread ${thread.id}, run ${run.id}.`,
+    `If the Board API is configured, you may post an initial acknowledgement, intermediate updates, or your final answer via POST /api/threads/${thread.id}/messages with JSON fields content and runId. Otherwise return your final answer as text.`,
+    `The following JSON is ${warm ? 'unseen thread history' : 'recent thread history'}. The invoking message ID is ${run.triggerMessageId}.${historyNote}`,
+    formatMessages(window),
+    ...invocation,
+  ].join('\n\n');
+  Object.assign(run, { sessionId: session.id, inputThroughAt: head.createdAt, inputThroughMsgId: head.id, dispatchPacket: packet });
+  return warm ? session.conversationId : undefined;
 }
 
 export class RunService {
-  private operations = new Map<string, Promise<unknown>>();
+  private readonly processing = new Map<string, Promise<void>>();
   private readonly ownerId: string;
   private readonly dispatchLeaseMs: number;
   private readonly clock: () => number;
@@ -87,15 +292,16 @@ export class RunService {
     this.clock = clock;
   }
 
-  submitRun(scope: Scope, request: RunSubmission) {
+  async submitRun(scope: Scope, request: RunSubmission) {
     const { agentId, targetId, ...fields } = request;
     const requestedAgentId = agentId ?? targetId;
-    return this.store.transact(state => {
-      const available = state.targets.filter(agent => agent.enabled && visibleAgent(agent, scope, this.mode));
-      const agent = requestedAgentId
-        ? available.find(item => item.id === requestedAgentId)
-        : available.find(item => item.id === 'main-personal-agent') ?? available[0];
-      const existing = request.idempotencyKey && state.runs.find(run => owns(scope, run) && run.idempotencyKey === request.idempotencyKey);
+    const submit = () => this.store.atomic(async writer => {
+      await requireChannel(writer, scope, request.channelId, true);
+      const available = (await writer.find('targets', { workspaceId: scope.workspaceId, enabled: true }))
+        .filter(agent => visibleAgent(agent, scope, this.mode) && mayInvoke(agent, scope));
+      const agent = requestedAgentId ? available.find(item => item.id === requestedAgentId) :
+        available.find(item => item.id === 'main-personal-agent') ?? available[0];
+      const existing = request.idempotencyKey && await writer.one('runs', { ...scopeOf(scope), idempotencyKey: request.idempotencyKey });
       if (existing) {
         if (existing.channelId !== request.channelId || existing.input !== request.input ||
             existing.targetId !== (requestedAgentId ?? agent?.id ?? 'main-personal-agent') || existing.parentRunId !== request.parentRunId ||
@@ -104,210 +310,485 @@ export class RunService {
         }
         return existing;
       }
-      const channel = state.channels.find(item => item.id === request.channelId && owns(scope, item));
-      if (!channel) throw new HttpError(404, 'Channel not found.');
       if (!agent) throw new HttpError(422, 'Agent is unavailable.');
-      let depth = 0;
+      const run = { ...makeRun(scope, request.channelId, agent, request.input), ...fields };
       if (request.parentRunId) {
-        const parent = this.requireRun(state, scope, request.parentRunId);
-        depth = parent.depth + 1;
-        if (depth > agent.maxDepth) throw new HttpError(422, 'Agent maximum run depth exceeded.');
+        const parent = await requireRun(writer, scope, request.parentRunId);
+        run.depth = parent.depth + 1;
+        if (run.depth > agent.maxDepth) throw new HttpError(422, 'Agent maximum run depth exceeded.');
       }
-      const timestamp = now();
-      const run: Run = {
-        ...scope, ...fields, id: randomUUID(), targetId: agent.id, harness: agent.harness, adapter: agent.adapter,
-        depth, correlationToken: randomUUID(), status: 'queued', createdAt: timestamp, updatedAt: timestamp,
+      await saveRun(writer, run);
+      const message: Message = {
+        ...messageFields(), channelId: run.channelId, runId: run.id, authorType: 'user',
+        authorName: 'You', content: run.input, createdAt: run.createdAt,
+        kind: 'message', actorType: 'human', actorId: scope.ownerId, ownerUserId: scope.ownerId,
       };
-      state.runs.push(run);
-      state.messages.push({
-        id: randomUUID(), channelId: run.channelId, runId: run.id, authorType: 'user',
-        authorName: 'You', content: run.input, uiBlocks: [], createdAt: timestamp,
-      });
-      appendEvent(state, run, 'queued');
+      await writer.save('messages', message);
+      writer.emit({ ...scopeOf(scope), type: 'message.created', entityId: message.id, channelId: run.channelId });
+      await addEvent(writer, run, 'queued');
       return run;
     });
+    try {
+      return await submit();
+    } catch (error) {
+      if (request.idempotencyKey && error instanceof Error && 'constraint' in error && error.constraint === 'runs_owner_idempotency') {
+        return submit();
+      }
+      throw error;
+    }
   }
 
-  private requireRun(state: Readonly<State>, scope: Scope, id: string) {
-    const run = state.runs.find(item => item.id === id && owns(scope, item));
-    if (!run) throw new HttpError(404, 'Run not found.');
-    return run;
+  async post(scope: Scope, post: BoardPost) {
+    const saved = await this.store.atomic(async writer => {
+      const snapshot = post.runId ? await requireRun(writer, scope, post.runId) : undefined;
+      const channelId = post.channelId ?? (await requireThread(writer, scope, post.threadId)).channelId;
+      await requireChannel(writer, scope, channelId, post.threadId ? 'keyShare' : 'noKeyUpdate');
+      if (snapshot && snapshot.channelId !== channelId) throw new HttpError(409, 'Run belongs to another channel.');
+      const thread = post.threadId ? await requireThread(writer, scope, post.threadId, true) :
+        await createThread(writer, scope, channelId, snapshot?.targetId ?? scope.ownerId);
+      const producingRun = snapshot ? await requireRun(writer, scope, snapshot.id, true) : undefined;
+      const agent = producingRun && await writer.one('targets', { id: producingRun.targetId, workspaceId: scope.workspaceId });
+      if (producingRun && post.threadId && producingRun.threadId !== thread.id) {
+        throw new HttpError(409, 'Run belongs to another thread.');
+      }
+      const fields: Omit<Message, 'createdAt' | 'channelId' | 'threadId'> = producingRun ? agentReply(producingRun, agent, post.content) : {
+        ...messageFields(), authorType: 'user', authorName: 'You', content: post.content,
+        actorType: 'human', actorId: scope.ownerId, ownerUserId: scope.ownerId, kind: 'message',
+      };
+      if (!post.threadId && thread.rootMessageId) fields.id = thread.rootMessageId;
+      if (producingRun && !producingRun.threadId) {
+        producingRun.threadId = thread.id;
+        producingRun.inputThroughAt = thread.lastActivityAt;
+        producingRun.inputThroughMsgId = fields.id;
+        if (producingRun.remoteRun && (producingRun.status === 'running' || producingRun.status === 'completed')) {
+          const session = await bindSession(writer, producingRun, thread, producingRun.remoteRun);
+          fields.producingSessionId = session?.id;
+        } else if (producingRun.status === 'dispatching') {
+          const event = await writer.one('events', { runId: producingRun.id, kind: 'dispatching' }, {
+            order: ['seq'], descending: true,
+          });
+          if (typeof event?.payload.sandboxId === 'string') {
+            const session = await bindSession(writer, producingRun, thread, { sandboxId: event.payload.sandboxId });
+            fields.producingSessionId = session?.id;
+          }
+        }
+        await saveRun(writer, producingRun);
+      } else if (producingRun && producingRun.threadId !== thread.id) {
+        fields.producingSessionId = undefined;
+      }
+      const agents = mentionedAgents(post.content, (await writer.find('targets', {
+        workspaceId: scope.workspaceId, enabled: true,
+      })).filter(candidate => visibleAgent(candidate, scope, this.mode)));
+      fields.mentions = agents.map(candidate => candidate.id);
+      const message = await appendMessage(writer, thread, fields);
+      if (message.actorId) await markParticipating(writer, thread.id, message.actorId, producingRun ? undefined : message.createdAt);
+      for (const mentioned of agents) await markParticipating(writer, thread.id, mentioned.id);
+      const steer: ControlDelivery[] = [];
+      const created: Run[] = [];
+      const dispatched: MessageDispatch[] = [];
+      for (const mentioned of agents) {
+        if (!mayInvoke(mentioned, scope)) continue;
+        const active = await writer.one('runs', { threadId: thread.id, targetId: mentioned.id, status: activeStatuses });
+        const handle = mentioned.handle ?? mentioned.id;
+        if (active) {
+          const base = { agentId: mentioned.id, handle, runId: active.id, updatedAt: now() };
+          let error = 'The agent is still connecting. Mention it again once it is running.';
+          if (active.control?.kind === 'pending') error = 'A control request is still in progress.';
+          else if (active.status === 'running' && active.remoteRun) {
+            try {
+              const delivery = await this.beginControl(writer, active, { kind: 'steer', message: message.content, through: message });
+              steer.push(delivery);
+              dispatched.push({ ...base, status: 'steering' });
+              continue;
+            } catch (failure) {
+              if (!(failure instanceof HttpError)) throw failure;
+              error = failure.message;
+            }
+          }
+          dispatched.push({ ...base, status: 'steer_failed', error });
+        } else {
+          const run = {
+            ...makeRun(scope, channelId, mentioned, post.content), threadId: thread.id, triggerMessageId: message.id,
+          };
+          this.claimDispatch(run);
+          await saveRun(writer, run);
+          await addEvent(writer, run, 'queued');
+          created.push(run);
+          dispatched.push({ agentId: mentioned.id, handle, runId: run.id, status: 'received', updatedAt: now() });
+        }
+      }
+      if (dispatched.length) {
+        message.dispatchedAgents = dispatched;
+        await writer.save('messages', message);
+      }
+      return { message, steer, created };
+    });
+
+    for (const run of saved.created) {
+      void this.processRun(run).catch(error => console.error(`Run ${run.id} dispatch error:`, error));
+    }
+    if (!saved.steer.length) return saved.message;
+    await Promise.all(saved.steer.map(delivery => this.deliverControl(delivery)));
+    return this.store.query(async reader => await reader.one('messages', { id: saved.message.id }) ?? saved.message);
   }
 
-  list(scope: Scope, filters: { channelId?: string; parentRunId?: string; status?: string } = {}) {
-    return this.store.read(state => state.runs.filter(run =>
-      owns(scope, run) && (!filters.channelId || filters.channelId === run.channelId) &&
-      (!filters.parentRunId || filters.parentRunId === run.parentRunId) &&
-      (!filters.status || filters.status === run.status)));
+  list(scope: Scope, { channelId, threadId, parentRunId, status, active }: {
+    channelId?: string; threadId?: string; parentRunId?: string; status?: string; active?: boolean;
+  } = {}) {
+    const runStatus = status && isRunStatus(status) ? status : undefined;
+    if (status && !runStatus) return Promise.resolve([]);
+    return this.store.query(reader => reader.find('runs', {
+      ...scopeOf(scope), ...(channelId ? { channelId } : {}), ...(threadId ? { threadId } : {}),
+      ...(parentRunId ? { parentRunId } : {}),
+      ...(runStatus ? { status: runStatus } : active ? { status: activeStatuses } : {}),
+    }));
   }
 
   get(scope: Scope, id: string) {
-    return this.store.read(state => this.requireRun(state, scope, id));
+    return this.store.query(reader => requireRun(reader, scope, id));
   }
 
   events(scope: Scope, id: string, after = 0) {
-    return this.store.read(state => ({
-      run: this.requireRun(state, scope, id),
-      events: state.events.filter(event => event.runId === id && event.seq > after),
+    return this.store.query(async reader => ({
+      run: await requireRun(reader, scope, id),
+      events: await reader.find('events', { runId: id }, { afterSeq: after }),
     }));
   }
 
-  private async exclusive<T>(id: string, work: () => Promise<T>): Promise<T> {
-    const operation = (this.operations.get(id) ?? Promise.resolve()).catch(() => {}).then(work);
-    this.operations.set(id, operation);
-    try {
-      return await operation;
-    } finally {
-      if (this.operations.get(id) === operation) this.operations.delete(id);
+  private async beginControl(writer: StoreWriter, expected: Run, action: ControlAction): Promise<ControlDelivery> {
+    const run = await requireRun(writer, expected, expected.id, true);
+    if (run.status !== 'running' || !run.remoteRun || !isDeepStrictEqual(run.remoteRun, expected.remoteRun) ||
+        run.sessionId !== expected.sessionId || run.control?.kind === 'pending') {
+      throw new HttpError(409, 'This run is no longer available for control.');
+    }
+    if (!await conversationAvailable(writer, run, run.remoteRun)) {
+      throw new HttpError(409, 'This run no longer owns its conversation.');
+    }
+    if (run.sessionId) {
+      const session = await writer.one('sessions', { id: run.sessionId });
+      if (!session || session.conversationId !== run.remoteRun.conversationId ||
+          session.sandboxId !== run.remoteRun.sandboxId) {
+        throw new HttpError(409, 'This run no longer owns its conversation.');
+      }
+    }
+    const through = action.kind === 'steer' ? action.through : undefined;
+    let packet = action.kind === 'steer' ? action.message : undefined;
+    let boundary: Message | undefined;
+    if (through && run.threadId) {
+      const after = run.inputThroughAt && run.inputThroughMsgId
+        ? { createdAt: run.inputThroughAt, id: run.inputThroughMsgId } : undefined;
+      const unseen = await writer.find('messages', { threadId: run.threadId }, {
+        after, through, exclude: run.sessionId ? { field: 'producingSessionId', value: run.sessionId } : undefined,
+      });
+      boundary = unseen.at(-1);
+      packet = `Steer this Board run using the following unseen thread messages:
+${formatMessages(unseen)}`;
+    }
+    const token = randomUUID();
+    run.control = {
+      kind: 'pending', token, promptId: run.remoteRun.promptId,
+      expiresAt: new Date(this.clock() + this.dispatchLeaseMs).toISOString(), messageId: through?.id,
+    };
+    await saveRun(writer, run);
+    return { run, remoteRun: run.remoteRun, token, packet, boundary };
+  }
+
+  private async settleControl(writer: StoreWriter, run: Run, outcome: ControlOutcome) {
+    const control = run.control;
+    if (control?.kind !== 'pending') return;
+    if (control.messageId) {
+      const message = await writer.one('messages', { id: control.messageId }, { lock: true });
+      if (message) {
+        message.dispatchedAgents = message.dispatchedAgents.map(dispatch => dispatch.runId === run.id && dispatch.status === 'steering'
+          ? { ...dispatch, status: outcome.kind === 'failed' ? 'steer_failed' : 'steered', updatedAt: now(),
+            error: outcome.kind === 'failed' ? outcome.error : undefined } : dispatch);
+        await writer.save('messages', message);
+        writer.emit({ ...scopeOf(run), type: 'message.updated', entityId: message.id, channelId: run.channelId, threadId: run.threadId });
+      }
+    }
+    run.control = { kind: outcome.kind === 'failed' ? 'unconfirmed' : 'confirmed', token: control.token };
+    switch (outcome.kind) {
+      case 'failed':
+        await finish(writer, run, { state: 'indeterminate', error: outcome.error });
+        break;
+      case 'cancelled':
+        await finish(writer, run, { state: 'cancelled' });
+        break;
+      case 'steered': {
+        const { boundary, packet } = outcome;
+        if (boundary) {
+          const coverage = { coveredThroughAt: boundary.createdAt, coveredThroughMsgId: boundary.id };
+          run.inputThroughAt = coverage.coveredThroughAt;
+          run.inputThroughMsgId = coverage.coveredThroughMsgId;
+          const session = run.sessionId ? await writer.one('sessions', { id: run.sessionId }) : undefined;
+          if (session?.state === 'ready' || session?.state === 'opening') {
+            await writer.save('sessions', { ...session, ...coverage });
+          }
+        }
+        await addEvent(writer, run, 'steered', {
+          message: packet, ...(boundary ? { throughAt: boundary.createdAt, throughId: boundary.id } : {}),
+        });
+        run.updatedAt = now();
+        await saveRun(writer, run);
+      }
     }
   }
 
-  steerRun(scope: Scope, id: string, message: string) {
-    return this.exclusive(id, async () => {
-      const run = await this.get(scope, id);
-      if (run.status !== 'running' || !run.remoteRun) throw new HttpError(409, 'Only a running conversation can be steered.');
-      await this.adapters[run.adapter].steer(run.remoteRun, message);
-      return this.store.transact(state => {
-        const current = this.requireRun(state, scope, id);
-        if (current.status !== 'running') return current;
-        appendEvent(state, current, 'steered', { message });
-        current.updatedAt = now();
-        return current;
-      });
+  private async deliverControl({ run, remoteRun, token, packet, boundary }: ControlDelivery) {
+    const pending = await this.get(run, run.id);
+    if (pending.status !== 'running' || pending.remoteRun?.promptId !== remoteRun.promptId ||
+        pending.control?.kind !== 'pending' || pending.control.token !== token) return pending;
+    if (Date.parse(pending.control.expiresAt) <= this.clock()) {
+      await this.expireControl(pending);
+      return this.get(run, run.id);
+    }
+    let outcome: ControlOutcome;
+    try {
+      if (packet !== undefined) {
+        if (boundary || !pending.control.messageId) {
+          await this.adapters[run.adapter].steer(remoteRun, packet);
+        }
+        outcome = { kind: 'steered', packet, boundary };
+      } else {
+        await this.adapters[run.adapter].interrupt(remoteRun);
+        outcome = { kind: 'cancelled' };
+      }
+    } catch (error) {
+      outcome = { kind: 'failed', error: error instanceof Error ? error.message : String(error) };
+    }
+    const current = await this.store.atomic(async writer => {
+      const current = await lockRun(writer, run, run.id);
+      if (current.status !== 'running' || current.control?.kind !== 'pending' ||
+          current.control.token !== token || current.remoteRun?.promptId !== remoteRun.promptId) return current;
+      const result = Date.parse(current.control.expiresAt) > this.clock() ? outcome :
+        { kind: 'failed', error: 'Control delivery could not be confirmed.' } satisfies ControlOutcome;
+      await this.settleControl(writer, current, result);
+      return current;
     });
+    const adapter = this.adapters[run.adapter];
+    if (current.status === 'cancelled' && adapter instanceof FakeHarnessAdapter) adapter.forget(remoteRun);
+    return current;
   }
 
-  cancelRun(scope: Scope, id: string) {
-    return this.exclusive(id, async () => {
-      const run = await this.get(scope, id);
-      if (run.status === 'cancelled') return run;
-      if (!isActive(run)) throw new HttpError(409, 'Run is already finished.');
-      if (run.status === 'dispatching' && !run.remoteRun) throw new HttpError(409, 'Dispatch outcome is unknown.');
-      const adapter = this.adapters[run.adapter];
-      if (run.remoteRun) await adapter.interrupt(run.remoteRun);
-      const result = await this.store.transact(state => {
-        const current = this.requireRun(state, scope, id);
-        if (current.status === 'dispatching') throw new HttpError(409, 'Dispatch outcome is unknown.');
-        if (isActive(current)) finish(state, current, { state: 'cancelled' });
-        return current;
-      });
-      if (adapter instanceof FakeHarnessAdapter && run.remoteRun) adapter.forget(run.remoteRun);
-      return result;
+  async steerRun(scope: Scope, id: string, message: string) {
+    const control = await this.store.atomic(async writer => {
+      const run = await lockRun(writer, scope, id);
+      return this.beginControl(writer, run, { kind: 'steer', message });
     });
+    const result = await this.deliverControl(control);
+    if (result.status === 'indeterminate') throw new HttpError(409, result.error ?? 'Steer delivery could not be confirmed.');
+    return result;
+  }
+
+  async cancelRun(scope: Scope, id: string) {
+    const action = await this.store.atomic(async writer => {
+      const run = await lockRun(writer, scope, id);
+      if (run.status === 'cancelled') return { run };
+      if (run.status === 'queued') {
+        await finish(writer, run, { state: 'cancelled' });
+        return { run };
+      }
+      if (!isActive(run)) throw new HttpError(409, 'Run is already finished.');
+      if (run.status !== 'running' || !run.remoteRun) throw new HttpError(409, 'Dispatch outcome is unknown.');
+      return { control: await this.beginControl(writer, run, { kind: 'cancel' }) };
+    });
+    if (!action.control) return action.run;
+    const result = await this.deliverControl(action.control);
+    if (result.status === 'indeterminate') throw new HttpError(409, result.error ?? 'Cancellation could not be confirmed.');
+    return result;
   }
 
   async reconcileInFlightRuns() {
-    const candidates = await this.store.read(state =>
-      state.runs.filter(run => needsReconciliation(run, this.clock())));
+    const candidates = await this.store.query(reader => reader.find('runs', { status: inFlightStatuses }));
     for (const run of candidates) {
-      await this.reconcileRun(run);
-    }
-    const snapshot = await this.store.read(state => ({
-      runs: state.runs.filter(run => run.status === 'running'), events: state.events,
-    }));
-    for (const run of snapshot.runs) {
-      const adapter = this.adapters[run.adapter];
-      if (adapter instanceof FakeHarnessAdapter) adapter.restore(run, snapshot.events);
+      if (run.control?.kind === 'pending') await this.expireControl(run);
+      else if (needsReconciliation(run, this.clock())) {
+        if (run.triggerMessageId && !run.dispatchPacket) await this.processRun(run);
+        else await this.reconcileRun(run);
+      }
+      const current = await this.get(run, run.id);
+      const adapter = this.adapters[current.adapter];
+      if (current.status === 'running' && adapter instanceof FakeHarnessAdapter) {
+        adapter.restore(current, (await this.events(current, current.id)).events);
+      }
     }
   }
 
   private async reconcileRun(run: Run) {
-    const { agent, sandboxId } = await this.store.read(state => ({
-      agent: state.targets.find(agent => agent.id === run.targetId),
-      sandboxId: state.events.findLast(event => event.runId === run.id && event.kind === 'dispatching')?.payload.sandboxId,
+    const { agent, sandboxId } = await this.store.query(async reader => ({
+      agent: await reader.one('targets', { id: run.targetId }),
+      sandboxId: (await reader.one('events', { runId: run.id, kind: 'dispatching' }, { order: ['seq'], descending: true }))?.payload.sandboxId,
     }));
     const adapter = this.adapters[run.adapter];
     const remoteRun = run.remoteRun ?? (agent && await adapter.reconcile?.({
       ...agent, harness: run.harness, sandboxId: typeof sandboxId === 'string' ? sandboxId : agent.sandboxId,
     }, run.correlationToken).catch(() => undefined));
-    await this.store.transact(state => {
-      const current = this.requireRun(state, run, run.id);
+    await this.store.atomic(async writer => {
+      const current = await lockRun(writer, run, run.id);
       if (current.status !== run.status || current.dispatchOwner !== run.dispatchOwner ||
           !needsReconciliation(current, this.clock())) return;
       const handle = current.remoteRun ?? remoteRun;
-      if (handle) {
-        markRunning(state, current, handle);
-      } else {
-        finish(state, current, { state: 'indeterminate', error: 'Remote submission could not be confirmed during reconciliation.' });
-      }
+      if (handle) await markRunning(writer, current, handle);
+      else await finish(writer, current, { state: 'indeterminate', error: 'Remote submission could not be confirmed during reconciliation.' });
     });
   }
 
   activeRuns() {
-    return this.store.read(state => state.runs.filter(isActive));
+    return this.store.query(reader => reader.find('runs', { status: activeStatuses }));
+  }
+
+  private async expireControl(run: Run) {
+    if (run.control?.kind !== 'pending' || Date.parse(run.control.expiresAt) > this.clock()) return;
+    await this.store.atomic(async writer => {
+      const current = await lockRun(writer, run, run.id);
+      if (current.status === 'running' && current.control?.kind === 'pending' &&
+          current.control.token === run.control?.token && Date.parse(current.control.expiresAt) <= this.clock()) {
+        await this.settleControl(writer, current, { kind: 'failed', error: 'Control delivery could not be confirmed.' });
+      }
+    });
   }
 
   processRun(candidate: Run) {
-    return this.exclusive(candidate.id, async () => {
-      const run = await this.get(candidate, candidate.id);
-      if (run.status === 'queued') await this.dispatch(run);
-      else if (needsReconciliation(run, this.clock())) await this.reconcileRun(run);
-      else if (run.status === 'running') await this.poll(run);
-    });
+    const existing = this.processing.get(candidate.id);
+    if (existing) return existing;
+    const job = this.advanceRun(candidate).finally(() => { this.processing.delete(candidate.id); });
+    this.processing.set(candidate.id, job);
+    return job;
   }
 
-  private async dispatch(run: Run) {
-    const { agent, channel, waiting } = await this.store.read(state => ({
-      waiting: boatTurnInFlight(state, run),
-      agent: state.targets.find(item => item.id === run.targetId && item.enabled && visibleAgent(item, run, this.mode)),
-      channel: state.channels.find(item => item.id === run.channelId && owns(run, item)),
-    }));
+  async drainProcessing() {
+    await Promise.allSettled(this.processing.values());
+  }
+
+  private async advanceRun(candidate: Run) {
+    const run = await this.get(candidate, candidate.id);
+    if (run.control?.kind === 'pending') await this.expireControl(run);
+    else if (run.status === 'queued' || (run.status === 'dispatching' && run.triggerMessageId && !run.dispatchPacket &&
+      (run.dispatchOwner === this.ownerId || !hasLiveDispatchLease(run, this.clock())))) await this.dispatch(run);
+    else if (needsReconciliation(run, this.clock())) await this.reconcileRun(run);
+    else if (run.status === 'running') await this.poll(run);
+  }
+
+  private claimDispatch(run: Run) {
+    run.status = 'dispatching';
+    run.dispatchOwner = this.ownerId;
+    run.dispatchLeaseExpiresAt = new Date(this.clock() + this.dispatchLeaseMs).toISOString();
+    run.updatedAt = now();
+  }
+
+  private async ensureReady(run: Run, agent: Agent, adapter: HarnessAdapter) {
+    if (!run.triggerMessageId) return adapter.ensureReady(agent);
+    let renewal: Promise<void> | undefined;
+    const renew = async () => {
+      const expiration = await this.store.atomic(async writer => {
+        const current = await lockRun(writer, run, run.id);
+        if (current.status !== 'dispatching' || current.dispatchPacket || current.dispatchOwner !== this.ownerId ||
+            !hasLiveDispatchLease(current, this.clock())) return;
+        this.claimDispatch(current);
+        await writer.save('runs', current);
+        return current.dispatchLeaseExpiresAt;
+      });
+      if (expiration) run.dispatchLeaseExpiresAt = expiration;
+    };
+    const timer = setInterval(() => {
+      renewal ??= renew().catch(error => console.error(`Run ${run.id} dispatch lease renewal error:`, error))
+        .finally(() => { renewal = undefined; });
+    }, Math.max(1, Math.floor(this.dispatchLeaseMs / 2)));
+    timer.unref();
+    try {
+      return await adapter.ensureReady(agent);
+    } finally {
+      clearInterval(timer);
+      await renewal;
+    }
+  }
+
+  private async dispatch(candidate: Run) {
+    const run = candidate.triggerMessageId ? await this.store.atomic(async writer => {
+      const current = await lockRun(writer, candidate, candidate.id);
+      if (current.status === 'dispatching' && !current.dispatchPacket) {
+        if (hasLiveDispatchLease(current, this.clock())) {
+          return current.dispatchOwner === this.ownerId ? current : undefined;
+        }
+      } else if (current.status !== 'queued') return;
+      this.claimDispatch(current);
+      await saveRun(writer, current);
+      return current;
+    }) : candidate;
+    if (!run) return;
+    const matchesClaim = (current: Run) => current.status === run.status &&
+      current.dispatchOwner === run.dispatchOwner && current.dispatchLeaseExpiresAt === run.dispatchLeaseExpiresAt;
+    const agent = await this.store.query(reader => reader.one('targets', { id: run.targetId, enabled: true }));
     const adapter = this.adapters[run.adapter];
-    const fail = (status: 'failed' | 'indeterminate', error: unknown) => this.store.transact(state => {
-      const current = this.requireRun(state, run, run.id);
-      if (current.status !== (status === 'failed' ? 'queued' : 'dispatching')) return;
-      if (status === 'indeterminate' && current.dispatchOwner !== this.ownerId) return;
-      finish(state, current, { state: status, error: error instanceof Error ? error.message : String(error) });
+    const fail = (status: 'failed' | 'indeterminate', error: unknown) => this.store.atomic(async writer => {
+      const current = await lockRun(writer, run, run.id);
+      if (status === 'failed' ? !matchesClaim(current) :
+        current.status !== 'dispatching' || current.dispatchOwner !== this.ownerId) return;
+      await finish(writer, current, { state: status, error: error instanceof Error ? error.message : String(error) });
     });
-    if (!agent || !channel || agent.adapter !== run.adapter) {
+    if (!agent || !visibleAgent(agent, run, this.mode) || agent.adapter !== run.adapter) {
       await fail('failed', 'Channel or agent is unavailable.');
       return;
     }
-    if (waiting) return;
+    if (await this.store.query(reader => boatTurnInFlight(reader, run))) return;
     let sandboxId: string;
     try {
-      ({ sandboxId } = await adapter.ensureReady(agent));
+      ({ sandboxId } = await this.ensureReady(run, agent, adapter));
     } catch (error) {
       await fail('failed', error);
       return;
     }
-    const dispatch = await this.store.transact(state => {
-      const current = this.requireRun(state, run, run.id);
-      if (current.status !== 'queued' || boatTurnInFlight(state, current)) return;
-      const currentAgent = state.targets.find(item => item.id === run.targetId && visibleAgent(item, run, this.mode));
-      if (!currentAgent?.enabled || currentAgent.adapter !== run.adapter || currentAgent.sandboxId !== agent.sandboxId) return;
-      const previous = !current.newConversation && state.runs.filter(candidate =>
-        candidate.status === 'completed' && candidate.channelId === run.channelId && candidate.targetId === run.targetId &&
-        candidate.adapter === run.adapter && candidate.harness === run.harness && owns(run, candidate) &&
-        candidate.remoteRun?.sandboxId === sandboxId && candidate.remoteRun.conversationId,
-      ).reduce<Run | undefined>((latest, candidate) =>
-        !latest || (candidate.completedAt ?? candidate.updatedAt) >= (latest.completedAt ?? latest.updatedAt) ? candidate : latest, undefined);
-      current.status = 'dispatching';
-      current.dispatchOwner = this.ownerId;
-      current.dispatchLeaseExpiresAt = new Date(this.clock() + this.dispatchLeaseMs).toISOString();
-      current.updatedAt = now();
-      appendEvent(state, current, 'dispatching', { correlationToken: current.correlationToken, sandboxId });
-      return { agent: currentAgent, conversationId: previous ? previous.remoteRun?.conversationId : undefined };
+    const dispatch = await this.store.atomic(async writer => {
+      const current = await lockRun(writer, run, run.id);
+      if (!matchesClaim(current) || (current.triggerMessageId && !hasLiveDispatchLease(current, this.clock())) ||
+          await boatTurnInFlight(writer, current)) return;
+      const currentAgent = await writer.one('targets', { id: run.targetId, enabled: true });
+      if (!currentAgent || !visibleAgent(currentAgent, run, this.mode) || currentAgent.adapter !== run.adapter || currentAgent.sandboxId !== agent.sandboxId) return;
+      let conversationId: string | undefined;
+      if (current.threadId && current.triggerMessageId) {
+        const thread = await requireThread(writer, run, current.threadId);
+        conversationId = await prepareSession(writer, current, thread, sandboxId);
+      } else if (current.threadId && current.inputThroughMsgId) {
+        const thread = await requireThread(writer, run, current.threadId);
+        const root = await writer.one('messages', { id: current.inputThroughMsgId, threadId: thread.id });
+        if (root) {
+          const session = await bindSession(writer, current, thread, { sandboxId });
+          await writer.save('messages', { ...root, producingSessionId: session?.id });
+          writer.emit({ ...scopeOf(run), type: 'message.updated', entityId: root.id, channelId: run.channelId, threadId: thread.id });
+        }
+      } else if (!current.newConversation) {
+        const previous = await writer.legacyConversation(current, sandboxId);
+        const remote = previous?.remoteRun;
+        if (remote && await conversationAvailable(writer, current, remote)) conversationId = remote.conversationId;
+      }
+      this.claimDispatch(current);
+      await saveRun(writer, current);
+      await addEvent(writer, current, 'dispatching', {
+        correlationToken: current.correlationToken, sandboxId, ...(conversationId ? { conversationId } : {}),
+      });
+      return { agent: currentAgent, conversationId, prompt: current.dispatchPacket ?? current.input };
     });
     if (!dispatch) return;
     let remoteRun;
     try {
       remoteRun = await adapter.submit({ ...dispatch.agent, harness: run.harness, sandboxId }, {
-        prompt: run.input, correlationToken: run.correlationToken,
-        conversationId: dispatch.conversationId,
+        prompt: dispatch.prompt, correlationToken: run.correlationToken, conversationId: dispatch.conversationId,
       });
       if (!remoteRun.sandboxId || !remoteRun.conversationId || !remoteRun.promptId) {
         throw new Error('Harness returned an incomplete remote run handle.');
+      }
+      if (remoteRun.sandboxId !== sandboxId || (dispatch.conversationId && remoteRun.conversationId !== dispatch.conversationId)) {
+        throw new Error('Harness returned a different sandbox or conversation for this run.');
       }
     } catch (error) {
       await fail('indeterminate', error);
       return;
     }
     try {
-      await this.store.transact(state => {
-        const current = this.requireRun(state, run, run.id);
+      await this.store.atomic(async writer => {
+        const current = await lockRun(writer, run, run.id);
         if (current.status !== 'dispatching' || current.dispatchOwner !== this.ownerId) return;
-        markRunning(state, current, remoteRun);
+        await markRunning(writer, current, remoteRun);
       });
     } catch (error) {
       await fail('indeterminate', error);
@@ -323,27 +804,23 @@ export class RunService {
       return { events: [], nextCursor: run.remoteCursor };
     });
     if (!events.length && result.state === 'running') return;
-    await this.store.transact(state => {
-      const current = this.requireRun(state, run, run.id);
-      if (current.status !== 'running' || current.remoteCursor !== run.remoteCursor) return;
-      for (const event of events) appendEvent(state, current, event.kind, event.payload);
+    const applied = await this.store.atomic(async writer => {
+      const current = await lockRun(writer, run, run.id);
+      if (current.status !== 'running' || current.remoteRun?.promptId !== run.remoteRun?.promptId ||
+          current.remoteCursor !== run.remoteCursor ||
+          current.control?.kind === 'pending' || current.control?.token !== run.control?.token) return false;
+      await addEvents(writer, current, events);
       current.remoteCursor = nextCursor;
       current.updatedAt = now();
-      switch (result.state) {
-        case 'running':
-          break;
-        case 'cancelled':
-        case 'completed':
-        case 'failed':
-          finish(state, current, result);
-          break;
-        default: {
-          const _exhaustive: never = result;
-          throw new Error(`Unexpected harness status: ${_exhaustive}`);
-        }
-      }
+      if (result.state === 'running') await saveRun(writer, current);
+      else await finish(writer, current, result);
+      return true;
     });
-    if (result.state !== 'running' && adapter instanceof FakeHarnessAdapter) adapter.forget(run.remoteRun);
+    if (applied && result.state !== 'running' && adapter instanceof FakeHarnessAdapter) adapter.forget(run.remoteRun);
   }
 }
 
+function isRunStatus(value: string): value is Run['status'] {
+  return value === 'queued' || value === 'dispatching' || value === 'running' || value === 'completed' ||
+    value === 'failed' || value === 'cancelled' || value === 'indeterminate';
+}

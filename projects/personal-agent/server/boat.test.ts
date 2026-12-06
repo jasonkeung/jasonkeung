@@ -7,8 +7,8 @@ import { join } from 'node:path';
 import { afterEach, expect, it, vi } from 'vitest';
 import type { Agent } from '../shared/domain.js';
 import { BoatHarnessAdapter, FakeHarnessAdapter, type HarnessInput } from './boat.js';
-import { RunService } from './runs.js';
-import { appendEvent, FileStore, localOwner } from './store.js';
+import { addEvent, RunService } from './runs.js';
+import { FileStore, localOwner } from './store.js';
 
 type Call = { method: string; url: URL; body?: Record<string, unknown>; authorization?: string };
 type Reply = { status?: number; body?: unknown };
@@ -239,10 +239,9 @@ it('restores a dispatch after restart and uses the completed conversation for sc
   const runs = new RunService(store, adapters());
   const stalled = await runs.submitRun(localOwner, { channelId: 'inbox', input: 'Pre-crash submission' });
   crashedToken = stalled.correlationToken;
-  await store.transact(state => {
-    const run = state.runs.find(item => item.id === stalled.id)!;
-    run.status = 'dispatching';
-    appendEvent(state, run, 'dispatching', { sandboxId: handle.sandboxId });
+  await store.atomic(async writer => {
+    await writer.save('runs', { ...stalled, status: 'dispatching' });
+    await addEvent(writer, stalled, 'dispatching', { sandboxId: handle.sandboxId });
   });
 
   const restarted = new RunService(await open(), adapters());
@@ -282,4 +281,85 @@ it('restores a dispatch after restart and uses the completed conversation for sc
     url: expect.objectContaining({ pathname: '/api/v1/sandboxes/other-box/prompt' }),
     body: expect.objectContaining({ new: true }),
   });
+});
+
+it.each(['completed', 'failed', 'cancelled', 'indeterminate'] as const)(
+  'uses a durable thread generation after a %s Boat turn', async outcome => {
+    const directory = await mkdtemp(join(tmpdir(), 'pa-boat-thread-'));
+    cleanups.push(() => rm(directory, { recursive: true, force: true }));
+    let submissions = 0;
+    const ids = new Map<string, string>();
+    const { env, calls } = await mockBoat(({ url, body }) => {
+      if (url.pathname.endsWith('/prompt')) {
+        const number = ++submissions;
+        if (number === 1 && outcome === 'indeterminate') return { status: 504, body: { error: 'Outcome unknown' } };
+        const conversationId = typeof body?.conversationId === 'string' ? body.conversationId : `thread-conversation-${number}`;
+        const promptId = `thread-prompt-${number}`;
+        ids.set(promptId, conversationId);
+        return { status: 202, body: { promptId, conversationId } };
+      }
+      if (url.pathname.includes('/prompts/')) {
+        const status = url.pathname.endsWith('/thread-prompt-1') && outcome === 'failed' ? 'failed' : 'finished';
+        return { body: { promptRun: { status, done: true } } };
+      }
+      if (url.pathname.endsWith('/events')) return {
+        body: { events: [...ids].map(([taskId, conversationId]) => ({
+          type: 'response', taskId, conversationId, data: { content: 'M3: first agent output' },
+        })) },
+      };
+      return { body: { sandbox: { state: 'ready' } } };
+    });
+    const open = () => FileStore.open(directory, 'boat', { [target.id]: handle.sandboxId }, env);
+    const service = (store: Awaited<ReturnType<typeof open>>) => new RunService(
+      store, { boat: new BoatHarnessAdapter(env), fake: new FakeHarnessAdapter() }, 'boat',
+    );
+    const store = await open();
+    const runs = service(store);
+    const m1 = await runs.post(localOwner, { channelId: 'inbox', content: 'M1: @main start' });
+    if (!m1.threadId) throw new Error('Missing thread ID');
+    const threadId = m1.threadId;
+    const [first] = await runs.activeRuns();
+    await runs.processRun(first);
+    const m2 = await runs.post(localOwner, { threadId, content: 'M2: interleaved friend message' });
+    if (outcome === 'cancelled') await runs.cancelRun(localOwner, first.id);
+    else await runs.processRun(first);
+    const ended = await runs.get(localOwner, first.id);
+    expect(ended.status).toBe(outcome);
+
+    const reopened = await open();
+    const sessions = () => reopened.query(reader => reader.find('sessions', { threadId }));
+    const firstSession = (await sessions())[0];
+    expect(firstSession).toMatchObject({
+      generation: 1, state: outcome === 'completed' ? 'ready' : outcome === 'indeterminate' ? 'quarantined' : 'retired',
+    });
+    if (outcome === 'completed') {
+      expect(firstSession).toMatchObject({ coveredThroughAt: m1.createdAt, coveredThroughMsgId: m1.id });
+      expect(await reopened.query(reader => reader.find('messages', { threadId, producingSessionId: firstSession.id })))
+        .toEqual([expect.objectContaining({ content: 'M3: first agent output' })]);
+    }
+    const next = service(reopened);
+    await next.post(localOwner, { threadId, content: 'M4: @main follow up' });
+    const [second] = await next.activeRuns();
+    await next.processRun(second);
+    const prompts = calls.filter(call => call.url.pathname.endsWith('/prompt')).map(call => call.body);
+    expect(prompts[0]).toMatchObject({ new: true });
+    expect(prompts[1]?.prompt).toContain(m2.content);
+    expect(prompts[1]?.prompt).not.toContain('M3: first agent output');
+    if (outcome === 'completed') {
+      expect(prompts[1]).toMatchObject({ conversationId: 'thread-conversation-1' });
+      expect(prompts[1]).not.toHaveProperty('new');
+      expect(prompts[1]?.prompt).not.toContain('M1: @main start');
+      expect(await sessions()).toHaveLength(1);
+    } else {
+      expect(prompts[1]).toMatchObject({ new: true });
+      expect(prompts[1]?.prompt).toContain('M1: @main start');
+      expect(await sessions()).toMatchObject([{ generation: 1 }, { generation: 2, state: 'opening' }]);
+    }
+  },
+);
+
+it('reports a removed Boat prompt as a terminal failure', async () => {
+  const { env } = await mockBoat(() => ({ status: 410, body: { error: 'Prompt expired' } }));
+  const adapter = new BoatHarnessAdapter(env);
+  expect(await adapter.status(handle)).toEqual({ state: 'failed', error: 'The Boat sandbox or prompt is no longer available.' });
 });

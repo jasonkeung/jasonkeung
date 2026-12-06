@@ -4,7 +4,8 @@ import { join } from 'node:path';
 import { isDeepStrictEqual } from 'node:util';
 import pg, { type PoolClient } from 'pg';
 import { migrate } from './migrate.mjs';
-import type { Agent, Channel, Data, Message, Run, RunEvent, Scope } from '../shared/domain.js';
+import { BoardEventBus, type BoardChange } from './board-events.js';
+import { isActive, type Agent, type Channel, type ChannelPrefs, type Data, type Message, type Run, type RunEvent, type Scope, type Thread, type ThreadAgentSession, type ThreadPrefs } from '../shared/domain.js';
 export type { Agent, Channel, Message, Run, RunEvent } from '../shared/domain.js';
 
 export interface State {
@@ -13,27 +14,27 @@ export interface State {
   targets: StoredAgent[];
   runs: Run[];
   events: RunEvent[];
+  threads: Thread[];
+  sessions: ThreadAgentSession[];
+  channelPrefs: ChannelPrefs[];
+  threadPrefs: ThreadPrefs[];
 }
 
 export interface Store {
   readonly kind: string;
+  readonly boardEvents: BoardEventBus;
+  query<T>(work: (reader: StoreReader) => Promise<T>): Promise<T>;
+  atomic<T>(work: (writer: StoreWriter) => Promise<T>): Promise<T>;
   close?(): Promise<void>;
-  read<T>(select: (state: Readonly<State>) => T): Promise<T>;
-  transact<T>(change: (state: State) => T | Promise<T>): Promise<T>;
 }
 
 export const localOwner: Scope = { workspaceId: 'local', ownerId: 'owner' };
 export const now = () => new Date().toISOString();
+export const handleFor = (value: string) => value.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '');
+
+export const scopeOf = ({ ownerId, workspaceId }: Scope): Scope => ({ ownerId, workspaceId });
 export const owns = (scope: Scope, item: Scope) =>
   item.ownerId === scope.ownerId && item.workspaceId === scope.workspaceId;
-
-export function appendEvent(state: State, run: Run, kind: string, payload: Data = {}) {
-  const previous = state.events.findLast(event => event.runId === run.id);
-  state.events.push({
-    id: randomUUID(), runId: run.id, seq: (previous?.seq ?? 0) + 1,
-    kind, payload, createdAt: now(),
-  });
-}
 
 export type StoredAgent = Agent & { seedOverrides?: { name?: true; description?: true; enabled?: boolean } };
 type Harness = Agent['adapter'];
@@ -53,6 +54,46 @@ export const isSeedAgent = (id: string) => Object.hasOwn(legacyNames, id);
 
 export const visibleAgent = (agent: Agent, scope: Scope, mode: Harness) =>
   agent.workspaceId === scope.workspaceId && (mode !== 'boat' || agent.id !== 'fake-local');
+
+function allocateHandle(agent: Agent, agents: Agent[], aliases = agents) {
+  const preferred = agent.handle?.toLowerCase() || handleFor(agent.name) || handleFor(agent.id) || 'agent';
+  const unavailable = new Set(agents.filter(other => other.workspaceId === agent.workspaceId && other.id !== agent.id)
+    .map(other => other.handle?.toLowerCase()));
+  for (const other of aliases) {
+    if (other.workspaceId === agent.workspaceId && other.id !== agent.id) unavailable.add(other.id.toLowerCase());
+  }
+  if (agent.workspaceId === localOwner.workspaceId) {
+    for (const id of Object.keys(legacyNames)) {
+      if (id !== agent.id) unavailable.add(id);
+    }
+  }
+  let candidate = preferred;
+  for (let suffix = 2; unavailable.has(candidate); suffix++) candidate = `${preferred}-${suffix}`;
+  return candidate;
+}
+
+export const agentHandleLock = (workspaceId: string) => ['agent-handles', workspaceId];
+
+function backfillFileHandles(state: State) {
+  const allocated: Agent[] = [];
+  for (const agent of [...state.targets].sort(compareCursor)) {
+    agent.handle = allocateHandle(agent, allocated, state.targets);
+    allocated.push(agent);
+  }
+}
+
+function backfillFileConversations(state: State) {
+  const claimed = new Set<string>();
+  for (const session of [...state.sessions].sort(compareCursor)) {
+    if (session.conversationId === undefined) continue;
+    const key = JSON.stringify([session.workspaceId, session.sandboxId, session.conversationId]);
+    if (claimed.has(key)) {
+      delete session.conversationId;
+      session.state = 'retired';
+      session.retiredAt ??= now();
+    } else claimed.add(key);
+  }
+}
 
 function seed(harness: Harness, sandboxIds: SandboxIds, env: NodeJS.ProcessEnv): State {
   const createdAt = now();
@@ -83,12 +124,18 @@ function seed(harness: Harness, sandboxIds: SandboxIds, env: NodeJS.ProcessEnv):
       defaultAgent('main-personal-agent', 'Main', 'Primary workspace agent', env.BOAT_PERSONAL_HARNESS),
       defaultAgent('main-dev', 'Main Dev', 'Additional workspace agent', env.BOAT_DEV_HARNESS),
     ],
-    messages: [], runs: [], events: [],
+    messages: [], runs: [], events: [], threads: [], sessions: [], channelPrefs: [], threadPrefs: [],
   };
 }
 
-function seedDefaults(state: State, harness: Harness, sandboxIds: SandboxIds, env: NodeJS.ProcessEnv) {
+function seedDefaults(state: Pick<State, 'channels' | 'targets'>, harness: Harness, sandboxIds: SandboxIds, env: NodeJS.ProcessEnv) {
   const defaults = seed(harness, sandboxIds, env);
+  for (const agent of [...state.targets, ...defaults.targets]) {
+    agent.handle ||= handleFor(agent.name) || handleFor(agent.id) || 'agent';
+    agent.actorKind ??= 'internal_agent';
+    agent.ownerUserId ??= 'local';
+    agent.invokePolicy ??= 'owner_only';
+  }
   for (const channel of defaults.channels) {
     if (!state.channels.some(item => item.id === channel.id || (owns(channel, item) && item.slug === channel.slug))) {
       state.channels.push(channel);
@@ -118,6 +165,7 @@ function seedDefaults(state: State, harness: Harness, sandboxIds: SandboxIds, en
 
 export class FileStore implements Store {
   readonly kind = 'file';
+  readonly boardEvents = new BoardEventBus();
   private pending: Promise<unknown> = Promise.resolve();
 
   private constructor(private readonly file: string, private state: State) {}
@@ -133,7 +181,10 @@ export class FileStore implements Store {
       state = JSON.parse(await readFile(file, 'utf8'));
     } catch (error) {
       if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
-      const store = new FileStore(file, seed(harness, sandboxIds, env));
+      const initial = seed(harness, sandboxIds, env);
+      seedDefaults(initial, harness, sandboxIds, env);
+      backfillFileHandles(initial);
+      const store = new FileStore(file, initial);
       await store.persist(store.state);
       return store;
     }
@@ -144,27 +195,40 @@ export class FileStore implements Store {
       delete channel.surfaceType;
       delete channel.surfaceState;
     }
+    state.threads ??= [];
+    state.sessions ??= [];
+    state.channelPrefs ??= [];
+    state.threadPrefs ??= [];
+    backfillFileThreads(state);
     seedDefaults(state, harness, sandboxIds, env);
+    backfillFileHandles(state);
+    backfillFileConversations(state);
     const store = new FileStore(file, state);
     if (!isDeepStrictEqual(previous, state)) await store.persist(state);
     return store;
   }
 
-  async read<T>(select: (state: Readonly<State>) => T): Promise<T> {
-    await this.pending;
-    return select(structuredClone(this.state));
-  }
-
-  transact<T>(change: (state: State) => T | Promise<T>): Promise<T> {
+  private transact<T>(change: (state: State) => Promise<T>): Promise<T> {
     const operation = this.pending.then(async () => {
       const next = structuredClone(this.state);
-      const result = structuredClone(await change(next));
+      const result = await change(next);
       await this.persist(next);
       this.state = next;
       return result;
     });
     this.pending = operation.catch(() => {});
     return operation;
+  }
+
+  query<T>(work: (reader: StoreReader) => Promise<T>) {
+    return this.pending.then(() => work(fileAccess(this.state, [])));
+  }
+
+  async atomic<T>(work: (writer: StoreWriter) => Promise<T>) {
+    const changes: BoardChange[] = [];
+    const result = await this.transact(state => work(fileAccess(state, changes)));
+    for (const change of changes) this.boardEvents.publish(change);
+    return result;
   }
 
   private async persist(state: State) {
@@ -178,67 +242,369 @@ export class FileStore implements Store {
   }
 }
 
-const tables = [
-  { key: 'channels', name: 'channels', order: 'created_at, id',
+const tables = {
+  channels: { name: 'channels', keys: ['id'], order: 'created_at, id',
     columns: 'id workspace_id owner_id slug name description created_at updated_at' },
-  { key: 'targets', name: 'targets', order: 'created_at, id',
-    columns: 'id workspace_id name description adapter harness sandbox_id credential_profile max_depth enabled config created_at updated_at seed_overrides' },
-  { key: 'runs', name: 'runs', order: 'created_at, id',
-    columns: 'id workspace_id owner_id channel_id parent_run_id depth idempotency_key new_conversation correlation_token target_id adapter harness status input output error remote_run remote_cursor dispatch_owner dispatch_lease_expires_at created_at updated_at completed_at' },
-  { key: 'messages', name: 'messages', order: "created_at, (author_type = 'agent'), id",
-    columns: 'id channel_id run_id author_type author_name content ui_blocks created_at' },
-  { key: 'events', name: 'run_events', order: 'run_id, seq',
+  targets: { name: 'targets', keys: ['id'], order: 'created_at, id',
+    columns: 'id workspace_id name description adapter harness sandbox_id credential_profile max_depth enabled config created_at updated_at seed_overrides handle actor_kind owner_user_id invoke_policy' },
+  threads: { name: 'threads', keys: ['id'], order: 'created_at, id',
+    columns: 'id workspace_id owner_id channel_id root_message_id title created_by last_activity_at resolved_at resolved_by created_at updated_at' },
+  sessions: { name: 'thread_agent_sessions', keys: ['id'], order: 'generation',
+    columns: 'id workspace_id thread_id target_id harness generation sandbox_id conversation_id covered_through_at covered_through_msg_id state created_at retired_at' },
+  runs: { name: 'runs', keys: ['id'], order: 'created_at, id',
+    columns: 'id workspace_id owner_id channel_id parent_run_id depth idempotency_key new_conversation correlation_token target_id adapter harness status input output error remote_run remote_cursor dispatch_owner dispatch_lease_expires_at created_at updated_at completed_at thread_id trigger_message_id session_id input_through_at input_through_msg_id dispatch_packet control' },
+  messages: { name: 'messages', keys: ['id'], order: 'created_at, id',
+    columns: 'id channel_id run_id author_type author_name content ui_blocks created_at thread_id parent_message_id kind actor_type actor_id owner_user_id producing_session_id mentions dispatched_agents widget_meta' },
+  events: { name: 'run_events', keys: ['id'], order: 'run_id, seq',
     columns: 'id run_id seq kind payload created_at' },
-] as const;
+  channelPrefs: { name: 'channel_user_prefs', keys: ['channel_id', 'user_id'], order: 'channel_id, user_id',
+    columns: 'channel_id user_id mute_level last_read_at updated_at' },
+  threadPrefs: { name: 'thread_user_prefs', keys: ['thread_id', 'user_id'], order: 'thread_id, user_id',
+    columns: 'thread_id user_id mute_level last_read_at updated_at participating' },
+} satisfies Record<keyof State, { name: string; keys: string[]; order: string; columns: string }>;
 
 const fieldName = (column: string) => column.replace(/_([a-z])/g, (_, letter: string) => letter.toUpperCase());
 
-async function loadState(client: PoolClient) {
-  const state = {} as State;
-  for (const { key, name, order, columns } of tables) {
-    const { rows } = await client.query(`SELECT ${columns.split(' ').join(', ')} FROM ${name} ORDER BY ${order}`);
-    Object.assign(state, {
-      [key]: rows.map(row => Object.fromEntries(Object.entries(row)
-        .filter(([, value]) => value !== null)
-        .map(([column, value]) => [fieldName(column), value instanceof Date ? value.toISOString() : value]))),
-    });
-  }
-  return state;
+type Table = keyof State;
+type Row<K extends Table> = State[K][number];
+type Field<K extends Table> = Extract<keyof Row<K>, string>;
+type Filters<K extends Table> = {
+  [P in Field<K>]?: Row<K>[P] | readonly NonNullable<Row<K>[P]>[] | null;
+};
+type Cursor = Pick<Message, 'id' | 'createdAt'>;
+export type RowLock = boolean | 'keyShare' | 'noKeyUpdate';
+type FindOptions<K extends Table> = {
+  order?: readonly Field<K>[];
+  descending?: boolean;
+  limit?: number;
+  lock?: RowLock;
+  present?: Field<K>;
+  exclude?: { field: Field<K>; value: string };
+  availableConversationIn?: string;
+  after?: Cursor;
+  through?: Cursor;
+  before?: Cursor;
+  afterSeq?: number;
+};
+
+type ThreadMetrics = ReturnType<typeof summarizeFileThread>;
+
+export interface StoreReader {
+  legacyConversation(run: Run, sandboxId: string): Promise<Run | undefined>;
+  threadMetrics(ids: string[], userId: string): Promise<Map<string, ThreadMetrics>>;
+  find<K extends Table>(table: K, filters?: Filters<K>, options?: FindOptions<K>): Promise<Row<K>[]>;
+  one<K extends Table>(table: K, filters: Filters<K>, options?: FindOptions<K>): Promise<Row<K> | undefined>;
 }
 
-async function saveChanges(client: PoolClient, previous: State, next: State) {
-  for (const { key, name, columns } of tables) {
-    const old = new Map(previous[key].map(row => [row.id, row]));
-    const changed = next[key].filter(row => !isDeepStrictEqual(old.get(row.id), row));
-    if (!changed.length) continue;
-    const fields = columns.split(' ');
-    const rows = changed.map(row => Object.fromEntries(fields.map(column =>
-      [column, (row as unknown as Data)[fieldName(column)]],
-    )));
-    const names = fields.join(', ');
-    const updates = fields.slice(1).map(column => `${column} = EXCLUDED.${column}`).join(', ');
-    await client.query(
-      `INSERT INTO ${name} (${names}) SELECT ${names} FROM jsonb_populate_recordset(NULL::${name}, $1)
-       ON CONFLICT (id) DO UPDATE SET ${updates}`,
-      [JSON.stringify(rows)],
-    );
+export interface StoreWriter extends StoreReader {
+  save<K extends Table>(table: K, row: Row<K>): Promise<Row<K>>;
+  lockKey(key: string[]): Promise<void>;
+  appendEvents(events: RunEvent[]): Promise<void>;
+  messageTime(thread: Thread): Promise<string>;
+  emit(change: BoardChange): void;
+}
+
+const columnName = (field: string) => field.replace(/[A-Z]/g, letter => '_' + letter.toLowerCase());
+
+export function timestampKey(value: string) {
+  const match = /^(.*?)(?:\.(\d+))?Z$/.exec(value);
+  return match ? `${match[1]}.${(match[2] ?? '').padEnd(6, '0')}Z` : value;
+}
+
+function incrementTime(value: string) {
+  const precise = timestampKey(value);
+  const fraction = Number(precise.slice(-4, -1)) + 1;
+  return fraction < 1000
+    ? precise.slice(0, -4) + String(fraction).padStart(3, '0') + 'Z'
+    : timestampKey(new Date(Date.parse(value) + 1).toISOString());
+}
+
+function compare(left: unknown, right: unknown) {
+  if (left === right) return 0;
+  if (left == null) return -1;
+  if (right == null) return 1;
+  if (typeof left === 'number' && typeof right === 'number') return left - right;
+  const a = timestampKey(String(left));
+  const b = timestampKey(String(right));
+  return a < b ? -1 : a > b ? 1 : 0;
+}
+
+const compareCursor = (left: Cursor, right: Cursor) => compare(left.createdAt, right.createdAt) || compare(left.id, right.id);
+
+function rowsOf<K extends Table>(state: State, table: K): Row<K>[] {
+  return state[table];
+}
+
+
+function summarizeFileThread(thread: Thread, messages: Message[], runs: Run[], prefs?: ThreadPrefs) {
+  return {
+    rootSnippet: messages.find(message => message.id === thread.rootMessageId)?.content.slice(0, 180) ?? '',
+    replyCount: messages.filter(message => message.id !== thread.rootMessageId).length,
+    activeRunCount: runs.filter(isActive).length,
+    participantIds: [...new Set(messages.flatMap(message => [message.actorId, ...message.mentions])
+      .filter(id => id !== undefined))].sort(),
+    muteLevel: prefs?.muteLevel,
+    lastReadAt: prefs?.lastReadAt,
+  };
+}
+
+function fileAccess(state: State, changes: BoardChange[]): StoreWriter {
+  async function find<K extends Table>(table: K, filters?: Filters<K>, options?: FindOptions<K>) {
+    let rows = rowsOf(state, table).filter(row => {
+      const matches = Object.entries(filters ?? {}).every(([field, value]) => {
+        const stored = Reflect.get(row, field);
+        return value === null ? stored == null : Array.isArray(value) ? value.includes(stored) : stored === value;
+      });
+      if (!matches) return false;
+      if (options?.availableConversationIn) {
+        if (!('remoteRun' in row) || !row.remoteRun || row.remoteRun.sandboxId !== options.availableConversationIn ||
+            !row.remoteRun.conversationId) return false;
+        const { sandboxId, conversationId } = row.remoteRun;
+        if (state.sessions.some(session => session.workspaceId === row.workspaceId &&
+            session.sandboxId === sandboxId && session.conversationId === conversationId)) return false;
+      }
+      if (options?.present && Reflect.get(row, options.present) == null) return false;
+      if (options?.exclude && Reflect.get(row, options.exclude.field) === options.exclude.value) return false;
+      if (options?.afterSeq !== undefined && (!('seq' in row) || row.seq <= options.afterSeq)) return false;
+      if ('createdAt' in row && 'id' in row) {
+        if (options?.after && compareCursor(row, options.after) <= 0) return false;
+        if (options?.before && compareCursor(row, options.before) >= 0) return false;
+        if (options?.through && compareCursor(row, options.through) > 0) return false;
+      }
+      return true;
+    });
+    const ordering = options?.order ?? tables[table].order.split(', ').map(fieldName);
+    rows.sort((a, b) => {
+      for (const field of ordering) {
+        const compared = compare(Reflect.get(a, field), Reflect.get(b, field));
+        if (compared) return options?.descending ? -compared : compared;
+      }
+      return 0;
+    });
+    if (options?.limit !== undefined) rows = rows.slice(0, options.limit);
+    return structuredClone(rows);
   }
-  for (const { key, name } of [...tables].reverse()) {
-    const retained = new Set(next[key].map(row => row.id));
-    const removed = previous[key].filter(row => !retained.has(row.id)).map(row => row.id);
-    if (removed.length) await client.query(`DELETE FROM ${name} WHERE id = ANY($1::text[])`, [removed]);
+  return {
+    async threadMetrics(ids, userId) {
+      return new Map(state.threads.filter(thread => ids.includes(thread.id)).map(thread => [
+        thread.id,
+        summarizeFileThread(thread, state.messages.filter(message => message.threadId === thread.id),
+          state.runs.filter(run => run.threadId === thread.id),
+          state.threadPrefs.find(prefs => prefs.threadId === thread.id && prefs.userId === userId)),
+      ]));
+    },
+    async legacyConversation(run, sandboxId) {
+      const [previous] = await find('runs', {
+        ...scopeOf(run), channelId: run.channelId, targetId: run.targetId, adapter: run.adapter, harness: run.harness,
+        status: 'completed', triggerMessageId: null, sessionId: null,
+      }, { availableConversationIn: sandboxId, order: ['completedAt', 'updatedAt', 'id'], descending: true, limit: 1 });
+      return previous;
+    },
+    find,
+    async one(table, filters, options) { return (await find(table, filters, { ...options, limit: 1 }))[0]; },
+    async lockKey() {},
+    async save(table, row) {
+      if ('config' in row) row = { ...row, handle: allocateHandle(row, state.targets) };
+      if ('generation' in row && row.conversationId !== undefined && state.sessions.some(other =>
+        other.id !== row.id && other.workspaceId === row.workspaceId && other.sandboxId === row.sandboxId &&
+        other.conversationId === row.conversationId)) {
+        throw new Error('Boat conversation is already owned by another session.');
+      }
+      const rows = rowsOf(state, table);
+      const keys = tables[table].keys.map(fieldName);
+      const index = rows.findIndex(item => keys.every(key => Reflect.get(item, key) === Reflect.get(row, key)));
+      if (index >= 0) rows[index] = structuredClone(row);
+      else rows.push(structuredClone(row));
+      return row;
+    },
+    async appendEvents(events) {
+      state.events.push(...structuredClone(events));
+    },
+    async messageTime(thread) {
+      const current = timestampKey(now());
+      const next = incrementTime(thread.lastActivityAt);
+      return current > next ? current : next;
+    },
+    emit: change => { changes.push(change); },
+  };
+}
+
+function fileLegacyThread(channel: Channel, messages: Message[]): Thread {
+  const root = messages[0];
+  const head = messages.at(-1) ?? root;
+  return {
+    ...scopeOf(channel), id: `legacy:${channel.id}`, channelId: channel.id, title: '',
+    rootMessageId: root.id, createdBy: root.authorType === 'user' ? channel.ownerId : 'local',
+    createdAt: root.createdAt, lastActivityAt: head.createdAt, updatedAt: head.createdAt,
+  };
+}
+
+function backfillFileThreads(state: State) {
+  for (const channel of state.channels) {
+    const legacy = state.messages.filter(message => !message.threadId && !message.actorType && message.channelId === channel.id)
+      .sort(compareCursor);
+    if (!legacy.length) continue;
+    const thread = fileLegacyThread(channel, legacy);
+    state.threads.push(thread);
+    for (const run of state.runs) {
+      if (!run.threadId && run.channelId === channel.id) run.threadId = thread.id;
+    }
+    for (const message of legacy) {
+      message.threadId = thread.id;
+      if (message.id !== thread.rootMessageId) message.parentMessageId = thread.rootMessageId;
+      message.kind = message.authorType === 'agent' ? 'agent_reply' : message.authorType === 'system' ? 'system' : 'message';
+      message.actorType = message.authorType === 'agent' ? 'internal_agent' : message.authorType === 'system' ? 'system' : 'human';
+      message.actorId = message.authorType === 'agent' ? state.runs.find(run => run.id === message.runId)?.targetId :
+        message.authorType === 'system' ? 'system' : channel.ownerId;
+      message.ownerUserId = channel.ownerId;
+      message.mentions = [];
+      message.dispatchedAgents = [];
+    }
   }
+}
+
+function postgresAccess(client: PoolClient, changes: BoardChange[]): StoreWriter {
+  async function find<K extends Table>(table: K, filters?: Filters<K>, options?: FindOptions<K>): Promise<Row<K>[]> {
+    const { name, order, columns } = tables[table];
+    const args: unknown[] = [];
+    const bind = (value: unknown) => `$${args.push(value)}`;
+    const where = Object.entries(filters ?? {}).map(([field, value]) => {
+      const column = columnName(field);
+      return value === null ? `${column} IS NULL` : Array.isArray(value)
+        ? `${column} = ANY(${bind(value)})` : `${column} = ${bind(value)}`;
+    });
+    if (options?.availableConversationIn) where.push(`remote_run->>'sandboxId' = ${bind(options.availableConversationIn)}
+      AND remote_run->>'conversationId' <> '' AND NOT EXISTS (
+        SELECT 1 FROM thread_agent_sessions session
+        WHERE session.workspace_id = runs.workspace_id AND session.sandbox_id = remote_run->>'sandboxId'
+        AND session.conversation_id = remote_run->>'conversationId'
+      )`);
+    if (options?.present) where.push(`${columnName(options.present)} IS NOT NULL`);
+    if (options?.exclude) where.push(`${columnName(options.exclude.field)} IS DISTINCT FROM ${bind(options.exclude.value)}`);
+    if (options?.afterSeq !== undefined) where.push(`seq > ${bind(options.afterSeq)}`);
+    for (const [cursor, operator] of [[options?.after, '>'], [options?.through, '<='], [options?.before, '<']] as const) {
+      if (cursor) where.push(`(created_at, id) ${operator} (${bind(cursor.createdAt)}::timestamptz, ${bind(cursor.id)})`);
+    }
+    const ordering = (options?.order?.map(columnName) ?? order.split(', '))
+      .map(column => `${name}.${column}${options?.descending ? ' DESC' : ''}`).join(', ');
+    const fields = columns.split(' ').map(column => {
+      const value = column.endsWith('_at')
+        ? `regexp_replace(to_char(${column} AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"'), '(\\.[0-9]{3})000Z$', '\\1Z')`
+        : column;
+      return `${value} AS "${fieldName(column)}"`;
+    });
+    const lock = options?.lock === 'keyShare' ? ' FOR KEY SHARE' :
+      options?.lock === 'noKeyUpdate' ? ' FOR NO KEY UPDATE' : options?.lock ? ' FOR UPDATE' : '';
+    const sql = `SELECT ${fields.join(', ')} FROM ${name}
+      ${where.length ? 'WHERE ' + where.join(' AND ') : ''}
+      ORDER BY ${ordering}${options?.limit !== undefined ? ' LIMIT ' + bind(options.limit) : ''}${lock}`;
+    const { rows } = await client.query<Row<K> & pg.QueryResultRow>(sql, args);
+    for (const row of rows) {
+      for (const field of Object.keys(row)) {
+        if (row[field] === null) Reflect.deleteProperty(row, field);
+      }
+    }
+    return rows;
+  }
+  async function lockKey(key: string[]) {
+    await client.query('SELECT pg_advisory_xact_lock(hashtextextended($1, 0))', [JSON.stringify(key)]);
+  }
+
+  return {
+    lockKey,
+    async threadMetrics(ids, userId) {
+      const { rows } = await client.query<ThreadMetrics & { id: string }>(`
+        SELECT t.id, coalesce(left(root.content, 180), '') AS "rootSnippet",
+          messages."replyCount", messages."participantIds",
+          (SELECT count(*)::int FROM runs WHERE thread_id = t.id
+            AND status IN ('queued', 'dispatching', 'running')) AS "activeRunCount",
+          pref.mute_level AS "muteLevel",
+          to_char(pref.last_read_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"') AS "lastReadAt"
+        FROM threads t
+        LEFT JOIN messages root ON root.id = t.root_message_id
+        LEFT JOIN thread_user_prefs pref ON pref.thread_id = t.id AND pref.user_id = $2
+        CROSS JOIN LATERAL (
+          SELECT (SELECT count(*)::int FROM messages WHERE thread_id = t.id
+                    AND id IS DISTINCT FROM t.root_message_id) AS "replyCount",
+            ARRAY(SELECT DISTINCT actor FROM messages m
+              CROSS JOIN LATERAL (
+                SELECT m.actor_id AS actor UNION ALL SELECT jsonb_array_elements_text(m.mentions)
+              ) actors WHERE m.thread_id = t.id AND actor IS NOT NULL ORDER BY actor) AS "participantIds"
+        ) messages WHERE t.id = ANY($1::text[])`, [ids, userId]);
+      return new Map(rows.map(row => [row.id, row]));
+    },
+    async legacyConversation(run, sandboxId) {
+      const [previous] = await find('runs', {
+        ...scopeOf(run), channelId: run.channelId, targetId: run.targetId, adapter: run.adapter, harness: run.harness,
+        status: 'completed', triggerMessageId: null, sessionId: null,
+      }, { availableConversationIn: sandboxId, order: ['completedAt', 'updatedAt', 'id'], descending: true, limit: 1 });
+      return previous;
+    },
+    find,
+    async one(table, filters, options) { return (await find(table, filters, { ...options, limit: 1 }))[0]; },
+    async save(table, row) {
+      if ('config' in row) {
+        await lockKey(agentHandleLock(row.workspaceId));
+        row = { ...row, handle: allocateHandle(row, await find('targets', { workspaceId: row.workspaceId })) };
+      }
+      const { name, keys, columns } = tables[table];
+      const fields = columns.split(' ');
+      const record = Object.fromEntries(fields.map(column => [column, Reflect.get(row, fieldName(column))]));
+      const names = fields.join(', ');
+      const updates = fields.filter(column => !keys.includes(column)).map(column => `${column} = EXCLUDED.${column}`).join(', ');
+      await client.query(
+        `INSERT INTO ${name} (${names}) SELECT ${names} FROM jsonb_populate_record(NULL::${name}, $1)
+          ON CONFLICT (${keys.join(', ')}) DO UPDATE SET ${updates}`, [JSON.stringify(record)],
+      );
+      return row;
+    },
+    async appendEvents(events) {
+      if (!events.length) return;
+      const records = events.map(({ id, runId, seq, kind, payload, createdAt }) =>
+        ({ id, run_id: runId, seq, kind, payload, created_at: createdAt }));
+      await client.query(`
+        INSERT INTO run_events (id, run_id, seq, kind, payload, created_at)
+        SELECT id, run_id, seq, kind, payload, created_at
+        FROM jsonb_populate_recordset(NULL::run_events, $1)`, [JSON.stringify(records)]);
+    },
+    async messageTime(thread) {
+      const { rows } = await client.query<{ value: string }>(`
+        SELECT to_char(GREATEST(now(), $1::timestamptz + interval '1 microsecond')
+          AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"') AS value`, [thread.lastActivityAt]);
+      return rows[0].value.replace(/(\.\d{3})000Z$/, '$1Z');
+    },
+    emit: change => { changes.push(change); },
+  };
+}
+
+const boardChangeTypes = ['thread.updated', 'message.created', 'message.updated', 'run.updated',
+  'channel.updated', 'agent.updated'];
+
+function isBoardChange(value: unknown): value is BoardChange {
+  return typeof value === 'object' && value !== null &&
+    'type' in value && typeof value.type === 'string' && boardChangeTypes.includes(value.type) &&
+    'workspaceId' in value && typeof value.workspaceId === 'string' &&
+    'ownerId' in value && typeof value.ownerId === 'string' &&
+    'entityId' in value && typeof value.entityId === 'string' &&
+    (!('channelId' in value) || typeof value.channelId === 'string') &&
+    (!('threadId' in value) || typeof value.threadId === 'string');
 }
 
 export class PostgresStore implements Store {
   readonly kind = 'postgres';
+  readonly boardEvents = new BoardEventBus();
 
-  private constructor(private readonly pool: pg.Pool) {
+  private readonly instanceId = randomUUID();
+  private listener?: pg.Client;
+  private reconnectTimer?: ReturnType<typeof setTimeout>;
+  private closed = false;
+
+  private constructor(private readonly pool: pg.Pool, private readonly connectionString: string) {
     pool.on('error', error => console.error('Personal agent PostgreSQL connection error:', error));
   }
 
   static async open(connectionString: string, harness: Harness = 'fake', sandboxIds: SandboxIds = {}, env = process.env) {
-    const store = new PostgresStore(new pg.Pool({ connectionString }));
+    const store = new PostgresStore(new pg.Pool({ connectionString }), connectionString);
     try {
       const client = await store.pool.connect();
       try {
@@ -246,7 +612,20 @@ export class PostgresStore implements Store {
       } finally {
         client.release();
       }
-      await store.transact(state => seedDefaults(state, harness, sandboxIds, env));
+      await store.atomic(async writer => {
+        const channels = await writer.find('channels', localOwner, { lock: true });
+        await writer.lockKey(agentHandleLock(localOwner.workspaceId));
+        const targets = await writer.find('targets', { workspaceId: localOwner.workspaceId });
+        const state = structuredClone({ channels, targets });
+        seedDefaults(state, harness, sandboxIds, env);
+        for (const channel of state.channels) {
+          if (!channels.some(previous => previous.id === channel.id)) await writer.save('channels', channel);
+        }
+        for (const agent of state.targets) {
+          if (!isDeepStrictEqual(agent, targets.find(item => item.id === agent.id))) await writer.save('targets', agent);
+        }
+      });
+      await store.listen();
       return store;
     } catch (error) {
       await store.close();
@@ -254,8 +633,50 @@ export class PostgresStore implements Store {
     }
   }
 
-  close() {
-    return this.pool.end();
+  private async listen() {
+    const client = new pg.Client({ connectionString: this.connectionString, connectionTimeoutMillis: 5_000 });
+    this.listener = client;
+    const reconnect = () => {
+      if (this.closed || this.listener !== client) return;
+      this.listener = undefined;
+      void client.end().catch(() => {});
+      this.reconnectTimer = setTimeout(() => {
+        void this.listen().catch(reconnectError => {
+          console.error('Personal agent PostgreSQL board listener error:', reconnectError);
+        });
+      }, 500);
+      this.reconnectTimer.unref();
+    };
+    client.on('error', reconnect);
+    client.on('end', reconnect);
+    try {
+      await client.connect();
+      const { rows: [database] } = await client.query<{ schema: string }>('SELECT current_schema() AS schema');
+      client.on('notification', ({ channel, payload }) => {
+        if (channel !== 'board_events' || !payload || this.listener !== client) return;
+        try {
+          const value: unknown = JSON.parse(payload);
+          if (typeof value === 'object' && value !== null && 'schema' in value && value.schema === database.schema &&
+              'source' in value && value.source !== this.instanceId && 'change' in value && isBoardChange(value.change)) {
+            this.boardEvents.publish(value.change);
+          }
+        } catch (error) {
+          console.error('Personal agent PostgreSQL board notification error:', error);
+        }
+      });
+      await client.query('LISTEN board_events');
+    } catch (error) {
+      reconnect();
+      throw error;
+    }
+  }
+
+  async close() {
+    this.closed = true;
+    clearTimeout(this.reconnectTimer);
+    const listener = this.listener;
+    this.listener = undefined;
+    await Promise.all([listener?.end(), this.pool.end()]);
   }
 
   private async transaction<T>(begin: string, work: (client: PoolClient) => Promise<T>): Promise<T> {
@@ -278,19 +699,22 @@ export class PostgresStore implements Store {
     }
   }
 
-  read<T>(select: (state: Readonly<State>) => T): Promise<T> {
-    return this.transaction('BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY', async client => select(await loadState(client)));
+  query<T>(work: (reader: StoreReader) => Promise<T>) {
+    return this.transaction('BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY', client => work(postgresAccess(client, [])));
   }
 
-  transact<T>(change: (state: State) => T | Promise<T>): Promise<T> {
-    return this.transaction('BEGIN ISOLATION LEVEL READ COMMITTED', async client => {
-      await client.query('SELECT pg_advisory_xact_lock(48723002)');
-      const previous = await loadState(client);
-      const next = structuredClone(previous);
-      const value = structuredClone(await change(next));
-      await saveChanges(client, previous, next);
+  async atomic<T>(work: (writer: StoreWriter) => Promise<T>) {
+    const changes: BoardChange[] = [];
+    const result = await this.transaction('BEGIN', async client => {
+      const value = await work(postgresAccess(client, changes));
+      if (changes.length) await client.query(`
+        SELECT pg_notify('board_events', jsonb_build_object(
+          'schema', current_schema(), 'source', $1::text, 'change', change)::text)
+        FROM jsonb_array_elements($2::jsonb) AS events(change)`, [this.instanceId, JSON.stringify(changes)]);
       return value;
     });
+    for (const change of changes) this.boardEvents.publish(change);
+    return result;
   }
 }
 

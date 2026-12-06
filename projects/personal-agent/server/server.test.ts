@@ -4,12 +4,12 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { AddressInfo } from 'node:net';
-import type { Agent, Channel, Message, Run, RunEvent } from '../shared/domain.js';
+import type { Agent, Channel, Message, Run, RunEvent, ThreadSummary } from '../shared/domain.js';
 import { BoatHarnessAdapter, FakeHarnessAdapter } from './boat.js';
 import { createApp } from './main.js';
-import { RunService } from './runs.js';
+import { addEvent, RunService } from './runs.js';
 import * as storeModule from './store.js';
-import { appendEvent, FileStore, localOwner } from './store.js';
+import { FileStore, localOwner } from './store.js';
 
 let directory: string;
 let app: Awaited<ReturnType<typeof createApp>> | undefined;
@@ -148,7 +148,7 @@ describe('personal agent API and worker', () => {
       expect.objectContaining({ id: 'main-personal-agent', name: 'Main', enabled: false }),
       expect.objectContaining({ id: 'main-dev', name: 'Main Dev', enabled: true, sandboxId: 'bx_dev' }),
     ]);
-    expect(await store.read(state => state.targets.find(agent => agent.id === 'fake-local'))).toMatchObject({ enabled: false });
+    expect(await store.query(reader => reader.one('targets', { id: 'fake-local' }))).toMatchObject({ enabled: false });
     await read(await request('/api/agents/fake-local', 'PATCH', { enabled: true }), 404);
     await read(await submit({ agentId: 'fake-local' }), 422);
     expect((await read<Run>(await submit(), 202)).targetId).toBe('main-dev');
@@ -235,7 +235,11 @@ describe('personal agent API and worker', () => {
     expect([parent.depth, child.depth, grandchild.depth]).toEqual([0, 1, 2]);
     await read(await submit({ parentRunId: grandchild.id }), 422);
     expect(await read<Run[]>(await request(`/api/runs?parentRunId=${parent.id}`))).toEqual([child]);
-    await store.transact(state => { state.targets.find(target => target.id === 'main-dev')!.enabled = false; });
+    await store.atomic(async writer => {
+      const target = await writer.one('targets', { id: 'main-dev' });
+      if (!target) throw new Error('Missing development agent');
+      await writer.save('targets', { ...target, enabled: false });
+    });
     await read(await submit({ targetId: 'main-dev' }), 422);
     await read(await submit({ targetId: 'missing' }), 422);
   });
@@ -265,10 +269,10 @@ describe('personal agent API and worker', () => {
     await worker.tick();
     await read(await request(`/api/runs/${running.id}/steer`, 'POST', { message: 'Preserve steering' }));
     const stalled = await read<Run>(await submit({ input: 'Interrupted dispatch' }), 202);
-    await store.transact(state => {
-      const current = state.runs.find(run => run.id === stalled.id)!;
-      current.status = 'dispatching';
-      appendEvent(state, current, 'dispatching', { correlationToken: current.correlationToken });
+    await store.atomic(async writer => {
+      const current = { ...stalled, status: 'dispatching' } satisfies Run;
+      await writer.save('runs', current);
+      await addEvent(writer, current, 'dispatching', { correlationToken: current.correlationToken });
     });
     await stop();
     const resumed = await start();
@@ -320,7 +324,8 @@ describe('personal agent API and worker', () => {
 describe('Boat configuration', () => {
   it('requires a key, a sandbox, and conversation IDs before control operations', async () => {
     const { store } = await start();
-    const target = await store.read(state => state.targets.find(item => item.id === 'main-dev')!);
+    const target = await store.query(reader => reader.one('targets', { id: 'main-dev' }));
+    if (!target) throw new Error('Missing development agent');
     await expect(new BoatHarnessAdapter({}).ensureReady(target)).rejects.toThrow('BOAT_API_KEY');
     const adapter = new BoatHarnessAdapter({ BOAT_API_KEY: 'test-key' });
     await expect(adapter.ensureReady(target)).rejects.toThrow('sandboxId');
@@ -427,6 +432,168 @@ describe('dispatch leases', () => {
       expect(await replacement.events(localOwner, run.id)).toEqual(recovered);
     } finally {
       await releaseDispatch();
+    }
+  });
+});
+
+describe('thread Board API', () => {
+  const root = async (content: string, runId?: string) =>
+    read<Message>(await request('/api/channels/inbox/threads', 'POST', { content, runId }), 201);
+  const reply = async (threadId: string, content: string, runId?: string) =>
+    read<Message>(await request(`/api/threads/${threadId}/messages`, 'POST', { content, runId }), 201);
+
+  it('creates human threads, ignores email mentions, steers directly, and renders one fallback reply', async () => {
+    const { worker } = await start();
+    const plain = await root('Send the notes to a@main.com. Then check @missing.');
+    expect(plain).toMatchObject({ actorType: 'human', mentions: [], dispatchedAgents: [] });
+    expect(await read(await request('/api/runs'))).toEqual([]);
+
+    const first = await root('Review this, @MAIN and @main-personal-agent.');
+    if (!first.threadId || !first.dispatchedAgents?.[0]) throw new Error('Missing root dispatch');
+    const { threadId } = first;
+    const runId = first.dispatchedAgents[0].runId;
+    expect(first.dispatchedAgents).toEqual([expect.objectContaining({ handle: 'main', status: 'received' })]);
+    const connecting = await reply(threadId, '@main more information');
+    expect(connecting.dispatchedAgents).toEqual([expect.objectContaining({ runId, status: 'steer_failed' })]);
+    await worker.tick();
+    const steered = await reply(threadId, '@main use the second source');
+    expect(steered.dispatchedAgents).toEqual([expect.objectContaining({ runId, status: 'steered' })]);
+    await reply(threadId, 'Additional context after the first steer');
+    await reply(threadId, '@main use the appendix');
+    const timeline = await read<RunEvent[]>(await request(`/api/runs/${runId}/events`));
+    const lastSteer = timeline.findLast(event => event.kind === 'steered');
+    expect(lastSteer?.payload.message).toContain('Additional context after the first steer');
+    expect(lastSteer?.payload.message).not.toContain('use the second source');
+    expect(await read(await request(`/api/runs?threadId=${threadId}`))).toHaveLength(1);
+    clock += 20;
+    await worker.tick();
+    const messages = await read<Message[]>(await request(`/api/threads/${threadId}/messages`));
+    expect(messages.map(message => message.id).slice(0, 3)).toEqual([first.id, connecting.id, steered.id]);
+    expect(messages.at(-1)).toMatchObject({
+      kind: 'agent_reply', runId, producingSessionId: expect.any(String),
+      content: expect.stringContaining('use the second source'),
+    });
+  });
+
+  it('records enabled external mentions without dispatching a Boat run', async () => {
+    const { store } = await start();
+    await store.atomic(async writer => {
+      const current = await writer.one('targets', { id: 'main-dev' });
+      if (!current) throw new Error('Missing development agent');
+      await writer.save('targets', { ...current, actorKind: 'external_agent' });
+    });
+    const message = await root('Check with @Main-Dev.');
+    expect(message).toMatchObject({ mentions: ['main-dev'], dispatchedAgents: [] });
+    expect(await read(await request('/api/runs'))).toEqual([]);
+  });
+
+  it('resolves and reopens threads, stores every mute level, and paginates replies', async () => {
+    await start();
+    const first = await root('First thread');
+    const id = first.threadId;
+    if (!id) throw new Error('Missing thread ID');
+    const second = await root('Second thread');
+    const threads = '/api/channels/inbox/threads';
+    const thread = `/api/threads/${id}`;
+    expect((await read<ThreadSummary[]>(await request(threads))).map(item => item.id)).toEqual([second.threadId, id]);
+    await read(await request(`${thread}/resolve`, 'POST'));
+    expect(await read(await request(`${threads}?status=resolved`))).toEqual([expect.objectContaining({ id, resolvedBy: 'owner' })]);
+    expect(await read(await request(`${threads}?status=open`))).toEqual([expect.objectContaining({ id: second.threadId })]);
+    await read(await request(`${thread}/reopen`, 'POST'));
+    await read(await request(`${thread}/resolve`, 'POST'));
+    const response = await reply(id, 'The reply reopens the thread.');
+    expect(response.parentMessageId).toBe(first.id);
+    expect(await read(await request(`${threads}?status=resolved`))).toEqual([]);
+    expect(await read(await request(`${thread}/messages?limit=1`))).toEqual([response]);
+    expect(await read(await request(`${thread}/messages?before=${response.id}&limit=1`))).toEqual([first]);
+    await read(await request(`${thread}/messages?before=${second.id}`), 400);
+    for (const muteLevel of ['all', 'mentions', 'none']) {
+      expect(await read(await request('/api/channels/inbox/prefs', 'PATCH', { muteLevel }))).toMatchObject({ muteLevel });
+      expect(await read(await request(`${thread}/prefs`, 'PATCH', { muteLevel, lastReadAt: response.createdAt })))
+        .toMatchObject({ muteLevel, participating: true, lastReadAt: response.createdAt });
+      expect((await read<ThreadSummary[]>(await request(threads)))[0]).toMatchObject({ id, muteLevel, unread: false, replyCount: 1 });
+    }
+    await read(await request(`${thread}/prefs`, 'PATCH', { muteLevel: 'sometimes' }), 400);
+  });
+
+  it('binds a previously unbound run to its first agent root and suppresses duplicate fallbacks', async () => {
+    const { worker } = await start();
+    const legacy = await read<Run>(await submit(), 202);
+    await worker.tick();
+    const initial = await root('Initial status', legacy.id);
+    const id = initial.threadId;
+    if (!id) throw new Error('Missing thread ID');
+    const newThread = await root('Separate announcement', legacy.id);
+    const update = await reply(id, 'Intermediate status', legacy.id);
+    const bound = await read<Run>(await request(`/api/runs/${legacy.id}`));
+    expect(bound).toMatchObject({ threadId: id, sessionId: initial.producingSessionId });
+    expect(newThread).toMatchObject({ actorType: 'internal_agent', actorId: bound.targetId });
+    expect(newThread.producingSessionId).toBeUndefined();
+    expect(update.producingSessionId).toBe(bound.sessionId);
+    await read(await request(`/api/threads/${newThread.threadId}/messages`, 'POST', { content: 'Wrong thread', runId: legacy.id }), 409);
+    clock += 20;
+    await worker.tick();
+    expect(await read(await request(`/api/threads/${id}/messages`))).toEqual([initial, update]);
+    expect(await read(await request(`/api/threads/${newThread.threadId}/messages`))).toEqual([newThread]);
+  });
+
+  it('binds a root posted during submission and retains the binding when the remote handle arrives', async () => {
+    const store = await FileStore.open(directory);
+    const fake = new FakeHarnessAdapter(1000);
+    const gates = new EventEmitter();
+    const entered = once(gates, 'entered');
+    const release = once(gates, 'release');
+    const actualSubmit = fake.submit.bind(fake);
+    vi.spyOn(fake, 'submit').mockImplementation(async (agent, input) => {
+      gates.emit('entered');
+      await release;
+      return actualSubmit(agent, input);
+    });
+    const runs = new RunService(store, { fake, boat: fake });
+    const initial = await runs.submitRun(localOwner, { channelId: 'inbox', input: 'Legacy dispatch' });
+    const dispatch = runs.processRun(initial);
+    try {
+      await entered;
+      const root = await runs.post(localOwner, { channelId: 'inbox', runId: initial.id, content: 'Posted during submission' });
+      expect(root).toMatchObject({ producingSessionId: expect.any(String) });
+      gates.emit('release');
+      await dispatch;
+      const running = await runs.get(localOwner, initial.id);
+      expect(running).toMatchObject({ status: 'running', threadId: root.threadId, sessionId: root.producingSessionId });
+      expect(await store.query(reader => reader.find('sessions'))).toMatchObject([
+        { id: root.producingSessionId, state: 'opening', conversationId: running.remoteRun?.conversationId },
+      ]);
+    } finally {
+      gates.emit('release');
+      await dispatch;
+    }
+  });
+
+  it('streams committed board changes and resumes after Last-Event-ID', async () => {
+    await start();
+    const first = await request('/api/events');
+    expect(first.headers.get('content-type')).toContain('text/event-stream');
+    const reader = first.body?.pipeThrough(new TextDecoderStream()).getReader();
+    if (!reader) throw new Error('Missing board stream');
+    const ready = await reader.read();
+    expect(ready.value).toContain('event: ready');
+    const created = await root('Stream this');
+    const frame = await reader.read();
+    const cursor = /^id: (.+)$/m.exec(frame.value ?? '')?.[1];
+    if (!cursor) throw new Error('Missing SSE event cursor');
+    expect(frame.value).toContain('event: message.created');
+    expect(frame.value).toContain(created.id);
+    await reader.cancel();
+    const resumed = await request('/api/events', 'GET', undefined, { 'Last-Event-ID': cursor });
+    const tailReader = resumed.body?.pipeThrough(new TextDecoderStream()).getReader();
+    if (!tailReader) throw new Error('Missing resumed stream');
+    try {
+      let tail = '';
+      while (!tail.includes('event: thread.updated')) tail += (await tailReader.read()).value;
+      expect(tail).toContain(created.threadId);
+      expect(tail).not.toContain(`id: ${cursor}\n`);
+    } finally {
+      await tailReader.cancel();
     }
   });
 });

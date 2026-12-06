@@ -56,7 +56,7 @@ export class FakeHarnessAdapter implements HarnessAdapter {
     const started = timeline.find(event => event.kind === 'running');
     this.prompts.set(run.remoteRun.promptId, {
       conversationId: run.remoteRun.conversationId,
-      input: run.input,
+      input: run.dispatchPacket ?? run.input,
       startedAt: Date.parse(started?.createdAt ?? run.updatedAt),
       steering: timeline.flatMap(event => event.kind === 'steered' ? [String(event.payload.message)] : []),
     });
@@ -134,6 +134,12 @@ interface BoatEvent {
     is_reverted?: boolean;
     tools?: { use?: { id?: string; name?: string }; result?: { is_error?: boolean } }[];
   };
+}
+
+class BoatRequestError extends Error {
+  constructor(readonly status: number, message: string) {
+    super(message);
+  }
 }
 
 interface BoatOptions {
@@ -295,7 +301,8 @@ export class BoatHarnessAdapter implements HarnessAdapter {
     if (!response.ok) {
       const detail: unknown = await response.json().catch(() => undefined);
       const message = errorText(record(detail)?.error);
-      throw new Error(`Boat ${method} ${path.split('?')[0]} failed (HTTP ${response.status})${message ? `: ${message}` : '.'}`);
+      throw new BoatRequestError(response.status,
+        `Boat ${method} ${path.split('?')[0]} failed (HTTP ${response.status})${message ? `: ${message}` : '.'}`);
     }
     const content = await response.text();
     return JSON.parse(content || 'null');
@@ -368,7 +375,15 @@ export class BoatHarnessAdapter implements HarnessAdapter {
     requireConversation(remoteRun);
     const { path } = this.sandbox(remoteRun.sandboxId);
     if (!remoteRun.promptId) throw new Error('promptId is required for Boat prompt status.');
-    const promptRun = decodePromptRun(await this.request(`${path}/prompts/${encodeURIComponent(remoteRun.promptId)}`));
+    let promptRun;
+    try {
+      promptRun = decodePromptRun(await this.request(`${path}/prompts/${encodeURIComponent(remoteRun.promptId)}`));
+    } catch (error) {
+      if (error instanceof BoatRequestError && (error.status === 404 || error.status === 410)) {
+        return { state: 'failed', error: 'The Boat sandbox or prompt is no longer available.' };
+      }
+      throw error;
+    }
     if (!promptRun.done || ['sending', 'queued', 'running'].includes(promptRun.status)) return { state: 'running' };
     if (promptRun.status === 'interrupted') return { state: 'cancelled' };
     if (promptRun.status === 'failed') {

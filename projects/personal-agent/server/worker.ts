@@ -1,24 +1,45 @@
+import type { Run } from '../shared/domain.js';
 import type { RunService } from './runs.js';
 
 export class Worker {
-  private pending?: Promise<void>;
+  private scanning?: Promise<Promise<void>[]>;
+  private readonly processing = new Map<string, Promise<void>>();
+  private legacy?: Promise<void>;
   private timer?: ReturnType<typeof setInterval>;
 
   constructor(private readonly runs: RunService, private readonly interval = 100) {}
 
-  tick() {
-    if (this.pending) return this.pending;
-    this.pending = this.process().finally(() => { this.pending = undefined; });
-    return this.pending;
+  async tick() {
+    this.scanning ??= this.schedule().finally(() => { this.scanning = undefined; });
+    await Promise.all(await this.scanning);
   }
 
-  private async process() {
-    for (const run of await this.runs.activeRuns()) {
-      try {
-        await this.runs.processRun(run);
-      } catch (error) {
-        console.error(`Run ${run.id} worker error:`, error);
+  private async schedule() {
+    const active = await this.runs.activeRuns();
+    const legacy = active.filter(run => !run.triggerMessageId);
+    if (legacy.length && !this.legacy) {
+      this.legacy = (async () => {
+        for (const run of legacy) await this.process(run);
+      })().finally(() => { this.legacy = undefined; });
+    }
+    const jobs = this.legacy ? [this.legacy] : [];
+    for (const run of active) {
+      if (!run.triggerMessageId) continue;
+      let job = this.processing.get(run.id);
+      if (!job) {
+        job = this.process(run).finally(() => { this.processing.delete(run.id); });
+        this.processing.set(run.id, job);
       }
+      jobs.push(job);
+    }
+    return jobs;
+  }
+
+  private async process(run: Run) {
+    try {
+      await this.runs.processRun(run);
+    } catch (error) {
+      console.error(`Run ${run.id} worker error:`, error);
     }
   }
 
@@ -32,6 +53,8 @@ export class Worker {
   async stop() {
     clearInterval(this.timer);
     this.timer = undefined;
-    await this.pending;
+    const scheduled = await this.scanning;
+    await Promise.all(scheduled ?? [...this.processing.values(), this.legacy]);
+    await this.runs.drainProcessing();
   }
 }

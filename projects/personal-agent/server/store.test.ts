@@ -5,6 +5,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import pg from 'pg';
 import { expect, it, vi } from 'vitest';
+import { Board, requireChannel } from './board.js';
 import { FakeHarnessAdapter } from './boat.js';
 import { migrations } from './migrate.mjs';
 import { RunService } from './runs.js';
@@ -16,8 +17,14 @@ it('lists every SQL migration exactly once in filename order', async () => {
   expect(migrations).toEqual(files.filter(file => file.endsWith('.sql')).sort());
 });
 
+function gate<T>() {
+  let resolve!: (value: T) => void;
+  const promise = new Promise<T>(done => { resolve = done; });
+  return { promise, resolve };
+}
+
 async function targets(store: Store) {
-  return store.read(state => Object.fromEntries(state.targets.map(target => [target.id, target])));
+  return store.query(async reader => Object.fromEntries((await reader.find('targets')).map(target => [target.id, target])));
 }
 
 it('syncs seeded sandbox IDs and preserves FileStore agent edits across restarts', async () => {
@@ -30,9 +37,12 @@ it('syncs seeded sandbox IDs and preserves FileStore agent edits across restarts
       'main-personal-agent': { name: 'Main', adapter: 'boat', sandboxId: 'box1', enabled: false },
       'main-dev': { name: 'Main Dev', adapter: 'boat', enabled: false },
     });
-    await unconfigured.transact(state => {
-      state.targets.find(agent => agent.id === 'main-personal-agent')!.name = 'Personal agent';
-      state.targets.find(agent => agent.id === 'main-dev')!.name = 'Development';
+    await unconfigured.atomic(async writer => {
+      for (const [id, name] of [['main-personal-agent', 'Personal agent'], ['main-dev', 'Development']]) {
+        const agent = await writer.one('targets', { id });
+        if (!agent) throw new Error(`Missing target ${id}`);
+        await writer.save('targets', { ...agent, name });
+      }
     });
     const workspace = new Workspace(unconfigured, 'boat');
     const created = await workspace.createAgent(localOwner, {
@@ -69,7 +79,8 @@ it('removes legacy channel fields and notes from an existing FileStore', async (
     const runs = new RunService(store, { fake, boat: fake });
     const run = await runs.submitRun(localOwner, { channelId: channel.id, input: 'Keep this run' });
     await runs.processRun(run);
-    const state = await store.read(snapshot => snapshot);
+    const file = join(directory, 'state.json');
+    const state = JSON.parse(await readFile(file, 'utf8')) as import('./store.js').State;
     const legacy = {
       ...state,
       channels: state.channels.map(item => ({
@@ -77,11 +88,9 @@ it('removes legacy channel fields and notes from an existing FileStore', async (
       })),
       notes: [{ id: 'legacy-note', channelId: channel.id, title: 'Old note', body: 'Old content' }],
     };
-    const file = join(directory, 'state.json');
     await writeFile(file, JSON.stringify(legacy));
 
-    const reopened = await FileStore.open(directory);
-    expect(await reopened.read(snapshot => snapshot)).toEqual(state);
+    await FileStore.open(directory);
     expect(JSON.parse(await readFile(file, 'utf8'))).toEqual(state);
   } finally {
     await rm(directory, { recursive: true, force: true });
@@ -114,11 +123,20 @@ it.skipIf(!databaseUrl)('auto-migrates PostgreSQL and preserves channels, runs, 
         INSERT INTO targets (id, workspace_id, name, adapter, harness, max_depth) VALUES
           ('fake-local', 'local', 'Fake local', 'fake', 'fake', 2),
           ('main-personal-agent', 'local', 'Personal agent', 'boat', 'codex', 2),
-          ('main-dev', 'local', 'Development', 'boat', 'codex', 2);
+          ('main-dev', 'local', 'Development', 'boat', 'codex', 2),
+          ('alias-owner', 'local', 'Alias owner', 'fake', 'fake', 2),
+          ('alias-owner-2', 'local', 'Other alias', 'fake', 'fake', 2),
+          ('scout-a', 'local', 'Scout!', 'fake', 'fake', 2),
+          ('scout-b', 'local', 'Scout?', 'fake', 'fake', 2),
+          ('alias-test', 'local', 'Alias Owner.', 'fake', 'fake', 2),
+          ('scout-c', 'elsewhere', 'Scout?', 'fake', 'fake', 2);
         INSERT INTO channels (id, workspace_id, owner_id, slug, name)
           VALUES ('inbox', 'local', 'owner', 'inbox', 'Inbox');
         INSERT INTO runs (id, workspace_id, owner_id, channel_id, correlation_token, target_id, adapter, harness, status, input)
           VALUES ('legacy-run', 'local', 'owner', 'inbox', 'legacy-run', 'fake-local', 'fake', 'fake', 'completed', 'Legacy prompt');
+        INSERT INTO messages (id, channel_id, run_id, author_type, author_name, content, created_at) VALUES
+          ('legacy-root', 'inbox', 'legacy-run', 'user', 'You', 'Legacy prompt', '2025-01-01T12:00:00.000001Z'),
+          ('legacy-reply', 'inbox', 'legacy-run', 'agent', 'Local Agent', 'Legacy answer', '2025-01-01T12:00:00.000002Z');
       `);
     } finally {
       await legacy.end();
@@ -130,6 +148,10 @@ it.skipIf(!databaseUrl)('auto-migrates PostgreSQL and preserves channels, runs, 
       'fake-local': { name: 'Local Agent' },
       'main-personal-agent': { name: 'Main' },
       'main-dev': { name: 'Main Dev' },
+      'scout-a': { handle: 'scout' },
+      'scout-b': { handle: 'scout-2' },
+      'scout-c': { handle: 'scout' },
+      'alias-test': { handle: 'alias-owner-3' },
     });
     const created = await workspace.createAgent(localOwner, { name: 'Scout', harness: 'pi', model: 'quick' });
     await workspace.updateAgent(localOwner, 'main-personal-agent', {
@@ -151,19 +173,41 @@ it.skipIf(!databaseUrl)('auto-migrates PostgreSQL and preserves channels, runs, 
     );
     expect(await workspace.channels(localOwner)).toContainEqual(channel);
 
+    const board = new Board(first);
+    expect(await board.threads(localOwner, 'inbox', 'open')).toEqual([expect.objectContaining({
+      id: 'legacy:inbox', rootMessageId: 'legacy-root', rootSnippet: 'Legacy prompt', replyCount: 1,
+      lastActivityAt: '2025-01-01T12:00:00.000002Z', participantIds: ['fake-local', 'owner'],
+    })]);
+    expect(await board.messages(localOwner, 'legacy:inbox')).toMatchObject([
+      { id: 'legacy-root', actorType: 'human' }, { id: 'legacy-reply', actorType: 'internal_agent', parentMessageId: 'legacy-root' },
+    ]);
     const other = await open();
-    const extendDescription = (store: Store) => store.transact(state => {
-      state.channels.find(item => item.id === channel.id)!.description += '!';
+    expect(created.handle).toBe('scout-3');
+    const allocated = await Promise.all([
+      workspace.createAgent(localOwner, { name: 'Scout.' }),
+      new Workspace(other).createAgent(localOwner, { name: 'Scout#' }),
+    ]);
+    expect(allocated.map(agent => agent.handle).sort()).toEqual(['scout-4', 'scout-5']);
+    const update = await workspace.createAgent(localOwner, { name: 'Reviewer' });
+    expect(await other.atomic(writer => writer.save('targets', { ...update, handle: 'scout' })))
+      .toMatchObject({ handle: 'scout-6' });
+    const extendDescription = (store: Store) => store.atomic(async writer => {
+      const current = await requireChannel(writer, localOwner, channel.id, true);
+      await writer.save('channels', { ...current, description: current.description + '!' });
     });
     await Promise.all(Array.from({ length: 20 }, (_, index) => extendDescription(index % 2 ? first : other)));
     expect(await workspace.channels(localOwner)).toContainEqual({ ...channel, description: '!'.repeat(20) });
-    await expect(first.transact(state => {
-      state.channels.splice(0, 1);
+    await expect(first.atomic(async writer => {
+      const current = await requireChannel(writer, localOwner, channel.id, true);
+      await writer.save('channels', { ...current, name: 'Rolled back' });
       throw new Error('transaction rejected');
     })).rejects.toThrow('transaction rejected');
-    await expect(first.transact(state => {
-      state.channels.find(item => item.id === channel.id)!.name = 'Rolled back';
-      state.targets.find(item => item.id === 'fake-local')!.maxDepth = -1;
+    await expect(first.atomic(async writer => {
+      const current = await requireChannel(writer, localOwner, channel.id, true);
+      const target = await writer.one('targets', { id: 'fake-local' }, { lock: true });
+      if (!target) throw new Error('Missing local agent');
+      await writer.save('channels', { ...current, name: 'Rolled back' });
+      await writer.save('targets', { ...target, maxDepth: -1 });
     })).rejects.toThrow('check constraint');
     expect((await workspace.channels(localOwner)).find(item => item.id === channel.id)?.name).toBe('Test');
 
@@ -193,7 +237,7 @@ it.skipIf(!databaseUrl)('auto-migrates PostgreSQL and preserves channels, runs, 
     expect(await reopened.agents(localOwner)).toContainEqual(created);
     expect((await reopened.messages(localOwner, channel.id)).map(message => message.authorType)).toEqual(['user', 'agent']);
     const reopenedRuns = new RunService(restarted, { fake, boat: fake }, 'boat');
-    expect(await reopenedRuns.get(localOwner, 'legacy-run')).toMatchObject({ targetId: 'fake-local', status: 'completed' });
+    expect(await reopenedRuns.get(localOwner, 'legacy-run')).toMatchObject({ targetId: 'fake-local', status: 'completed', threadId: 'legacy:inbox' });
     const saved = await reopenedRuns.events(localOwner, run.id);
     expect(saved.run).toMatchObject({ status: 'completed', newConversation: true });
     expect(saved.events.map(event => event.seq)).toEqual([1, 2, 3, 4, 5, 6]);
@@ -271,3 +315,444 @@ it.skipIf(!databaseUrl)('preserves a live dispatch across PostgreSQL instances d
     }
   }
 }, 30_000);
+
+it.skipIf(!databaseUrl)('serializes appends per thread across Postgres pools and uses a precise replay cursor', async () => {
+  if (!databaseUrl) throw new Error('A PostgreSQL test URL is required.');
+  const admin = new pg.Pool({ connectionString: databaseUrl });
+  const schema = 'pa_test_' + randomUUID().replaceAll('-', '');
+  const isolated = new URL(databaseUrl);
+  isolated.searchParams.set('options', `-c search_path=${schema}`);
+  const stores: PostgresStore[] = [];
+  const open = async () => {
+    const store = await PostgresStore.open(isolated.href);
+    stores.push(store);
+    return store;
+  };
+
+  try {
+    await admin.query(`CREATE SCHEMA "${schema}"`);
+    const first = await open();
+    const second = await open();
+    let clock = Date.now();
+    const fake = new FakeHarnessAdapter(10, () => clock);
+    const left = new RunService(first, { fake, boat: fake }, 'fake', { ownerId: 'left' });
+    const right = new RunService(second, { fake, boat: fake }, 'fake', { ownerId: 'right' });
+    const root = await left.post(localOwner, { channelId: 'inbox', content: 'Locked root' });
+    const other = await left.post(localOwner, { channelId: 'inbox', content: 'Independent root' });
+    if (!root.threadId || !other.threadId) throw new Error('Missing thread IDs');
+    const threadId = root.threadId;
+    const otherThreadId = other.threadId;
+    const blocker = await admin.connect();
+    try {
+      await blocker.query('BEGIN');
+      await blocker.query(`SELECT id FROM "${schema}".threads WHERE id = $1 FOR UPDATE`, [threadId]);
+      const unblocked = await right.post(localOwner, { threadId: otherThreadId, content: 'Independent reply' });
+      expect(unblocked.threadId).toBe(otherThreadId);
+    } finally {
+      await blocker.query('ROLLBACK');
+      blocker.release();
+    }
+
+    const readiness = gate<void>();
+    const ensureReady = fake.ensureReady.bind(fake);
+    const paused = vi.spyOn(fake, 'ensureReady').mockImplementation(async agent => {
+      await readiness.promise;
+      return ensureReady(agent);
+    });
+    let triggers;
+    try {
+      triggers = await Promise.all(Array.from({ length: 10 }, (_, index) =>
+        (index % 2 ? left : right).post(localOwner, { threadId, content: `@main concurrent mention ${index}` }),
+      ));
+    } finally {
+      readiness.resolve();
+      paused.mockRestore();
+    }
+    const outcomes = triggers.flatMap(message => message.dispatchedAgents ?? []);
+    expect(outcomes.filter(item => item.status === 'received')).toHaveLength(1);
+    expect(outcomes.filter(item => item.status === 'steer_failed')).toHaveLength(9);
+    expect(new Set(outcomes.map(item => item.runId)).size).toBe(1);
+    expect(new Set(triggers.map(message => message.createdAt)).size).toBe(10);
+
+    const board = new Board(first);
+    const sorted = await board.messages(localOwner, threadId);
+    for (let index = 1; index < sorted.length; index++) {
+      expect(await board.messages(localOwner, threadId, sorted[index].id, 1)).toEqual([sorted[index - 1]]);
+    }
+    const [run] = await left.activeRuns();
+    const owner = run.dispatchOwner === 'right' ? right : left;
+    await owner.processRun(run);
+    const late = await right.post(localOwner, { threadId, content: 'One late message' });
+    clock += 10;
+    await left.processRun(run);
+    expect(await first.query(reader => reader.find('sessions', { threadId }))).toMatchObject([
+      { coveredThroughMsgId: sorted.at(-1)?.id, state: 'ready' },
+    ]);
+    await right.post(localOwner, { threadId, content: '@main follow up' });
+    const [next] = await right.activeRuns();
+    await right.processRun(next);
+    const running = await right.get(localOwner, next.id);
+    expect(running.dispatchPacket).toContain(late.content);
+    expect(running.dispatchPacket).not.toContain('Local run complete');
+  } finally {
+    try {
+      await Promise.all(stores.map(store => store.close()));
+      await admin.query(`DROP SCHEMA IF EXISTS "${schema}" CASCADE`);
+    } finally {
+      await admin.end();
+    }
+  }
+}, 15_000);
+
+it('backfills FileStore handles by creation order and allocates around IDs and other handles', async () => {
+  const directory = await mkdtemp(join(tmpdir(), 'pa-store-test-'));
+  try {
+    await FileStore.open(directory);
+    const file = join(directory, 'state.json');
+    const state = JSON.parse(await readFile(file, 'utf8'));
+    const template = state.targets[0];
+    const agent = (id: string, name: string, createdAt: string) => ({
+      ...template, id, name, createdAt, handle: undefined,
+    });
+    state.targets.push(
+      agent('third', 'Scout?', '2025-01-03T00:00:00.000Z'),
+      agent('second', 'Scout!', '2025-01-02T00:00:00.000Z'),
+      agent('first', 'Scout.', '2025-01-01T00:00:00.000Z'),
+      agent('SCOUT-2', 'An ID alias', '2025-01-04T00:00:00.000Z'),
+    );
+    await writeFile(file, JSON.stringify(state));
+    const store = await FileStore.open(directory);
+    expect(await targets(store)).toMatchObject({
+      first: { handle: 'scout' }, second: { handle: 'scout-3' }, third: { handle: 'scout-4' },
+    });
+    const workspace = new Workspace(store);
+    const agents = await Promise.all([
+      workspace.createAgent(localOwner, { name: 'Scout' }),
+      workspace.createAgent(localOwner, { name: 'Scout#' }),
+    ]);
+    expect(agents.map(item => item.handle).sort()).toEqual(['scout-5', 'scout-6']);
+    const reviewer = await workspace.createAgent(localOwner, { name: 'Reviewer' });
+    expect(await store.atomic(writer => writer.save('targets', { ...reviewer, handle: 'Scout' })))
+      .toMatchObject({ handle: 'scout-7' });
+  } finally {
+    await rm(directory, { recursive: true, force: true });
+  }
+});
+
+async function withPostgresStores(test: (context: {
+  first: PostgresStore; second: PostgresStore; admin: pg.Pool; schema: string;
+}) => Promise<void>) {
+  if (!databaseUrl) throw new Error('A PostgreSQL test URL is required.');
+  const admin = new pg.Pool({ connectionString: databaseUrl });
+  const schema = 'pa_test_' + randomUUID().replaceAll('-', '');
+  const isolated = new URL(databaseUrl);
+  isolated.searchParams.set('options', `-c search_path=${schema}`);
+  const stores: PostgresStore[] = [];
+  const open = async (label: string) => {
+    isolated.searchParams.set('application_name', `${schema}_${label}`);
+    const store = await PostgresStore.open(isolated.href);
+    stores.push(store);
+    return store;
+  };
+
+  try {
+    await admin.query(`CREATE SCHEMA "${schema}"`);
+    const first = await open('first');
+    const second = await open('second');
+    await test({ first, second, admin, schema });
+  } finally {
+    try {
+      await Promise.all(stores.map(store => store.close()));
+      await admin.query(`DROP SCHEMA IF EXISTS "${schema}" CASCADE`);
+    } finally {
+      await admin.end();
+    }
+  }
+}
+
+async function checkConversationOwnership(store: Store) {
+  const fake = new FakeHarnessAdapter(0);
+  const runs = new RunService(store, { fake, boat: fake });
+  const submit = vi.spyOn(fake, 'submit');
+  const completeLegacy = async () => {
+    const run = await runs.submitRun(localOwner, { channelId: 'inbox', input: 'Legacy turn' });
+    await runs.processRun(run);
+    await runs.processRun(run);
+    return runs.get(localOwner, run.id);
+  };
+  const initial = await completeLegacy();
+  const reused = await completeLegacy();
+  expect(initial.remoteRun).toBeDefined();
+  expect(reused.remoteRun?.conversationId).toBe(initial.remoteRun?.conversationId);
+  const owned = await runs.post(localOwner, { channelId: 'inbox', runId: initial.id, content: 'Owner thread' });
+  const unbound = await runs.post(localOwner, { channelId: 'inbox', runId: reused.id, content: 'Different thread' });
+  if (!owned.threadId || !unbound.threadId) throw new Error('Expected two threads.');
+  expect(owned.producingSessionId).toBeDefined();
+  expect(unbound.producingSessionId).toBeUndefined();
+  expect((await runs.get(localOwner, reused.id)).sessionId).toBeUndefined();
+
+  const duplicateThread = unbound.threadId;
+  await expect(store.atomic(async writer => {
+    const session = await writer.one('sessions', { threadId: owned.threadId });
+    if (!session) throw new Error('Expected a session.');
+    await writer.save('sessions', { ...session, threadId: duplicateThread, id: randomUUID() });
+  })).rejects.toThrow();
+
+  const followup = await runs.post(localOwner, { threadId: unbound.threadId, content: '@main cold hydrate' });
+  const cold = await runs.get(localOwner, followup.dispatchedAgents[0].runId);
+  await runs.processRun(cold);
+  expect(submit.mock.calls[2][1].conversationId).toBeUndefined();
+  expect(submit.mock.calls[2][1].prompt).toContain(unbound.content);
+  const legacy = await completeLegacy();
+  expect(legacy.remoteRun?.conversationId).not.toBe(initial.remoteRun?.conversationId);
+}
+
+it('enforces exclusive conversation ownership and cold-hydrates an unbound FileStore thread', async () => {
+  const directory = await mkdtemp(join(tmpdir(), 'pa-store-test-'));
+  try {
+    await checkConversationOwnership(await FileStore.open(directory));
+  } finally {
+    await rm(directory, { recursive: true, force: true });
+  }
+});
+
+it.skipIf(!databaseUrl)('enforces exclusive conversation ownership with the PostgreSQL unique index', () =>
+  withPostgresStores(({ first }) => checkConversationOwnership(first)), 15_000);
+
+it.skipIf(!databaseUrl)('reserves M1 mentions before readiness and replaces an expired unsubmitted claim', () =>
+  withPostgresStores(async ({ first, second }) => {
+    let clock = Date.now();
+    const stalled = new FakeHarnessAdapter(1000);
+    const ready = new FakeHarnessAdapter(1000);
+    const ensureReady = stalled.ensureReady.bind(stalled);
+    const entered = gate<void>();
+    const release = gate<void>();
+    vi.spyOn(stalled, 'ensureReady').mockImplementation(async agent => {
+      entered.resolve();
+      await release.promise;
+      return ensureReady(agent);
+    });
+    const staleSubmit = vi.spyOn(stalled, 'submit');
+    const newSubmit = vi.spyOn(ready, 'submit');
+    const left = new RunService(first, { fake: stalled, boat: stalled }, 'fake', {
+      ownerId: 'old', dispatchLeaseMs: 1_000, clock: () => clock,
+    });
+    const right = new RunService(second, { fake: ready, boat: ready }, 'fake', {
+      ownerId: 'new', dispatchLeaseMs: 1_000, clock: () => clock,
+    });
+    const post = await left.post(localOwner, { channelId: 'inbox', content: '@main Start' });
+    const { runId } = post.dispatchedAgents[0];
+    const original = await left.get(localOwner, runId);
+    const dispatch = left.processRun(original);
+    try {
+      await entered.promise;
+      expect(await right.get(localOwner, runId)).toMatchObject({
+        status: 'dispatching', dispatchOwner: 'old', dispatchLeaseExpiresAt: new Date(clock + 1_000).toISOString(),
+      });
+      expect((await right.get(localOwner, runId)).dispatchPacket).toBeUndefined();
+      await right.reconcileInFlightRuns();
+      expect(newSubmit).not.toHaveBeenCalled();
+      clock += 1_001;
+      await right.reconcileInFlightRuns();
+      expect(await right.get(localOwner, runId)).toMatchObject({ status: 'running' });
+      expect(newSubmit).toHaveBeenCalledTimes(1);
+    } finally {
+      release.resolve();
+      await dispatch;
+    }
+    expect(staleSubmit).not.toHaveBeenCalled();
+  }), 15_000);
+
+it.skipIf(!databaseUrl)('fences steer and cancel across pools and carries only unseen inputs into the next warm turn', () =>
+  withPostgresStores(async ({ first, second }) => {
+    let clock = Date.now();
+    const fake = new FakeHarnessAdapter(1_000, () => clock);
+    const left = new RunService(first, { fake, boat: fake }, 'fake', { clock: () => clock });
+    const right = new RunService(second, { fake, boat: fake }, 'fake', { clock: () => clock });
+    const board = new Board(second);
+    const post = await left.post(localOwner, { channelId: 'inbox', content: '@main Start' });
+    if (!post.threadId) throw new Error('Expected a thread.');
+    const { threadId } = post;
+    const runId = post.dispatchedAgents[0].runId;
+    const run = await left.get(localOwner, runId);
+    await left.processRun(run);
+    const backlog = [];
+    for (let index = 0; index < 26; index++) {
+      backlog.push(await right.post(localOwner, { threadId, content: `Unseen message ${index}` }));
+    }
+
+    const steerEntered = gate<string>();
+    const steerRelease = gate<void>();
+    const steer = fake.steer.bind(fake);
+    vi.spyOn(fake, 'steer').mockImplementation(async (remote, packet) => {
+      steerEntered.resolve(packet);
+      await steerRelease.promise;
+      await steer(remote, packet);
+    });
+    const delivery = left.post(localOwner, { threadId, content: '@main Use the new material' });
+    let steered;
+    let later;
+    try {
+      const packet = await steerEntered.promise;
+      const inputs = [...packet.matchAll(/"id":"([^"]+)"/g)].map(match => match[1]);
+      expect(inputs.slice(0, -1)).toEqual(backlog.map(message => message.id));
+      const pending = (await board.messages(localOwner, threadId)).at(-1);
+      expect(inputs.at(-1)).toBe(pending?.id);
+      expect(pending?.dispatchedAgents).toMatchObject([{ runId, status: 'steering' }]);
+      clock += 1_001;
+      await right.processRun(run);
+      expect((await right.get(localOwner, runId)).status).toBe('running');
+      await expect(right.cancelRun(localOwner, runId)).rejects.toThrow('no longer available for control');
+      later = await right.post(localOwner, { threadId, content: '@main Left unread during steer' });
+      expect(later.dispatchedAgents).toMatchObject([{ runId, status: 'steer_failed' }]);
+    } finally {
+      steerRelease.resolve();
+      steered = await delivery;
+    }
+    expect(steered.dispatchedAgents).toMatchObject([{ runId, status: 'steered' }]);
+    await right.processRun(run);
+    const [session] = await first.query(reader => reader.find('sessions', { threadId }));
+    expect(session).toMatchObject({ coveredThroughAt: steered.createdAt, coveredThroughMsgId: steered.id, state: 'ready' });
+
+    const next = await right.post(localOwner, { threadId, content: '@main Continue' });
+    const secondRun = await right.get(localOwner, next.dispatchedAgents[0].runId);
+    await right.processRun(secondRun);
+    const running = await right.get(localOwner, secondRun.id);
+    expect(running.sessionId).toBe(session.id);
+    expect(running.dispatchPacket).toContain(later.content);
+    for (const previous of [...backlog, steered]) expect(running.dispatchPacket).not.toContain(previous.id);
+
+    const cancelEntered = gate<void>();
+    const cancelRelease = gate<void>();
+    const interrupt = fake.interrupt.bind(fake);
+    vi.spyOn(fake, 'interrupt').mockImplementation(async remote => {
+      expect(remote.promptId).toBe(running.remoteRun?.promptId);
+      cancelEntered.resolve();
+      await cancelRelease.promise;
+      await interrupt(remote);
+    });
+    const cancellation = right.cancelRun(localOwner, running.id);
+    try {
+      await cancelEntered.promise;
+      clock += 1_001;
+      await left.processRun(running);
+      expect((await left.get(localOwner, running.id)).status).toBe('running');
+      expect((await left.post(localOwner, { threadId, content: '@main Keep going' })).dispatchedAgents)
+        .toMatchObject([{ runId: running.id, status: 'steer_failed' }]);
+    } finally {
+      cancelRelease.resolve();
+      expect((await cancellation).status).toBe('cancelled');
+    }
+    const cold = await left.post(localOwner, { threadId, content: '@main New conversation' });
+    const third = await left.get(localOwner, cold.dispatchedAgents[0].runId);
+    await left.processRun(third);
+    expect((await left.get(localOwner, third.id)).remoteRun?.conversationId).not.toBe(session.conversationId);
+  }), 15_000);
+
+it.skipIf(!databaseUrl)('keeps an expired steer on its quarantined conversation even if delivery returns late', () =>
+  withPostgresStores(async ({ first, second }) => {
+    let clock = Date.now();
+    const fake = new FakeHarnessAdapter(10_000, () => clock);
+    const options = { clock: () => clock, dispatchLeaseMs: 1_000 };
+    const left = new RunService(first, { fake, boat: fake }, 'fake', options);
+    const right = new RunService(second, { fake, boat: fake }, 'fake', options);
+    const root = await left.post(localOwner, { channelId: 'inbox', content: '@main Start' });
+    if (!root.threadId) throw new Error('Expected a thread.');
+    const { threadId } = root;
+    const run = await left.get(localOwner, root.dispatchedAgents[0].runId);
+    await left.processRun(run);
+    const old = await left.get(localOwner, run.id);
+    const entered = gate<void>();
+    const release = gate<void>();
+    vi.spyOn(fake, 'steer').mockImplementation(async () => {
+      entered.resolve();
+      await release.promise;
+    });
+    const delivery = left.post(localOwner, { threadId, content: '@main Pending' });
+    try {
+      await entered.promise;
+      clock += 1_001;
+      await right.reconcileInFlightRuns();
+      expect(await right.get(localOwner, run.id)).toMatchObject({ status: 'indeterminate', control: { kind: 'unconfirmed' } });
+      expect((await new Board(second).messages(localOwner, threadId)).at(-1)?.dispatchedAgents)
+        .toMatchObject([{ status: 'steer_failed' }]);
+      const next = await right.post(localOwner, { threadId, content: '@main Continue' });
+      const nextRun = await right.get(localOwner, next.dispatchedAgents[0].runId);
+      await right.processRun(nextRun);
+      expect((await right.get(localOwner, nextRun.id)).remoteRun?.conversationId).not.toBe(old.remoteRun?.conversationId);
+    } finally {
+      release.resolve();
+      expect((await delivery).dispatchedAgents).toMatchObject([{ status: 'steer_failed' }]);
+    }
+    expect(await first.query(reader => reader.find('sessions', { threadId }))).toMatchObject([
+      { generation: 1, state: 'quarantined' }, { generation: 2, state: 'opening' },
+    ]);
+  }), 15_000);
+
+it.skipIf(!databaseUrl)('locks the channel before the run when posting an agent root during dispatch', () =>
+  withPostgresStores(async ({ first, second, admin, schema }) => {
+    const fake = new FakeHarnessAdapter(10_000);
+    const left = new RunService(first, { fake, boat: fake });
+    const right = new RunService(second, { fake, boat: fake });
+    const run = await left.submitRun(localOwner, { channelId: 'inbox', input: 'Race with an agent root' });
+    const blocker = await admin.connect();
+    await blocker.query('BEGIN');
+    await blocker.query(`SELECT id FROM "${schema}".channels WHERE id = 'inbox' FOR NO KEY UPDATE`);
+    const root = right.post(localOwner, { channelId: 'inbox', runId: run.id, content: 'Agent root' });
+    const dispatch = left.processRun(run);
+    try {
+      await vi.waitFor(async () => {
+        const { rows } = await admin.query(
+          `SELECT pid FROM pg_stat_activity WHERE application_name = $1 AND wait_event_type = 'Lock' AND query LIKE '%FROM channels%'`,
+          [`${schema}_second`],
+        );
+        expect(rows).toHaveLength(1);
+      }, { timeout: 2_000 });
+      await blocker.query(`SELECT id FROM "${schema}".runs WHERE id = $1 FOR UPDATE NOWAIT`, [run.id]);
+    } finally {
+      await blocker.query('ROLLBACK');
+      blocker.release();
+      await Promise.all([root, dispatch]);
+    }
+    expect(await left.get(localOwner, run.id)).toMatchObject({
+      threadId: (await root).threadId, status: 'running', sessionId: expect.any(String),
+    });
+  }), 15_000);
+
+it.skipIf(!databaseUrl)('fans out only committed changes across PostgreSQL listeners and reconnects', () =>
+  withPostgresStores(async ({ first, second, admin, schema }) => {
+    const listenerPid = async () => (await admin.query<{ pid: number }>(
+      `SELECT pid FROM pg_stat_activity WHERE application_name = $1 AND query = 'LISTEN board_events'`,
+      [`${schema}_first`],
+    )).rows[0]?.pid;
+    const remote = vi.fn();
+    const local = vi.fn();
+    const unsubscribe = [first.boardEvents.subscribe(localOwner, undefined, remote),
+      second.boardEvents.subscribe(localOwner, undefined, local)];
+    try {
+      const change = { ...localOwner, type: 'channel.updated', entityId: 'inbox' } as const;
+      await expect(second.atomic(async writer => {
+        writer.emit(change);
+        throw new Error('Rolled back');
+      })).rejects.toThrow('Rolled back');
+      await second.atomic(async writer => { writer.emit({ ...change, entityId: 'research' }); });
+      await vi.waitFor(() => expect(remote).toHaveBeenCalledTimes(1));
+      expect(remote).toHaveBeenLastCalledWith(expect.objectContaining({ entityId: 'research' }));
+      expect(local).toHaveBeenCalledTimes(1);
+
+      const pid = await listenerPid();
+      expect(pid).toBeDefined();
+      await admin.query('SELECT pg_terminate_backend($1)', [pid]);
+      await vi.waitFor(async () => {
+        const next = await listenerPid();
+        expect(next).toBeDefined();
+        expect(next).not.toBe(pid);
+      }, { timeout: 3_000 });
+      await second.atomic(async writer => { writer.emit(change); });
+      await vi.waitFor(() => expect(remote).toHaveBeenCalledTimes(2));
+      expect(remote).toHaveBeenLastCalledWith(expect.objectContaining({ entityId: 'inbox' }));
+      expect(local).toHaveBeenCalledTimes(2);
+    } finally {
+      unsubscribe.forEach(stop => stop());
+    }
+  }), 15_000);
