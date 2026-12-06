@@ -62,6 +62,12 @@ test('only Swift changes in the macOS app require the Swift build', () => {
   }
 });
 
+test('UsageBar changes select the macOS Swift job', () => {
+  for (const file of ['Sources/UsageBar/UsageBarApp.swift', 'bundle.py', 'Package.swift']) {
+    check([`projects/usage-bar/${file}`], ['macos_swift']);
+  }
+});
+
 test('Tiny World changes select its tests and lint', () => {
   check(['projects/tiny-world/pigeonhole.test.mjs'], ['lint', 'tiny_world']);
 });

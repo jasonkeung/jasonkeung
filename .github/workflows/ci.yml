@@ -236,6 +236,8 @@ jobs:
           persist-credentials: false
       - run: swift build
         working-directory: projects/media/macos
+      - run: python3 bundle.py --test && python3 bundle.py
+        working-directory: projects/usage-bar
 
   images:
     needs: changes

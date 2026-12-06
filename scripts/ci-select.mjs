@@ -49,6 +49,8 @@ export function selectJobs(changedFiles, { eventName, forceAll = false } = {}) {
     } else if (file.startsWith('projects/media/macos/')) {
       add(['lint', 'media']);
       if (file.endsWith('.swift')) selected.add('macos_swift');
+    } else if (file.startsWith('projects/usage-bar/')) {
+      selected.add('macos_swift');
     } else if (file.startsWith('projects/media/agent/') || file === 'projects/media/requirements-ci.txt') {
       add(['lint', 'media']);
     } else if (file.startsWith('projects/tiny-world/')) {
