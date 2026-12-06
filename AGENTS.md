@@ -21,3 +21,11 @@ Before using or extending UI SDK primitives:
 - Keep `@layer ui-sdk;` as line 1 of `projects/site/web/src/index.css` (above `@import "tailwindcss";`).
 - Add new shadcn components from `packages/design-system` (`npx shadcn@latest add <component>`). The wildcard `"./*": "./src/*.jsx"` export exposes new subpaths automatically.
 - Use `render` for composition (no `asChild`, no `nativeButton`), no `TooltipProvider`/`DirectionProvider`, and no manual `z-index` hacks on top-layer popups/dialogs.
+
+## Engineering Skills
+
+- [jason-keung-design](.agents/skills/jason-keung-design/SKILL.md) applies when designing, implementing, or reviewing shared UI.
+- [no-comments](.agents/skills/no-comments/SKILL.md) audits a scoped diff for redundant comments, unsafe suppressions, and constraints the code could enforce.
+- [correct](.agents/skills/correct/SKILL.md) addresses recurring mistakes with architecture, types, actionable lint checks, or behavioral tests.
+- [blast-radius](.agents/skills/blast-radius/SKILL.md) traces what a change could break across boundaries and tests the claim its safety depends on.
+- [typescript-best-practices](.agents/skills/typescript-best-practices/SKILL.md) applies whenever you read or edit `.ts` or `.tsx` files.
