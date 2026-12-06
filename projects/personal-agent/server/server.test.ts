@@ -1,4 +1,4 @@
-import { once } from 'node:events';
+import { EventEmitter, once } from 'node:events';
 import { mkdtemp, readdir, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -9,7 +9,7 @@ import { BoatHarnessAdapter, FakeHarnessAdapter } from './boat.js';
 import { createApp } from './main.js';
 import { RunService } from './runs.js';
 import * as storeModule from './store.js';
-import { appendEvent } from './store.js';
+import { appendEvent, FileStore, localOwner } from './store.js';
 
 let directory: string;
 let app: Awaited<ReturnType<typeof createApp>> | undefined;
@@ -327,5 +327,106 @@ describe('Boat configuration', () => {
     const handle = { sandboxId: 'box', promptId: 'prompt', conversationId: '' };
     await expect(adapter.steer(handle, 'test')).rejects.toThrow('conversationId');
     await expect(adapter.interrupt(handle)).rejects.toThrow('conversationId');
+  });
+});
+
+describe('dispatch leases', () => {
+  const dispatchLeaseMs = 45_000;
+
+  async function pauseDispatch() {
+    const store = await FileStore.open(directory);
+    const fake = new FakeHarnessAdapter(0, () => clock);
+    const submit = fake.submit.bind(fake);
+    const gate = new EventEmitter();
+    const entered = once(gate, 'entered');
+    const release = once(gate, 'release');
+    const pausedSubmit = vi.spyOn(fake, 'submit').mockImplementation(async (agent, input) => {
+      gate.emit('entered');
+      await release;
+      return submit(agent, input);
+    });
+    const service = new RunService(store, { fake, boat: fake }, 'fake', {
+      ownerId: 'original', dispatchLeaseMs, clock: () => clock,
+    });
+    const run = await service.submitRun(localOwner, { channelId: 'inbox', input: 'Dispatch once' });
+    const dispatch = service.processRun(run);
+    await Promise.race([
+      entered,
+      dispatch.then(() => { throw new Error('Dispatch finished without entering submit.'); }),
+    ]);
+    return {
+      store, service, run, pausedSubmit,
+      async releaseDispatch() {
+        gate.emit('release');
+        await dispatch;
+      },
+    };
+  }
+
+  it('keeps a live dispatch intact during startup and worker reconciliation', async () => {
+    const { store, service, run, pausedSubmit, releaseDispatch } = await pauseDispatch();
+    const reconcile = vi.fn(async () => undefined);
+    const replacementAdapter = Object.assign(new FakeHarnessAdapter(), { reconcile });
+    const replacement = new RunService(store, { fake: replacementAdapter, boat: replacementAdapter }, 'fake', {
+      clock: () => clock,
+    });
+    try {
+      await replacement.reconcileInFlightRuns();
+      await replacement.processRun(run);
+      expect(await replacement.get(localOwner, run.id)).toMatchObject({
+        status: 'dispatching',
+        dispatchOwner: 'original',
+        dispatchLeaseExpiresAt: new Date(clock + dispatchLeaseMs).toISOString(),
+      });
+      expect(reconcile).not.toHaveBeenCalled();
+    } finally {
+      await releaseDispatch();
+    }
+
+    const running = await service.get(localOwner, run.id);
+    expect(running).toMatchObject({ status: 'running', remoteRun: await pausedSubmit.mock.results[0].value });
+    expect(running).not.toHaveProperty('dispatchOwner');
+    expect(running).not.toHaveProperty('dispatchLeaseExpiresAt');
+    await service.processRun(run);
+    expect(await service.get(localOwner, run.id)).toMatchObject({ status: 'completed', output: expect.stringContaining(run.input) });
+    expect(pausedSubmit).toHaveBeenCalledTimes(1);
+  });
+
+  it.each([
+    { path: 'worker', found: true },
+    { path: 'worker', found: false },
+    { path: 'startup', found: true },
+    { path: 'startup', found: false },
+  ])('recovers an expired lease through $path (remote handle found: $found)', async ({ path, found }) => {
+    const { store, run, pausedSubmit, releaseDispatch } = await pauseDispatch();
+    const handle = { sandboxId: 'fake-main-personal-agent', conversationId: 'recovered', promptId: 'recovered' };
+    const reconcile = vi.fn(async () => found ? handle : undefined);
+    const fake = Object.assign(new FakeHarnessAdapter(), { reconcile });
+    const replacement = new RunService(store, { fake, boat: fake }, 'fake', { clock: () => clock });
+
+    try {
+      await replacement.reconcileInFlightRuns();
+      expect(reconcile).not.toHaveBeenCalled();
+      clock += dispatchLeaseMs;
+      if (path === 'worker') await replacement.processRun(run);
+      else await replacement.reconcileInFlightRuns();
+
+      expect(reconcile).toHaveBeenCalledExactlyOnceWith(
+        expect.objectContaining({ sandboxId: handle.sandboxId }), run.correlationToken,
+      );
+      const recovered = await replacement.events(localOwner, run.id);
+      const status = found ? 'running' : 'indeterminate';
+      expect(recovered.run.status).toBe(status);
+      expect(recovered.run.remoteRun).toEqual(found ? handle : undefined);
+      expect(recovered.run).not.toHaveProperty('dispatchOwner');
+      expect(recovered.run).not.toHaveProperty('dispatchLeaseExpiresAt');
+      expect(recovered.events.map(event => event.kind)).toEqual(['queued', 'dispatching', status]);
+
+      await releaseDispatch();
+      expect(await pausedSubmit.mock.results[0].value).not.toEqual(handle);
+      expect(await replacement.events(localOwner, run.id)).toEqual(recovered);
+    } finally {
+      await releaseDispatch();
+    }
   });
 });

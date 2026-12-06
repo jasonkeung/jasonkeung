@@ -184,7 +184,7 @@ const tables = [
   { key: 'targets', name: 'targets', order: 'created_at, id',
     columns: 'id workspace_id name description adapter harness sandbox_id credential_profile max_depth enabled config created_at updated_at seed_overrides' },
   { key: 'runs', name: 'runs', order: 'created_at, id',
-    columns: 'id workspace_id owner_id channel_id parent_run_id depth idempotency_key new_conversation correlation_token target_id adapter harness status input output error remote_run remote_cursor created_at updated_at completed_at' },
+    columns: 'id workspace_id owner_id channel_id parent_run_id depth idempotency_key new_conversation correlation_token target_id adapter harness status input output error remote_run remote_cursor dispatch_owner dispatch_lease_expires_at created_at updated_at completed_at' },
   { key: 'messages', name: 'messages', order: "created_at, (author_type = 'agent'), id",
     columns: 'id channel_id run_id author_type author_name content ui_blocks created_at' },
   { key: 'events', name: 'run_events', order: 'run_id, seq',
