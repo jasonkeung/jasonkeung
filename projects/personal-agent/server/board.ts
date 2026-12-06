@@ -1,0 +1,153 @@
+import { randomUUID } from 'node:crypto';
+import { type ChannelPrefs, type Message, type MuteLevel, type Scope, type Thread, type ThreadPrefs, type ThreadSummary } from '../shared/domain.js';
+import { HttpError } from './http-error.js';
+import { now, scopeOf, timestampKey, type RowLock, type Store, type StoreReader, type StoreWriter } from './store.js';
+
+export const muteLevels: readonly MuteLevel[] = ['all', 'mentions', 'none'];
+export const threadStatuses = ['open', 'resolved', 'all'] as const;
+type ThreadStatus = typeof threadStatuses[number];
+type PrefsPatch = Pick<Partial<ChannelPrefs>, 'muteLevel' | 'lastReadAt'>;
+
+export async function requireChannel(reader: StoreReader, scope: Scope, id: string, lock: RowLock = false) {
+  const channel = await reader.one('channels', { ...scopeOf(scope), id }, { lock });
+  if (!channel) throw new HttpError(404, 'Channel not found.');
+  return channel;
+}
+
+export async function requireThread(reader: StoreReader, scope: Scope, id: string, lock = false) {
+  const thread = await reader.one('threads', { ...scopeOf(scope), id }, { lock });
+  if (!thread) throw new HttpError(404, 'Thread not found.');
+  return thread;
+}
+
+export async function createThread(writer: StoreWriter, scope: Scope, channelId: string, actorId: string) {
+  const timestamp = now();
+  const thread: Thread = {
+    ...scopeOf(scope), channelId, id: randomUUID(), rootMessageId: randomUUID(), title: '', createdBy: actorId,
+    createdAt: timestamp, lastActivityAt: timestamp, updatedAt: timestamp,
+  };
+  await writer.save('threads', thread);
+  return thread;
+}
+
+export function messageFields(): Pick<Message, 'id' | 'mentions' | 'dispatchedAgents' | 'uiBlocks'> {
+  return { id: randomUUID(), mentions: [], dispatchedAgents: [], uiBlocks: [] };
+}
+
+export async function appendMessage(writer: StoreWriter, thread: Thread, fields: Omit<Message, 'createdAt' | 'channelId' | 'threadId'>) {
+  const root = fields.id === thread.rootMessageId;
+  const timestamp = root ? thread.lastActivityAt : await writer.messageTime(thread);
+  const message: Message = {
+    ...fields, channelId: thread.channelId, threadId: thread.id,
+    parentMessageId: root ? undefined : thread.rootMessageId, createdAt: timestamp,
+  };
+  await writer.save('messages', message);
+  await writer.save('threads', {
+    ...thread, lastActivityAt: timestamp, updatedAt: timestamp, resolvedAt: undefined, resolvedBy: undefined,
+  });
+  const context = { ...scopeOf(thread), channelId: thread.channelId, threadId: thread.id };
+  writer.emit({ ...context, type: 'message.created', entityId: message.id });
+  writer.emit({ ...context, type: 'thread.updated', entityId: thread.id });
+  return message;
+}
+
+export async function markParticipating(writer: StoreWriter, threadId: string, userId: string, lastReadAt?: string) {
+  const previous = await writer.one('threadPrefs', { threadId, userId });
+  await writer.save('threadPrefs', {
+    threadId, userId, muteLevel: 'all', ...previous, participating: true, updatedAt: now(),
+    lastReadAt: lastReadAt ?? previous?.lastReadAt,
+  });
+}
+
+export class Board {
+  constructor(private readonly store: Store) {}
+
+  get events() {
+    return this.store.boardEvents;
+  }
+
+  threads(scope: Scope, channelId: string, status: ThreadStatus) {
+    return this.store.query(async reader => {
+      await requireChannel(reader, scope, channelId);
+      const threads = await reader.find('threads', status === 'open' ? { channelId, resolvedAt: null } : { channelId }, {
+        present: status === 'resolved' ? 'resolvedAt' : undefined,
+        order: ['lastActivityAt', 'id'], descending: true,
+      });
+      if (!threads.length) return [];
+      const ids = threads.map(thread => thread.id);
+      const metrics = await reader.threadMetrics(ids, scope.ownerId);
+      const channelPrefs = await reader.one('channelPrefs', { channelId, userId: scope.ownerId });
+      return threads.map((thread): ThreadSummary => {
+        const metric = metrics.get(thread.id);
+        const lastReadAt = metric?.lastReadAt ?? channelPrefs?.lastReadAt ?? '';
+        return {
+          ...thread, rootSnippet: metric?.rootSnippet ?? '', replyCount: metric?.replyCount ?? 0,
+          activeRunCount: metric?.activeRunCount ?? 0, participantIds: metric?.participantIds ?? [],
+          muteLevel: metric?.muteLevel ?? 'all',
+          unread: timestampKey(thread.lastActivityAt) > timestampKey(lastReadAt),
+        };
+      });
+    });
+  }
+
+  messages(scope: Scope, threadId: string, before?: string, limit = 50, rootOnly = false) {
+    return this.store.query(async reader => {
+      const thread = await requireThread(reader, scope, threadId);
+      if (rootOnly) return thread.rootMessageId ? reader.find('messages', { threadId, id: thread.rootMessageId }) : [];
+      const cursor = before ? await reader.one('messages', { id: before, threadId }) : undefined;
+      if (before && !cursor) throw new HttpError(400, 'Invalid message cursor.');
+      const newest = await reader.find('messages', { threadId }, { descending: true, limit, before: cursor });
+      return newest.reverse();
+    });
+  }
+
+  resolve(scope: Scope, id: string, resolved: boolean) {
+    return this.store.atomic(async writer => {
+      const thread = await requireThread(writer, scope, id, true);
+      if (Boolean(thread.resolvedAt) === resolved) return thread;
+      const timestamp = now();
+      const next = {
+        ...thread, updatedAt: timestamp, resolvedAt: resolved ? timestamp : undefined,
+        resolvedBy: resolved ? scope.ownerId : undefined,
+      };
+      await writer.save('threads', next);
+      writer.emit({ ...scopeOf(scope), type: 'thread.updated', entityId: id, channelId: thread.channelId, threadId: id });
+      return next;
+    });
+  }
+
+  channelPrefs(scope: Scope, channelId: string) {
+    return this.store.query(async reader => {
+      await requireChannel(reader, scope, channelId);
+      return await reader.one('channelPrefs', { channelId, userId: scope.ownerId }) ??
+        { channelId, userId: scope.ownerId, muteLevel: 'all', updatedAt: now() } satisfies ChannelPrefs;
+    });
+  }
+
+  setChannelPrefs(scope: Scope, channelId: string, patch: PrefsPatch) {
+    return this.store.atomic(async writer => {
+      await requireChannel(writer, scope, channelId, true);
+      const userId = scope.ownerId;
+      const previous = await writer.one('channelPrefs', { channelId, userId });
+      const prefs: ChannelPrefs = { channelId, userId, muteLevel: 'all', ...previous, ...patch, updatedAt: now() };
+      await writer.save('channelPrefs', prefs);
+      writer.emit({ ...scopeOf(scope), type: 'channel.updated', entityId: channelId, channelId });
+      return prefs;
+    });
+  }
+
+  setThreadPrefs(scope: Scope, id: string, patch: PrefsPatch) {
+    return this.store.atomic(async writer => {
+      const thread = await requireThread(writer, scope, id, true);
+      const userId = scope.ownerId;
+      const previous = await writer.one('threadPrefs', { threadId: id, userId });
+      const prefs: ThreadPrefs = {
+        threadId: id, userId, muteLevel: 'all', participating: false, ...previous, ...patch, updatedAt: now(),
+      };
+      await writer.save('threadPrefs', prefs);
+      writer.emit({ ...scopeOf(scope), type: 'thread.updated', entityId: id, threadId: id, channelId: thread.channelId });
+      return prefs;
+    });
+  }
+}
+

@@ -2,7 +2,7 @@ import { useState, type FormEvent } from 'react';
 import { Button } from '@jasonkeung/design-system/button';
 import { Input } from '@jasonkeung/design-system/input';
 import { SegmentedControl, SegmentedControlItem } from '@jasonkeung/design-system/segmented-control';
-import { Box, Check, ChevronRight, Hash, LogOut, Pencil, Plus } from 'lucide-react';
+import { Box, ChevronRight, Hash, LogOut, Pencil, Plus } from 'lucide-react';
 import type { Agent, AgentCreation, AgentUpdate, Channel } from '../../shared/domain.js';
 import { errorMessage } from '../api.js';
 import { isTheme, type Theme } from '../theme.js';
@@ -14,8 +14,6 @@ interface NavigationProps {
   onChannel: (id: string) => void;
   agents: Agent[];
   boatMode?: boolean;
-  agentId: string;
-  onAgent: (id: string) => void;
   onCreateAgent: (fields: AgentCreation) => Promise<void>;
   onEditAgent: (id: string, fields: AgentUpdate) => Promise<void>;
   onCreate: (name: string) => Promise<void>;
@@ -27,7 +25,7 @@ interface NavigationProps {
 }
 
 export function Sidebar({
-  channels, current, onChannel, agents, boatMode, agentId, onAgent, onCreateAgent, onEditAgent,
+  channels, current, onChannel, agents, boatMode, onCreateAgent, onEditAgent,
   onCreate, onSignOut, theme, onThemeChange, mobile, hidden,
 }: NavigationProps) {
   const [creating, setCreating] = useState(false);
@@ -96,17 +94,14 @@ export function Sidebar({
         {editor === 'new' && <AgentForm key="new" {...agentForm} />}
         <ul>
           {agents.map(agent => {
-            const caption = [agent.harness, agent.sandboxId, !agent.enabled && 'Disabled'].filter(Boolean).join(' · ');
+            const caption = [`@${agent.handle ?? agent.id}`, agent.harness, !agent.enabled && 'Disabled'].filter(Boolean).join(' · ');
             return (
               <li key={agent.id}>
                 <div className="agent-row">
-                  <Button type="button" className="navigation-item agent-item" variant="ghost"
-                    aria-label={agent.name} aria-description={caption}
-                    aria-pressed={agentId === agent.id} disabled={!agent.enabled} onClick={() => onAgent(agent.id)}>
-                    <Box aria-hidden="true" />
+                  <div className="navigation-item agent-item">
+                    <Box size={16} aria-hidden="true" />
                     <span>{agent.name}<small className="technical">{caption}</small></span>
-                    {agentId === agent.id && <Check className="agent-check" aria-hidden="true" />}
-                  </Button>
+                  </div>
                   <Button type="button" className="edit-agent" variant="ghost" size="icon"
                     aria-label={`Edit ${agent.name}`} aria-expanded={editor === agent.id} onClick={() => toggleEditor(agent.id)}>
                     <Pencil aria-hidden="true" />

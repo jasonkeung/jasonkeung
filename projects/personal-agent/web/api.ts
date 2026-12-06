@@ -1,8 +1,33 @@
-import type { Agent, RunEvent } from '../shared/domain.js';
+import type { Agent } from '../shared/domain.js';
 
 export class ApiError extends Error {
   constructor(readonly status: number, message: string) {
     super(message);
+  }
+}
+
+async function readFrames(response: Response, onFrame: (frame: string[]) => void) {
+  if (!response.body || !response.headers.get('Content-Type')?.includes('text/event-stream')) {
+    throw new Error('Workspace event stream is unavailable.');
+  }
+  const reader = response.body.pipeThrough(new TextDecoderStream()).getReader();
+  let buffer = '';
+  try {
+    for (;;) {
+      const { value, done } = await reader.read();
+      if (done) return;
+      buffer += value;
+      let boundary = buffer.indexOf('\n\n');
+      while (boundary !== -1) {
+        const frame = buffer.slice(0, boundary).split('\n');
+        buffer = buffer.slice(boundary + 2);
+        onFrame(frame);
+        boundary = buffer.indexOf('\n\n');
+      }
+    }
+  } finally {
+    await reader.cancel().catch(() => {});
+    reader.releaseLock();
   }
 }
 
@@ -20,7 +45,8 @@ export function createClient(token: string) {
   return {
     async agents(signal: AbortSignal) {
       const response = await check(await fetch('/api/agents', { headers: authorization, signal }));
-      return { agents: await response.json() as Agent[], boatMode: response.headers.get('X-Agent-Mode') === 'boat' };
+      const agents: Agent[] = await response.json();
+      return { agents, boatMode: response.headers.get('X-Agent-Mode') === 'boat' };
     },
     async request<T>(path: string, method = 'GET', body?: unknown, signal?: AbortSignal): Promise<T> {
       const response = await check(await fetch(`/api${path}`, {
@@ -30,31 +56,16 @@ export function createClient(token: string) {
       }));
       return response.json();
     },
-    async stream(id: string, after: number, signal: AbortSignal, onEvent: (event: RunEvent) => void) {
-      const response = await check(await fetch(`/api/runs/${id}/events?after=${after}`, {
-        signal, headers: { ...authorization, Accept: 'text/event-stream' },
+    async boardEvents(after: string | undefined, signal: AbortSignal, onEvent: (type: string, id?: string) => void) {
+      const response = await check(await fetch('/api/events', {
+        headers: { ...authorization, Accept: 'text/event-stream', ...(after ? { 'Last-Event-ID': after } : {}) },
+        signal,
       }));
-      if (!response.body) throw new Error('Run stream is unavailable.');
-      const reader = response.body.pipeThrough(new TextDecoderStream()).getReader();
-      let buffer = '';
-      try {
-        for (;;) {
-          const { value, done } = await reader.read();
-          if (done) return;
-          buffer += value;
-          let boundary;
-          while ((boundary = buffer.indexOf('\n\n')) !== -1) {
-            const frame = buffer.slice(0, boundary);
-            buffer = buffer.slice(boundary + 2);
-            if (frame.startsWith('event: run-end')) return;
-            const data = frame.split('\n').find(line => line.startsWith('data: '));
-            if (data) onEvent(JSON.parse(data.slice(6)));
-          }
-        }
-      } finally {
-        await reader.cancel().catch(() => {});
-        reader.releaseLock();
-      }
+      await readFrames(response, frame => {
+        const type = frame.find(line => line.startsWith('event: '))?.slice(7);
+        const id = frame.find(line => line.startsWith('id: '))?.slice(4);
+        if (type) onEvent(type, id);
+      });
     },
   };
 }

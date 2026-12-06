@@ -1,86 +1,54 @@
 import { useEffect, useState } from 'react';
-import { Badge } from '@jasonkeung/design-system/badge';
-import { Button } from '@jasonkeung/design-system/button';
-import { PanelRightClose } from 'lucide-react';
-import type { Run, RunEvent, Agent } from '../../shared/domain.js';
+import { DialogClose, DialogContent, DialogTitle } from '@jasonkeung/design-system/dialog';
+import { X } from 'lucide-react';
+import type { Run, RunEvent } from '../../shared/domain.js';
 import { errorMessage, type Client } from '../api.js';
-import { Choice } from './Choice.js';
 import { RunStatusBadge } from './RunStatusBadge.js';
 
 const eventTime = new Intl.DateTimeFormat(undefined, { hour: 'numeric', minute: '2-digit', second: '2-digit' });
 
-export function RunsPanel({ runs, lineage, agents, client, onClose, hidden }: {
-  runs: Run[]; lineage: Run[]; agents: Agent[]; client: Client; onClose?: () => void; hidden: boolean;
-}) {
-  const [selection, select] = useState('');
-  const [result, setResult] = useState<{ id: string; events: RunEvent[]; error?: string }>();
-  const run = lineage.find(item => item.id === selection) ?? runs.at(-1);
-  const id = run?.id;
-  const activity = result && result.id === id ? result : undefined;
-  const updatedAt = run?.updatedAt;
+export default function RunsPanel({ id, client, revision }: { id: string; client: Client; revision: number }) {
+  const [result, setResult] = useState<{ run: Run; events: RunEvent[] }>();
+  const [error, setError] = useState('');
   useEffect(() => {
-    if (hidden || !id) return;
     const controller = new AbortController();
-    client.request<RunEvent[]>(`/runs/${id}/events`, 'GET', undefined, controller.signal).then(events => {
-      if (!controller.signal.aborted) setResult({ id, events });
-    }, error => {
-      if (!controller.signal.aborted) setResult({ id, events: [], error: errorMessage(error) });
+    const signal = controller.signal;
+    Promise.all([
+      client.request<Run>(`/runs/${id}`, 'GET', undefined, signal),
+      client.request<RunEvent[]>(`/runs/${id}/events`, 'GET', undefined, signal),
+    ]).then(([run, events]) => {
+      if (!signal.aborted) {
+        setResult({ run, events });
+        setError('');
+      }
+    }, failure => {
+      if (!signal.aborted) setError(errorMessage(failure));
     });
     return () => controller.abort();
-  }, [client, hidden, id, updatedAt]);
+  }, [client, id, revision]);
 
-  const parent = lineage.find(item => item.id === run?.parentRunId);
-  const children = lineage.filter(item => run && item.parentRunId === run.id);
-  const options = [...runs].reverse().map(item => ({ value: item.id, label: item.input.slice(0, 60) }));
-  if (run && !options.some(option => option.value === run.id)) options.push({ value: run.id, label: run.input.slice(0, 60) });
-  return (
-    <aside id="channel-runs" className="runs-panel" aria-label="Channel runs" hidden={hidden}>
-      {onClose && (
-        <div className="runs-heading">
-          <h2>Runs</h2>
-          <Button type="button" size="icon" variant="ghost" aria-label="Hide runs" onClick={onClose}><PanelRightClose aria-hidden="true" /></Button>
-        </div>
-      )}
-      {run ? (
-        <div className="inspector">
-          <Choice label="Inspect run" value={run.id} options={options} onChange={select} />
-          <p className="inspector-prompt">{run.input}</p>
-          <dl>
-            <dt>Status</dt><dd><RunStatusBadge run={run} /></dd>
-            <dt>Agent</dt><dd>{agents.find(agent => agent.id === run.targetId)?.name ?? <code>{run.targetId}</code>}</dd>
-            <dt>Harness</dt><dd><Badge>{run.harness}</Badge></dd>
-            <dt>Depth</dt><dd>{run.depth}</dd>
-            <dt>Run ID</dt><dd><code>{run.id}</code></dd>
-            {run.remoteRun?.conversationId && <><dt>Conversation ID</dt><dd><code>{run.remoteRun.conversationId}</code></dd></>}
-          </dl>
-          {run.parentRunId && (
-            <div className="lineage"><h3>Parent run</h3>{parent
-              ? <Button variant="ghost" onClick={() => select(parent.id)}>{parent.input.slice(0, 45)}</Button>
-              : <code>{run.parentRunId}</code>}</div>
-          )}
-          {!!children.length && (
-            <div className="lineage"><h3>Child runs</h3>{children.map(child => <Button variant="ghost" key={child.id} onClick={() => select(child.id)}>{child.input.slice(0, 45)}</Button>)}</div>
-          )}
-          <h3>Activity</h3>
-          {!activity && <p className="muted" role="status">Loading activity…</p>}
-          {activity?.error && <p role="alert">{activity.error}</p>}
-          {activity && !activity.error && (
-            activity.events.length ? (
-              <ol className="event-list">
-                {activity.events.map(event => {
-                  const detail = event.payload.message ?? event.payload.error;
-                  return (
-                    <li key={event.id}>
-                      <div><strong>{event.kind}</strong> <time dateTime={event.createdAt}>{eventTime.format(new Date(event.createdAt))}</time></div>
-                      {typeof detail === 'string' && detail && <span>{detail}</span>}
-                    </li>
-                  );
-                })}
-              </ol>
-            ) : <p className="muted">No activity yet.</p>
-          )}
-        </div>
-      ) : <p className="inspector muted">Runs appear here after you send a prompt.</p>}
-    </aside>
-  );
+  return <DialogContent className="transcript-drawer" showCloseButton={false} initialFocus="content">
+    <header className="runs-heading">
+      <DialogTitle>Run transcript</DialogTitle>
+      <DialogClose className="transcript-close" aria-label="Close transcript" variant="ghost" size="icon"><X aria-hidden="true" /></DialogClose>
+    </header>
+    <div className="inspector">
+      {error && <p role="alert">{error}</p>}
+      {!result && !error && <p className="muted" role="status">Loading transcript…</p>}
+      {result && <>
+        <div><RunStatusBadge run={result.run} /></div>
+        <p className="inspector-prompt">{result.run.input}</p>
+        <ol className="event-list">
+          {result.events.map(event => {
+            const detail = event.payload.message ?? event.payload.error;
+            return <li key={event.id}>
+              <div><strong>{event.kind}</strong> <time dateTime={event.createdAt}>{eventTime.format(new Date(event.createdAt))}</time></div>
+              {typeof detail === 'string' && detail && <span>{detail}</span>}
+            </li>;
+          })}
+        </ol>
+        {result.run.output && <><h3>Output</h3><div className="transcript-output">{result.run.output}</div></>}
+      </>}
+    </div>
+  </DialogContent>;
 }

@@ -4,6 +4,7 @@ import { createServer, type ServerResponse } from 'node:http';
 import { extname, resolve, sep } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { pipeline } from 'node:stream/promises';
+import { Board } from './board.js';
 import { BoatHarnessAdapter, FakeHarnessAdapter, type HarnessAdapter } from './boat.js';
 import { bearerAuth, createApi, json, type AuthProvider } from './http.js';
 import { HttpError, RunService } from './runs.js';
@@ -79,7 +80,7 @@ export async function createApp(options: {
     if (!options.store) await store.close?.();
     throw error;
   }
-  const api = createApi(options.auth ?? bearerAuth(token), new Workspace(store, harness, boat), runs);
+  const api = createApi(options.auth ?? bearerAuth(token), new Workspace(store, harness, boat), runs, new Board(store));
 
   const server = createServer(async (request, response) => {
     response.setHeader('X-Content-Type-Options', 'nosniff');

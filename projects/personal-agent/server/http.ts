@@ -4,6 +4,7 @@ import type { IncomingMessage, ServerResponse } from 'node:http';
 import { setTimeout } from 'node:timers/promises';
 import { agentHarnesses, isActive, machineTypes, type AgentUpdate, type Data, type Scope } from '../shared/domain.js';
 import { HttpError, type RunService } from './runs.js';
+import { muteLevels, threadStatuses, type Board } from './board.js';
 import { localOwner } from './store.js';
 import type { Workspace } from './workspace.js';
 
@@ -145,7 +146,40 @@ async function streamEvents(
   }
 }
 
-export function createApi(auth: AuthProvider, workspace: Workspace, runs: RunService) {
+function readPrefs(data: Data) {
+  const muteLevel = choice(data, 'muteLevel', muteLevels);
+  const lastReadAt = textField(data, 'lastReadAt', { max: 40 });
+  if (lastReadAt && (!/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(\.\d{1,6})?Z$/.test(lastReadAt) ||
+      !Number.isFinite(Date.parse(lastReadAt)) || lastReadAt.startsWith('0000-') ||
+      new Date(lastReadAt).toISOString().slice(0, 19) !== lastReadAt.slice(0, 19))) throw new HttpError(400, 'Invalid lastReadAt.');
+  return { ...(muteLevel ? { muteLevel } : {}), ...(lastReadAt ? { lastReadAt } : {}) };
+}
+
+function boardStream(request: IncomingMessage, response: ServerResponse, board: Board, scope: Scope) {
+  response.writeHead(200, {
+    'Content-Type': 'text/event-stream; charset=utf-8', 'Cache-Control': 'no-cache, no-transform',
+    'X-Accel-Buffering': 'no',
+  });
+  const send = (frame: string) => {
+    if (response.destroyed) return;
+    if (response.writableLength > 256 * 1024) response.destroy();
+    else response.write(frame);
+  };
+  send('retry: 1500\nevent: ready\ndata: {}\n\n');
+  if (response.destroyed) return;
+  const last = request.headers['last-event-id'];
+  const unsubscribe = board.events.subscribe(scope, typeof last === 'string' ? last : undefined, event => {
+    send(`id: ${event.id}\nevent: ${event.type}\ndata: ${JSON.stringify(event)}\n\n`);
+  });
+  const heartbeat = setInterval(() => send(': heartbeat\n\n'), 15_000);
+  heartbeat.unref();
+  response.once('close', () => {
+    clearInterval(heartbeat);
+    unsubscribe();
+  });
+}
+
+export function createApi(auth: AuthProvider, workspace: Workspace, runs: RunService, board: Board) {
   return async (request: IncomingMessage, response: ServerResponse, url: URL) => {
     const scope = await auth.authenticate(request);
     if (!scope) {
@@ -160,6 +194,28 @@ export function createApi(auth: AuthProvider, workspace: Workspace, runs: RunSer
     const subresource = parts.length === 3 && !!id;
 
     switch (resource) {
+      case 'events':
+        if (collection && method === 'GET') return boardStream(request, response, board, scope);
+        break;
+      case 'threads':
+        if (subresource && action === 'messages' && method === 'GET') {
+          const limit = integer(Number(url.searchParams.get('limit') ?? 50), 'limit');
+          if (limit < 1 || limit > 100) throw new HttpError(400, 'limit must be between 1 and 100.');
+          return json(response, await board.messages(scope, id, url.searchParams.get('before') ?? undefined, limit, url.searchParams.get('root') === '1'));
+        }
+        if (subresource && action === 'messages' && method === 'POST') {
+          const data = await body(request);
+          return json(response, await runs.post(scope, {
+            threadId: id, content: required(data, 'content'), runId: textField(data, 'runId', { max: 100 }),
+          }), 201);
+        }
+        if (subresource && (action === 'resolve' || action === 'reopen') && method === 'POST') {
+          return json(response, await board.resolve(scope, id, action === 'resolve'));
+        }
+        if (subresource && action === 'prefs' && method === 'PATCH') {
+          return json(response, await board.setThreadPrefs(scope, id, readPrefs(await body(request))));
+        }
+        break;
       case 'channels':
         if (collection && method === 'GET') return json(response, await workspace.channels(scope));
         if (collection && method === 'POST') {
@@ -173,6 +229,22 @@ export function createApi(auth: AuthProvider, workspace: Workspace, runs: RunSer
         }
         if (subresource && action === 'messages' && method === 'GET') {
           return json(response, await workspace.messages(scope, id));
+        }
+        if (subresource && action === 'threads' && method === 'GET') {
+          const status = choice({ status: url.searchParams.get('status') ?? 'open' }, 'status', threadStatuses) ?? 'open';
+          return json(response, await board.threads(scope, id, status));
+        }
+        if (subresource && action === 'threads' && method === 'POST') {
+          const data = await body(request);
+          return json(response, await runs.post(scope, {
+            channelId: id, content: required(data, 'content'), runId: textField(data, 'runId', { max: 100 }),
+          }), 201);
+        }
+        if (subresource && action === 'prefs' && method === 'GET') {
+          return json(response, await board.channelPrefs(scope, id));
+        }
+        if (subresource && action === 'prefs' && method === 'PATCH') {
+          return json(response, await board.setChannelPrefs(scope, id, readPrefs(await body(request))));
         }
         break;
       case 'targets':
@@ -202,8 +274,10 @@ export function createApi(auth: AuthProvider, workspace: Workspace, runs: RunSer
         if (collection && method === 'GET') {
           return json(response, await runs.list(scope, {
             channelId: url.searchParams.get('channelId') ?? undefined,
+            threadId: url.searchParams.get('threadId') ?? undefined,
             parentRunId: url.searchParams.get('parentRunId') ?? undefined,
             status: url.searchParams.get('status') ?? undefined,
+            active: url.searchParams.get('active') === '1',
           }));
         }
         if (collection && method === 'POST') {
