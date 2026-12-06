@@ -439,6 +439,31 @@ export class RunService {
     return this.deliverDispatch(saved);
   }
 
+  async delegateVoice(scope: Scope, threadId: string, agentId: string, instruction: string, callId: string) {
+    const saved = await this.store.atomic(async writer => {
+      const user = await writer.one('workspaceUsers', { id: scope.ownerId, workspaceId: scope.workspaceId }, { lock: true });
+      if (user?.revokedAt) throw new HttpError(403, 'Caller access was revoked.');
+      const thread = await requireThread(writer, scope, threadId, true);
+      const call = await writer.one('voiceCalls', { id: callId, threadId, startedBy: scope.ownerId, status: 'active' }, { lock: true });
+      const agent = await writer.one('targets', {
+        id: agentId, workspaceId: scope.workspaceId, enabled: true, actorKind: 'internal_agent',
+      });
+      if (!call || call.targetId !== agentId || !agent?.ownerUserId || !visibleAgent(agent, scope, this.mode) ||
+          !await channelMembership(writer, { workspaceId: agent.workspaceId, ownerId: agent.ownerUserId }, thread.channelId) ||
+          !await canInvoke(writer, scope, thread.channelId, agent)) {
+        throw new HttpError(403, 'The call can no longer invoke this agent.');
+      }
+      return this.appendAndDispatch(writer, scope, thread, {
+        ...messageFields(), actorType: 'system', authorType: 'system', authorName: 'Voice call', kind: 'system',
+        content: `Voice call delegation to @${agent.handle ?? agent.id}\n\n${instruction}`,
+      }, '', agent);
+    });
+    const message = await this.deliverDispatch(saved);
+    const dispatch = message.dispatchedAgents[0];
+    if (!dispatch?.runId || dispatch.status === 'steer_failed') throw new HttpError(409, dispatch?.error ?? 'Could not delegate work.');
+    return { runId: dispatch.runId, status: dispatch.status };
+  }
+
   async interact(scope: Scope, threadId: string, blockId: string, input: WidgetInteractionInput) {
     await this.store.query(async reader => {
       await requireThread(reader, scope, threadId);
@@ -479,8 +504,8 @@ export class RunService {
   }
 
   private async appendAndDispatch(writer: StoreWriter, scope: Scope, thread: Thread,
-    fields: Parameters<typeof appendMessage>[2], mentionText: string) {
-    const agents = mentionText ? mentionedAgents(mentionText, (await writer.find('targets', {
+    fields: Parameters<typeof appendMessage>[2], mentionText: string, voiceTarget?: Agent) {
+    const agents = voiceTarget ? [voiceTarget] : mentionText ? mentionedAgents(mentionText, (await writer.find('targets', {
       workspaceId: scope.workspaceId, enabled: true,
     })).filter(candidate => visibleAgent(candidate, scope, this.mode))) : [];
     fields.mentions = agents.map(candidate => candidate.id);

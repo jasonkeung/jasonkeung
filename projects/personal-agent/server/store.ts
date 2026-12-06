@@ -5,7 +5,7 @@ import { isDeepStrictEqual } from 'node:util';
 import pg, { type PoolClient } from 'pg';
 import { migrate } from './migrate.mjs';
 import { BoardEventBus, type BoardChange } from './board-events.js';
-import { isActive, widgetBlockId, type AgentToken, type AuthPrincipal, type ChannelAgentPolicy, type ChannelInvite, type ChannelMember, type InboxItem, type WorkspaceUser, type Notification, type PushSubscriptionRecord, type UiBlock, type WidgetStateSnapshot, type Agent, type Channel, type ChannelPrefs, type Data, type Message, type Run, type RunEvent, type Scope, type Thread, type ThreadAgentSession, type ThreadPrefs } from '../shared/domain.js';
+import { isActive, widgetBlockId, type ChannelSurface, type VoiceCall, type AgentToken, type AuthPrincipal, type ChannelAgentPolicy, type ChannelInvite, type ChannelMember, type InboxItem, type WorkspaceUser, type Notification, type PushSubscriptionRecord, type UiBlock, type WidgetStateSnapshot, type Agent, type Channel, type ChannelPrefs, type Data, type Message, type Run, type RunEvent, type Scope, type Thread, type ThreadAgentSession, type ThreadPrefs } from '../shared/domain.js';
 export type { Agent, Channel, Message, Run, RunEvent } from '../shared/domain.js';
 
 export interface State {
@@ -26,6 +26,8 @@ export interface State {
   agentTokens: (AgentToken & { tokenHash: string })[];
   inbox: InboxItem[];
   channelAgents: ChannelAgentPolicy[];
+  surfaces: ChannelSurface[];
+  voiceCalls: VoiceCall[];
 }
 
 export interface Store {
@@ -136,7 +138,7 @@ function seed(harness: Harness, sandboxIds: SandboxIds, env: NodeJS.ProcessEnv):
       defaultAgent('main-dev', 'Main Dev', 'Additional workspace agent', env.BOAT_DEV_HARNESS),
     ],
     messages: [], runs: [], events: [], threads: [], sessions: [], notifications: [], pushSubscriptions: [], channelPrefs: [], threadPrefs: [],
-    workspaceUsers: [defaultUser(createdAt)], channelMembers: [], channelInvites: [], agentTokens: [], inbox: [], channelAgents: [],
+    workspaceUsers: [defaultUser(createdAt)], channelMembers: [], channelInvites: [], agentTokens: [], inbox: [], channelAgents: [], surfaces: [], voiceCalls: [],
   };
 }
 
@@ -282,6 +284,8 @@ export class FileStore implements Store {
     }
     state.threads ??= [];
     state.sessions ??= [];
+    state.surfaces ??= [];
+    state.voiceCalls ??= [];
     state.notifications ??= [];
     state.pushSubscriptions ??= [];
     state.channelPrefs ??= [];
@@ -343,7 +347,7 @@ const tables = {
   runs: { name: 'runs', keys: ['id'], order: 'created_at, id',
     columns: 'id workspace_id owner_id channel_id parent_run_id depth idempotency_key new_conversation correlation_token target_id adapter harness status input output error remote_run remote_cursor dispatch_owner dispatch_lease_expires_at created_at updated_at completed_at thread_id trigger_message_id session_id input_through_at input_through_msg_id dispatch_packet control' },
   messages: { name: 'messages', keys: ['id'], order: 'created_at, id',
-    columns: 'id channel_id run_id author_type author_name content ui_blocks created_at thread_id parent_message_id kind actor_type actor_id owner_user_id producing_session_id mentions dispatched_agents widget_meta' },
+    columns: 'id channel_id run_id author_type author_name content ui_blocks created_at thread_id parent_message_id kind actor_type actor_id owner_user_id producing_session_id mentions dispatched_agents widget_meta call_meta' },
   events: { name: 'run_events', keys: ['id'], order: 'run_id, seq',
     columns: 'id run_id seq kind payload created_at' },
   notifications: { name: 'notifications', keys: ['id'], order: 'created_at, id',
@@ -364,6 +368,10 @@ const tables = {
     columns: 'id workspace_id target_id owner_user_id label token_hash allowed_channel_ids last_used_at revoked_at created_at' },
   inbox: { name: 'external_agent_inbox', keys: ['id'], order: 'created_at, id',
     columns: 'id workspace_id target_id owner_user_id channel_id thread_id message_id mentioned_by excerpt status acked_at created_at' },
+  surfaces: { name: 'channel_surfaces', keys: ['id'], order: 'updated_at DESC, id',
+    columns: 'id workspace_id channel_id kind title state version created_by updated_by created_at updated_at' },
+  voiceCalls: { name: 'voice_calls', keys: ['id'], order: 'started_at DESC, id',
+    columns: 'id workspace_id channel_id thread_id message_id target_id started_by provider model status transcript started_at ended_at' },
   channelAgents: { name: 'channel_agents', keys: ['channel_id', 'target_id'], order: 'channel_id, target_id',
     columns: 'channel_id target_id invoke_policy updated_by updated_at' },
 } satisfies Record<keyof State, { name: string; keys: string[]; order: string; columns: string }>;
@@ -406,6 +414,7 @@ export interface StoreReader {
 export interface StoreWriter extends StoreReader {
   save<K extends Table>(table: K, row: Row<K>): Promise<Row<K>>;
   removeChannelMember(channelId: string, userId: string): Promise<void>;
+  removeSurface(id: string): Promise<void>;
   removePushSubscription(id: string): Promise<void>;
   lockKey(key: string[]): Promise<void>;
   appendEvents(events: RunEvent[]): Promise<void>;
@@ -522,6 +531,9 @@ function fileAccess(state: State, changes: BoardChange[]): StoreWriter {
     },
     async removeChannelMember(channelId, userId) {
       state.channelMembers = state.channelMembers.filter(row => row.channelId !== channelId || row.userId !== userId);
+    },
+    async removeSurface(id) {
+      state.surfaces = state.surfaces.filter(row => row.id !== id);
     },
     async removePushSubscription(id) {
       state.pushSubscriptions = state.pushSubscriptions.filter(row => row.id !== id);
@@ -673,6 +685,9 @@ function postgresAccess(client: PoolClient, changes: BoardChange[]): StoreWriter
     async removeChannelMember(channelId, userId) {
       await client.query('DELETE FROM channel_members WHERE channel_id = $1 AND user_id = $2', [channelId, userId]);
     },
+    async removeSurface(id) {
+      await client.query('DELETE FROM channel_surfaces WHERE id = $1', [id]);
+    },
     async removePushSubscription(id) {
       await client.query('DELETE FROM push_subscriptions WHERE id = $1', [id]);
     },
@@ -742,7 +757,7 @@ function postgresAccess(client: PoolClient, changes: BoardChange[]): StoreWriter
 }
 
 const boardChangeTypes = ['thread.updated', 'message.created', 'message.updated', 'run.updated',
-  'channel.updated', 'agent.updated', 'notification.created', 'notification.updated'];
+  'channel.updated', 'agent.updated', 'notification.created', 'notification.updated', 'surface.updated'];
 
 function isBoardChange(value: unknown): value is BoardChange {
   return typeof value === 'object' && value !== null &&

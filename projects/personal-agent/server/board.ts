@@ -56,7 +56,7 @@ export async function appendMessage(writer: StoreWriter, thread: Thread, fields:
   const context = { ...scopeOf(thread), channelId: thread.channelId, threadId: thread.id };
   writer.emit({ ...context, type: 'message.created', entityId: message.id });
   writer.emit({ ...context, type: 'thread.updated', entityId: thread.id });
-  const handles = message.kind === 'widget_event' ? new Set<string>() : mentionHandles(message.content);
+  const handles = message.kind === 'widget_event' || message.kind === 'call' ? new Set<string>() : mentionHandles(message.content);
   const mentionedUsers: string[] = [];
   if (handles.size) {
     const users = await writer.find('workspaceUsers', { workspaceId: thread.workspaceId, handle: [...handles], revokedAt: null });

@@ -229,7 +229,7 @@ it('uses a scoped agent token for MCP inbox pickup, attributed replies and widge
   expect((await request('/api/mcp', 'GET', undefined, member, client.headers)).status).toBe(404);
   expect(await read(await client.rpc('ping'))).toMatchObject({ result: {} });
   const listed = await read<{ result: { tools: { name: string; inputSchema: unknown }[] } }>(await client.rpc('tools/list'));
-  expect(listed.result.tools).toHaveLength(10);
+  expect(listed.result.tools).toHaveLength(12);
   expect(listed.result.tools.every(tool => tool.name.startsWith('board_') && tool.inputSchema)).toBe(true);
   expect(await client.invoke('board_whoami')).toMatchObject({ allowedChannelIds: ['inbox'], actorId: agent.id, ownerId: user.id });
   expect(await client.invoke('board_list_channels')).toEqual([expect.objectContaining({ id: 'inbox' })]);

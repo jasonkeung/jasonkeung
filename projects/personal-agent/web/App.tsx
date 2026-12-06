@@ -2,7 +2,7 @@ import { lazy, Suspense, useCallback, useEffect, useLayoutEffect, useMemo, useRe
 import { Button } from '@jasonkeung/design-system/button';
 import { Input } from '@jasonkeung/design-system/input';
 import { ChevronLeft, Hash, PanelLeft, Sparkles } from 'lucide-react';
-import type { Agent, AgentCreation, AgentUpdate, Channel } from '../shared/domain.js';
+import type { Agent, AgentCreation, AgentUpdate, Channel, VoiceConfig } from '../shared/domain.js';
 import { ApiError, createClient, errorMessage } from './api.js';
 import { Sidebar } from './components/Sidebar.js';
 import { Thread } from './components/Thread.js';
@@ -119,6 +119,8 @@ export function App() {
   const [sidebar, setSidebar] = useState(true);
   const [mobile, setMobile] = useState(() => window.matchMedia?.(mobileQuery).matches ?? false);
   const [showChannels, setShowChannels] = useState(false);
+  const [voiceConfig, setVoiceConfig] = useState<VoiceConfig>();
+  const [surfaceRevision, setSurfaceRevision] = useState(0);
   const [boardRevision, setBoardRevision] = useState(0);
   const [notificationRevision, setNotificationRevision] = useState(0);
   const workspace = useRef<HTMLDivElement>(null);
@@ -222,12 +224,22 @@ export function App() {
   useEffect(() => {
     if (locked || joining || token === undefined) return;
     const controller = new AbortController();
+    client.request<VoiceConfig>('/voice/config', 'GET', undefined, controller.signal).then(result => {
+      if (!controller.signal.aborted) setVoiceConfig(result);
+    }, () => { if (!controller.signal.aborted) setVoiceConfig(undefined); });
+    return () => controller.abort();
+  }, [client, joining, locked, token]);
+
+  useEffect(() => {
+    if (locked || joining || token === undefined) return;
+    const controller = new AbortController();
     const signal = controller.signal;
     let lastId: string | undefined;
     let retry: ReturnType<typeof setTimeout>;
     let batch: ReturnType<typeof setTimeout> | undefined;
     let workspaceDirty = false;
     let boardDirty = false;
+    let surfacesDirty = false;
     let notificationsDirty = false;
 
     function receive(type: string, id?: string) {
@@ -235,10 +247,13 @@ export function App() {
       lastId = id ?? lastId;
       workspaceDirty ||= type === 'ready' || type === 'channel.updated' || type === 'agent.updated';
       notificationsDirty ||= type === 'ready' || type.startsWith('notification.');
-      boardDirty ||= !type.startsWith('notification.');
+      surfacesDirty ||= type === 'surface.updated' || type === 'ready';
+      boardDirty ||= type !== 'surface.updated' && !type.startsWith('notification.');
       batch ??= setTimeout(() => {
         if (workspaceDirty) refresh();
         workspaceDirty = false;
+        if (surfacesDirty) setSurfaceRevision(value => value + 1);
+        surfacesDirty = false;
         if (boardDirty) setBoardRevision(value => value + 1);
         if (notificationsDirty) setNotificationRevision(value => value + 1);
         boardDirty = false;
@@ -351,7 +366,8 @@ export function App() {
         <Sidebar {...navigation} theme={theme} onThemeChange={changeTheme}
           mobile={mobile} hidden={mobile ? !showChannels : !sidebar} />
         {channel ? <Thread key={channel.id} channel={channel} agents={data.agents} client={client} boardRevision={boardRevision}
-          ownerId={data.ownerId} mobile={mobile} hidden={mobile && showChannels} onUnauthorized={relock} theme={theme}
+          ownerId={data.ownerId} workspaceOwner={data.canProvision} surfaceRevision={surfaceRevision}
+          voiceEnabled={voiceConfig?.enabled === true} mobile={mobile} hidden={mobile && showChannels} onUnauthorized={relock} theme={theme}
           requestedThread={channel.id === destination.channel ? destination : undefined} />
           : (!mobile || !showChannels) && <main className="workspace-placeholder" role="status">{error ? 'Workspace unavailable' : data.boatMode === undefined ? 'Opening workspace…' : 'No channels available.'}</main>}
       </div>

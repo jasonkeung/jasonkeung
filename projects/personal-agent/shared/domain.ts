@@ -181,7 +181,7 @@ export type ChannelAccess = {
 };
 
 export type BoardEventType = 'thread.updated' | 'message.created' | 'message.updated' |
-  'run.updated' | 'channel.updated' | 'agent.updated' | 'notification.created' | 'notification.updated';
+  'run.updated' | 'channel.updated' | 'agent.updated' | 'notification.created' | 'notification.updated' | 'surface.updated';
 
 export interface BoardEvent extends Ownership {
   id: string;
@@ -204,6 +204,7 @@ export interface Message {
   producingSessionId?: string;
   mentions: string[];
   dispatchedAgents: MessageDispatch[];
+  callMeta?: CallMeta;
   widgetMeta?: {
     targetBlockId: string; blockType: UiBlock['type']; action: WidgetInteractionInput['action']; version: number; patch: Data; state: Data;
   };
@@ -316,3 +317,45 @@ export function mentionHandles(content: string) {
     match => match[1].toLowerCase(),
   ));
 }
+
+export interface ChannelSurface {
+  id: string;
+  workspaceId: string;
+  channelId: string;
+  kind: import('./surfaces.js').SurfaceKind;
+  title: string;
+  state: Data;
+  version: number;
+  createdBy: string;
+  updatedBy: string;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface VoiceTranscriptLine {
+  speaker: 'caller' | 'agent';
+  text: string;
+  at: string;
+}
+
+export interface VoiceCall {
+  id: string;
+  workspaceId: string;
+  channelId: string;
+  threadId: string;
+  messageId?: string;
+  targetId: string;
+  startedBy: string;
+  provider: 'gemini_live';
+  model: string;
+  status: 'active' | 'ended' | 'failed';
+  transcript: VoiceTranscriptLine[];
+  startedAt: string;
+  endedAt?: string;
+}
+
+export type VoiceSession = { call: VoiceCall; threadId: string; messageId: string; wsPath: string };
+export type VoiceConfig = { enabled: boolean; provider: 'gemini_live'; model: string };
+export type CallMeta = Pick<VoiceCall, 'status' | 'transcript' | 'startedAt' | 'endedAt'> & {
+  agentName: string;
+};

@@ -1,11 +1,10 @@
-import { lazy, Suspense, useCallback, useEffect, useRef, useState } from 'react';
+import { lazy, Suspense, useCallback, useEffect, useRef, useState, type ReactNode } from 'react';
 import { Badge } from '@jasonkeung/design-system/badge';
 import { Button } from '@jasonkeung/design-system/button';
-import { Dialog, DialogContent, DialogTitle } from '@jasonkeung/design-system/dialog';
 import { SegmentedControl, SegmentedControlItem } from '@jasonkeung/design-system/segmented-control';
-import { Activity, ChevronLeft, FileText } from 'lucide-react';
+import { Activity, ChevronLeft, FileText, PanelRight, Phone } from 'lucide-react';
 import {
-  isActive, type Agent, type Channel, type ChannelPrefs, type Message, type MuteLevel,
+  isActive, type Agent, type Channel, type ChannelAccess, type ChannelPrefs, type Message, type MuteLevel,
   type Run, type ThreadMessagePage, type ThreadSummary, type WidgetStateSnapshot,
 } from '../../shared/domain.js';
 import { ApiError, errorMessage, type Client } from '../api.js';
@@ -14,10 +13,12 @@ import { Choice } from './Choice.js';
 import { Composer, agentHandle } from './Composer.js';
 import type { ExpandWidget, WidgetInteraction } from './UiBlocks.js';
 import type { HtmlBlock } from './HtmlWidget.js';
+import type { PanelSelection } from './SidePanel.js';
+import { VoiceCallBar, useVoiceCall } from './VoiceCallBar.js';
 import type { Theme } from '../theme.js';
 
+const SidePanel = lazy(() => import('./SidePanel.js').then(module => ({ default: module.SidePanel })));
 const MessageMarkdown = lazy(() => import('./MessageMarkdown.js'));
-const RunsPanel = lazy(() => import('./RunsPanel.js'));
 const UiBlocks = lazy(() => import('./UiBlocks.js').then(module => ({ default: module.UiBlocks })));
 const WidgetCard = lazy(() => import('./UiBlocks.js').then(module => ({ default: module.WidgetCard })));
 const clock = new Intl.DateTimeFormat(undefined, { hour: 'numeric', minute: '2-digit' });
@@ -103,7 +104,7 @@ function MessageItem({ message, onTranscript, ...widgets }: Parameters<typeof Ui
         <strong>{authorName(message)}</strong>
         <time dateTime={message.createdAt}>{clock.format(new Date(message.createdAt))}</time>
       </div>
-      {message.content && <div className="markdown">
+      {message.kind === 'call' && message.callMeta ? <CallCard message={message} /> : message.content && <div className="markdown">
         <Suspense fallback={<p>{message.content}</p>}><MessageMarkdown content={message.content} /></Suspense>
       </div>}
       {message.uiBlocks.length > 0 && <Suspense fallback={<p role="status">Loading widgets…</p>}>
@@ -118,6 +119,23 @@ function MessageItem({ message, onTranscript, ...widgets }: Parameters<typeof Ui
   </li>;
 }
 
+function CallCard({ message }: { message: Message }) {
+  const call = message.callMeta;
+  if (!call) return null;
+  const seconds = call.endedAt ? Math.max(0, Math.round((Date.parse(call.endedAt) - Date.parse(call.startedAt)) / 1000)) : undefined;
+  const duration = seconds === undefined ? undefined : `${Math.floor(seconds / 60)}:${String(seconds % 60).padStart(2, '0')}`;
+  return <div className="voice-card">
+    <strong><Phone size={15} aria-hidden="true" />Voice call with {call.agentName}</strong>
+    <p className="technical">{call.status === 'active' ? 'In progress' : call.status === 'failed' ? 'Call interrupted' : 'Call ended'}
+      {duration && ` · ${duration}`}</p>
+    {call.status !== 'active' && <details><summary>Transcript recap</summary>
+      {call.transcript.length ? <ol>{call.transcript.map((line, index) => <li key={`${line.at}:${index}`}>
+        <strong>{line.speaker === 'agent' ? call.agentName : message.authorName}</strong> {line.text}
+      </li>)}</ol> : <p>No speech was transcribed.</p>}
+    </details>}
+  </div>;
+}
+
 function MuteChoice({ label, value, disabled, onChange }: {
   label: string; value: MuteLevel; disabled?: boolean; onChange: (level: MuteLevel) => void;
 }) {
@@ -126,8 +144,10 @@ function MuteChoice({ label, value, disabled, onChange }: {
     valueContent={`Mute: ${muteOptions.find(option => option.value === value)?.label}`} />;
 }
 
-function ThreadDetail({ thread, agents, client, revision, refresh, goBack, theme }: {
+function ThreadDetail({ thread, agents, client, revision, refresh, goBack, theme, openPanel, onTranscript, showPanel, voice, voiceBar }: {
   thread: ThreadSummary; agents: Agent[]; client: Client; revision: number; refresh: () => void; goBack: () => void; theme: Theme;
+  openPanel: (button: HTMLElement, widget?: boolean) => void; onTranscript: (id: string, button: HTMLElement) => void;
+  showPanel: (widget?: PanelSelection['widget']) => ReactNode; voice: Parameters<typeof Composer>[0]['voice']; voiceBar?: ReactNode;
 }) {
   const id = thread.id;
   const [detail, setDetail] = useState<{ messages: Message[]; root?: Message; runs: Run[]; end: boolean; snapshots: Map<string, WidgetStateSnapshot> }>();
@@ -135,8 +155,7 @@ function ThreadDetail({ thread, agents, client, revision, refresh, goBack, theme
   const [loadingOlder, setLoadingOlder] = useState(false);
   const [error, setError] = useState('');
   const [pending, setPending] = useState(false);
-  const [surface, setSurface] = useState<{ kind: 'transcript'; id: string } | { kind: 'widget'; id: string; block: HtmlBlock }>();
-  const surfaceButton = useRef<HTMLElement>(null);
+  const [widget, setWidget] = useState<{ id: string; block: HtmlBlock }>();
   const markRead = useRef('');
   const scroll = useRef<HTMLDivElement>(null);
   const keepEnd = useRef(true);
@@ -230,17 +249,20 @@ function ThreadDetail({ thread, agents, client, revision, refresh, goBack, theme
     refresh();
   };
   const expand: ExpandWidget = (block, blockId, button) => {
-    surfaceButton.current = button;
-    setSurface({ kind: 'widget', id: blockId, block });
+    setWidget({ id: blockId, block });
+    openPanel(button, true);
   };
   const active = detail?.runs.filter(isActive) ?? [];
   const loaded = mergeMessages(detail?.root ? [detail.root] : [], detail?.messages ?? []);
   const canLoadOlder = detail && !detail.end && detail.messages[0]?.id !== thread.rootMessageId;
 
-  return <section className="board-detail" aria-label="Thread">
+  return <div className="board-detail-shell"><section className="board-detail" aria-label="Thread">
     <header className="board-toolbar">
       <Button type="button" variant="ghost" size="sm" onClick={goBack}><ChevronLeft aria-hidden="true" />Back to threads</Button>
       <div className="board-controls">
+        <Button type="button" variant="ghost" size="icon" aria-label="Side panel" onClick={event => openPanel(event.currentTarget)}>
+          <PanelRight aria-hidden="true" />
+        </Button>
         <MuteChoice label="Thread mute" value={thread.muteLevel} disabled={pending}
           onChange={muteLevel => void act(`/threads/${id}/prefs`, 'PATCH', { muteLevel })} />
         <Button type="button" variant="outline" size="sm" disabled={pending}
@@ -258,6 +280,7 @@ function ThreadDetail({ thread, agents, client, revision, refresh, goBack, theme
           disabled={pending || run.status === 'dispatching'} onClick={() => void act(`/runs/${run.id}/cancel`)}>Stop</Button>
       </div>;
     })}</div>}
+    {voiceBar}
     {error && <p className="workspace-error" role="alert">{error}</p>}
     <div className="message-scroll board-scroll" ref={scroll} onScroll={event => {
       const element = event.currentTarget;
@@ -270,39 +293,26 @@ function ThreadDetail({ thread, agents, client, revision, refresh, goBack, theme
         {detail && groupActivity(loaded).map(group => Array.isArray(group)
           ? <ActivityStrip key={group[0].id} events={group} />
           : <MessageItem key={group.id} message={group} snapshots={detail.snapshots} userId={thread.ownerId}
-            onInteract={interact} onExpand={expand} theme={theme} onTranscript={(id, button) => {
-              surfaceButton.current = button;
-              setSurface({ kind: 'transcript', id });
-            }} />)}
+            onInteract={interact} onExpand={expand} theme={theme} onTranscript={onTranscript} />)}
       </ol>
 
     </div>
-    <Composer label="Reply to this thread…" action="Reply" agents={agents}
+    <Composer label="Reply to this thread…" action="Reply" agents={agents} voice={voice}
       running={active.filter(run => run.status === 'running').map(run => run.targetId)} onPost={async content => {
         await client.request(`/threads/${id}/messages`, 'POST', { content });
         keepEnd.current = true;
         refresh();
       }} />
-    <Dialog open={Boolean(surface)} onOpenChange={open => {
-      if (!open) {
-        setSurface(undefined);
-        requestAnimationFrame(() => surfaceButton.current?.focus());
-      }
-    }}>
-      {surface?.kind === 'transcript' && <Suspense fallback={null}><RunsPanel key={surface.id} id={surface.id} client={client} revision={revision} /></Suspense>}
-      {surface?.kind === 'widget' && <DialogContent className="transcript-drawer widget-drawer">
-        <DialogTitle className="p-4 pe-12">{surface.block.title}</DialogTitle>
-        <Suspense fallback={<p role="status">Loading widget…</p>}>
-          <WidgetCard key={surface.id} id={surface.id} block={surface.block} snapshot={detail?.snapshots.get(surface.id)}
-            userId={thread.ownerId} theme={theme} onInteract={interact} />
-        </Suspense>
-      </DialogContent>}
-    </Dialog>
-  </section>;
+  </section>
+  {showPanel(widget && { title: widget.block.title, render: <Suspense fallback={<p role="status">Loading widget…</p>}>
+    <WidgetCard key={widget.id} id={widget.id} block={widget.block} snapshot={detail?.snapshots.get(widget.id)}
+      userId={thread.ownerId} theme={theme} onInteract={interact} />
+  </Suspense> })}
+  </div>;
 }
 
-export function Thread({ channel, agents, client, boardRevision, ownerId, mobile, hidden, onUnauthorized, requestedThread, theme }: {
-  channel: Channel; agents: Agent[]; client: Client; boardRevision: number; ownerId?: string; mobile: boolean; hidden: boolean; onUnauthorized: () => void; requestedThread?: { thread?: string }; theme: Theme;
+export function Thread({ channel, agents, client, boardRevision, surfaceRevision, ownerId, workspaceOwner, voiceEnabled, mobile, hidden, onUnauthorized, requestedThread, theme }: {
+  channel: Channel; agents: Agent[]; client: Client; boardRevision: number; surfaceRevision: number; ownerId?: string; workspaceOwner?: boolean; voiceEnabled: boolean; mobile: boolean; hidden: boolean; onUnauthorized: () => void; requestedThread?: { thread?: string }; theme: Theme;
 }) {
   const [snapshot, setSnapshot] = useState<{ threads: ThreadSummary[]; prefs: ChannelPrefs }>();
   const [filter, setFilter] = useState<'open' | 'resolved'>('open');
@@ -335,6 +345,74 @@ export function Thread({ channel, agents, client, boardRevision, ownerId, mobile
     return () => controller.abort();
   }, [boardRevision, channel.id, client, hidden, onUnauthorized, revision]);
 
+  const [panel, setPanel] = useState<(PanelSelection & { expanded?: boolean })>();
+  const trigger = useRef<HTMLElement>(null);
+  const [docked, setDocked] = useState(() => window.matchMedia?.('(min-width: 1280px)').matches ?? false);
+  const [access, setAccess] = useState<ChannelAccess>();
+  const live = useVoiceCall(client, channel.id, refresh);
+
+  useEffect(() => {
+    const query = window.matchMedia?.('(min-width: 1280px)');
+    if (!query) return;
+    const update = () => setDocked(query.matches);
+    query.addEventListener('change', update);
+    return () => query.removeEventListener('change', update);
+  }, []);
+
+  useEffect(() => {
+    if (!voiceEnabled || hidden) return;
+    const controller = new AbortController();
+    client.request<ChannelAccess>(`/channels/${channel.id}/members`, 'GET', undefined, controller.signal).then(result => {
+      if (!controller.signal.aborted) setAccess(result);
+    }, () => { if (!controller.signal.aborted) setAccess(undefined); });
+    return () => controller.abort();
+  }, [boardRevision, channel.id, client, hidden, voiceEnabled]);
+
+  function openPanel(button: HTMLElement, widget = false) {
+    trigger.current = button;
+    setPanel(previous => widget ? { tab: 'apps', expanded: true, runId: previous?.runId }
+      : previous ? undefined : { tab: 'transcript' });
+  }
+
+  function showPanel(widget?: PanelSelection['widget']) {
+    if (!panel || hidden) return null;
+    return <Suspense fallback={<p role="status">Opening side panel…</p>}><SidePanel channelId={channel.id} client={client} selection={{ ...panel, widget: panel.expanded ? widget : undefined }}
+      select={setPanel} close={() => {
+        setPanel(undefined);
+        requestAnimationFrame(() => trigger.current?.focus());
+      }} revision={panel.tab === 'transcript' ? boardRevision + revision + surfaceRevision : surfaceRevision}
+      agents={agents} ownerId={ownerId} workspaceOwner={workspaceOwner} theme={theme} docked={docked} /></Suspense>;
+  }
+
+  const callable = agents.filter(agent => agent.enabled && agent.actorKind === 'internal_agent' &&
+    access?.members.some(member => member.userId === agent.ownerUserId) &&
+    (agent.ownerUserId === ownerId || access.agentPolicies.some(policy => policy.targetId === agent.id && policy.invokePolicy === 'channel_members')));
+  function activeCall(threadId?: string) {
+    if (!live.call) return null;
+    const callThread = live.call.session.threadId;
+    if (threadId !== callThread) return <div className="board-active">
+      <span>Call with {live.call.agentName}</span>
+      <Button size="sm" variant="outline" onClick={() => setSelected(callThread)}>Return to call</Button>
+      <Button size="sm" variant="ghost" onClick={() => void live.end()}>End call</Button>
+    </div>;
+    return <VoiceCallBar call={live.call} onEnd={() => void live.end()} onMute={live.toggleMute} onNudge={live.nudge} />;
+  }
+
+  function voiceOptions(threadId?: string): Parameters<typeof Composer>[0]['voice'] {
+    return {
+      agents: callable,
+      unavailable: !voiceEnabled ? 'Live voice is unavailable for this workspace.' : live.call || live.starting ?
+        'End the current call before starting another.' : !callable.length ? 'No internal agents are available to call in this channel.' : undefined,
+      start: async (agentId, name) => {
+        const session = await live.start(agentId, name, threadId);
+        if (!session) return;
+        setSelected(session.threadId);
+        setFilter('open');
+        refresh();
+      },
+    };
+  }
+
   const thread = snapshot?.threads.find(item => item.id === selected);
   const list = snapshot?.threads.filter(item => Boolean(item.resolvedAt) === (filter === 'resolved')) ?? [];
 
@@ -350,7 +428,7 @@ export function Thread({ channel, agents, client, boardRevision, ownerId, mobile
     }
   }
 
-  return <main className="board" id="channel-board" hidden={hidden} data-selected={Boolean(thread)}>
+  return <main className="board" id="channel-board" hidden={hidden} data-selected={Boolean(thread)} data-surface-open={Boolean(panel && docked)}>
     <section className="board-list" hidden={mobile && Boolean(thread)}>
       <header className="board-toolbar">
         <h2 tabIndex={-1} ref={heading}>Threads</h2>
@@ -360,6 +438,8 @@ export function Thread({ channel, agents, client, boardRevision, ownerId, mobile
             <SegmentedControlItem value="open">Open</SegmentedControlItem>
             <SegmentedControlItem value="resolved">Resolved</SegmentedControlItem>
           </SegmentedControl>
+          {!thread && <Button type="button" variant="ghost" size="icon" aria-label="Side panel"
+            onClick={event => openPanel(event.currentTarget)}><PanelRight aria-hidden="true" /></Button>}
           <ChannelAccessModal channelId={channel.id} channelName={channel.name} client={client} revision={boardRevision} />
           <MuteChoice label="Channel mute" value={snapshot?.prefs.muteLevel ?? 'all'} disabled={!snapshot || pending}
             onChange={level => void setChannelMute(level)} />
@@ -389,14 +469,24 @@ export function Thread({ channel, agents, client, boardRevision, ownerId, mobile
           </li>)}
         </ul>
       </div>
-      <Composer label="Start a new thread…" action="Start thread" agents={agents} onPost={async content => {
+      {!thread && activeCall()}
+      {!thread && live.error && <p className="workspace-error" role="alert">{live.error}</p>}
+      <Composer label="Start a new thread…" action="Start thread" agents={agents} voice={voiceOptions()} onPost={async content => {
         const message = await client.request<Message>(`/channels/${channel.id}/threads`, 'POST', { content });
         setSelected(message.threadId);
         setFilter('open');
         refresh();
       }} />
     </section>
+    {!thread && showPanel()}
     {thread && <ThreadDetail key={thread.id} thread={thread} agents={agents} client={client} theme={theme}
+      openPanel={openPanel} showPanel={showPanel} onTranscript={(id, button) => {
+        trigger.current = button;
+        setPanel({ tab: 'transcript', runId: id });
+      }} voice={voiceOptions(thread.id)} voiceBar={<>
+        {activeCall(thread.id)}
+        {live.error && <p className="workspace-error" role="alert">{live.error}</p>}
+      </>}
       revision={boardRevision + revision} refresh={refresh} goBack={() => {
         setSelected(undefined);
         requestAnimationFrame(() => heading.current?.focus());
