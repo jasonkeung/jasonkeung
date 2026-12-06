@@ -13,7 +13,8 @@ export interface AuthProvider {
 
 export function bearerAuth(token?: string): AuthProvider {
   const hash = (value: string) => createHash('sha256').update(value).digest();
-  const expected = token ? hash(`Bearer ${token}`) : null;
+  const trimmedToken = token?.trim();
+  const expected = trimmedToken ? hash(`Bearer ${trimmedToken}`) : null;
   return {
     async authenticate(request) {
       return !expected || timingSafeEqual(expected, hash(request.headers.authorization ?? '')) ? localOwner : null;

@@ -14,12 +14,11 @@ export interface HarnessInput {
   conversationId?: string;
 }
 
-export interface HarnessStatus {
-  state: 'running' | 'completed' | 'failed' | 'cancelled';
-  output?: string;
-  uiBlocks?: UiBlock[];
-  error?: string;
-}
+export type HarnessStatus =
+  | { state: 'running' }
+  | { state: 'cancelled' }
+  | { state: 'completed'; output?: string; uiBlocks?: UiBlock[] }
+  | { state: 'failed'; error: string };
 
 type SandboxOptions = { name: string; type?: MachineType; ttlSeconds?: number };
 
@@ -124,8 +123,8 @@ export class FakeHarnessAdapter implements HarnessAdapter {
 interface BoatEvent {
   id?: string;
   type: string;
-  taskId?: string | null;
-  conversationId?: string | null;
+  taskId?: string;
+  conversationId?: string;
   data?: {
     prompt?: string;
     content?: string;
@@ -137,11 +136,6 @@ interface BoatEvent {
   };
 }
 
-interface BoatEventPage {
-  events: BoatEvent[];
-  pageInfo?: { nextCursor?: string | null };
-}
-
 interface BoatOptions {
   fetch?: typeof fetch;
   pollIntervalMs?: number;
@@ -149,10 +143,95 @@ interface BoatOptions {
 }
 
 const marker = (token: string) => `[pa-run:${token}]`;
+const stringValue = (value: unknown) => typeof value === 'string' ? value : undefined;
+const booleanValue = (value: unknown) => typeof value === 'boolean' ? value : undefined;
 const nonEmpty = (value: unknown) => typeof value === 'string' && value.trim() ? value.trim() : undefined;
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return value !== null && typeof value === 'object' && !Array.isArray(value);
+}
+
+function record(value: unknown) {
+  return isRecord(value) ? value : undefined;
+}
+
 function errorText(value: unknown): string | undefined {
-  if (value && typeof value === 'object' && 'message' in value) return nonEmpty(value.message);
-  return nonEmpty(value);
+  return nonEmpty(record(value)?.message) ?? nonEmpty(value);
+}
+
+function decodeSandboxId(raw: unknown) {
+  const result = record(raw);
+  const sandboxId = nonEmpty(record(result?.sandbox)?.id ?? result?.id);
+  if (!sandboxId) throw new Error('Boat returned no sandbox ID.');
+  return sandboxId;
+}
+
+function decodeSandboxState(raw: unknown) {
+  const sandbox = record(record(raw)?.sandbox);
+  if (typeof sandbox?.state !== 'string') throw new Error('Boat sandbox response must contain a string sandbox.state.');
+  return { state: sandbox.state, error: sandbox.error };
+}
+
+function decodePromptHandle(raw: unknown): Pick<RemoteRunHandle, 'promptId' | 'conversationId'> {
+  const result = record(raw);
+  const promptId = stringValue(result?.promptId);
+  const conversationId = stringValue(result?.conversationId);
+  if (!promptId?.trim() || !conversationId?.trim()) throw new Error('Boat returned an incomplete prompt handle.');
+  return { promptId, conversationId };
+}
+
+function decodePromptRun(raw: unknown) {
+  const promptRun = record(record(raw)?.promptRun);
+  if (typeof promptRun?.status !== 'string' || typeof promptRun.done !== 'boolean') {
+    throw new Error('Boat prompt status response must contain a promptRun with a string status and a boolean done.');
+  }
+  return { status: promptRun.status, done: promptRun.done };
+}
+
+function decodeEvent(raw: unknown): BoatEvent {
+  if (!isRecord(raw) || typeof raw.type !== 'string') {
+    throw new Error('Boat event page must contain event records with a string type.');
+  }
+  const { type, id, taskId, conversationId } = raw;
+  for (const [field, value] of Object.entries({ id, taskId, conversationId })) {
+    if (value != null && typeof value !== 'string') {
+      throw new Error(`Boat event record ${field} must be a string or null.`);
+    }
+  }
+  const data = record(raw.data);
+  const tools: unknown[] = Array.isArray(data?.tools) ? data.tools : [];
+  return {
+    type, id: stringValue(id), taskId: stringValue(taskId), conversationId: stringValue(conversationId),
+    data: data && {
+      prompt: stringValue(data.prompt),
+      content: stringValue(data.content),
+      message: stringValue(data.message),
+      error: data.error,
+      is_streaming: booleanValue(data.is_streaming),
+      is_reverted: booleanValue(data.is_reverted),
+      tools: tools.map(tool => {
+        const entry = record(tool);
+        const use = record(entry?.use);
+        const result = record(entry?.result);
+        return {
+          use: use && { id: stringValue(use.id), name: stringValue(use.name) },
+          result: result && { is_error: booleanValue(result.is_error) },
+        };
+      }),
+    },
+  };
+}
+
+function decodeEventPage(raw: unknown) {
+  const page = record(raw);
+  if (!Array.isArray(page?.events)) throw new Error('Boat event page must contain an events array.');
+  const pageInfo = record(page.pageInfo);
+  if (page.pageInfo != null && !pageInfo) throw new Error('Boat event page pageInfo must be an object or null.');
+  const nextCursor = pageInfo?.nextCursor;
+  if (nextCursor != null && typeof nextCursor !== 'string') {
+    throw new Error('Boat event page nextCursor must be a string or null.');
+  }
+  return { events: page.events.map(decodeEvent), nextCursor };
 }
 
 function formatPrompt(input: HarnessInput) {
@@ -200,10 +279,10 @@ export class BoatHarnessAdapter implements HarnessAdapter {
   private sandbox(sandboxId?: string) {
     if (!this.env.BOAT_API_KEY) throw new Error('BOAT_API_KEY is required for Boat agents.');
     if (!sandboxId?.trim()) throw new Error('An explicit sandboxId is required for Boat agents.');
-    return `/sandboxes/${encodeURIComponent(sandboxId)}`;
+    return { sandboxId, path: `/sandboxes/${encodeURIComponent(sandboxId)}` };
   }
 
-  private async request<T>(path: string, body?: Data, signal = AbortSignal.timeout(30_000)): Promise<T> {
+  private async request(path: string, body?: Data, signal = AbortSignal.timeout(30_000)): Promise<unknown> {
     const method = body === undefined ? 'GET' : 'POST';
     const response = await this.fetcher(this.apiUrl + path, {
       method, signal,
@@ -214,33 +293,29 @@ export class BoatHarnessAdapter implements HarnessAdapter {
       body: JSON.stringify(body),
     });
     if (!response.ok) {
-      const detail = await response.json().catch(() => undefined);
-      const message = errorText(detail?.error);
+      const detail: unknown = await response.json().catch(() => undefined);
+      const message = errorText(record(detail)?.error);
       throw new Error(`Boat ${method} ${path.split('?')[0]} failed (HTTP ${response.status})${message ? `: ${message}` : '.'}`);
     }
     const content = await response.text();
-    return JSON.parse(content || 'null') as T;
+    return JSON.parse(content || 'null');
   }
 
   async createSandbox({ name, type = 'default', ttlSeconds = 3600 }: SandboxOptions) {
     if (!this.env.BOAT_API_KEY) throw new Error('BOAT_API_KEY is required to create a Boat sandbox.');
-    const result = await this.request<{ sandbox?: { id?: string }; id?: string } | null>('/sandboxes', { name, type, ttlSeconds });
-    const sandboxId = nonEmpty(result?.sandbox?.id ?? result?.id);
-    if (!sandboxId) throw new Error('Boat returned no sandbox ID.');
+    const sandboxId = decodeSandboxId(await this.request('/sandboxes', { name, type, ttlSeconds }));
     return { sandboxId };
   }
 
   async ensureReady(agent: Agent): Promise<{ sandboxId: string }> {
-    const { sandboxId } = agent;
-    const path = this.sandbox(sandboxId);
+    const { sandboxId, path } = this.sandbox(agent.sandboxId);
     const signal = AbortSignal.timeout(this.readyTimeoutMs);
     let resumed = false;
     try {
       for (;;) {
         signal.throwIfAborted();
-        const { sandbox } = await this.request<{ sandbox: { state: string; error?: unknown } }>(path, undefined, signal);
-        const { state, error } = sandbox;
-        if (state === 'ready' || state === 'idle' || state === 'running') return { sandboxId: sandboxId! };
+        const { state, error } = decodeSandboxState(await this.request(path, undefined, signal));
+        if (state === 'ready' || state === 'idle' || state === 'running') return { sandboxId };
         if (state === 'error' || state === 'cancelled') {
           const detail = errorText(error) ?? (error == null ? undefined : JSON.stringify(error));
           throw new Error(`Boat sandbox ${sandboxId} is ${state}${detail ? `: ${detail}` : '.'}`);
@@ -262,42 +337,38 @@ export class BoatHarnessAdapter implements HarnessAdapter {
   }
 
   async submit(agent: Agent, input: HarnessInput): Promise<RemoteRunHandle> {
-    const path = this.sandbox(agent.sandboxId);
-    const { promptId, conversationId } = await this.request<Pick<RemoteRunHandle, 'promptId' | 'conversationId'>>(`${path}/prompt`, {
+    const { sandboxId, path } = this.sandbox(agent.sandboxId);
+    const raw = await this.request(`${path}/prompt`, {
       provider: agent.harness,
       model: nonEmpty(agent.config.model) ?? nonEmpty(this.env.BOAT_DEFAULT_MODEL),
       reasoningEffort: nonEmpty(agent.config.reasoningEffort) ?? nonEmpty(this.env.BOAT_DEFAULT_REASONING_EFFORT),
       ...(input.conversationId ? { conversationId: input.conversationId } : { new: true }),
       prompt: formatPrompt(input),
     });
-    if (!promptId || !conversationId) throw new Error('Boat returned an incomplete prompt handle.');
-    return { sandboxId: agent.sandboxId!, conversationId, promptId };
+    return { sandboxId, ...decodePromptHandle(raw) };
   }
 
   private async conversationEvents(remoteRun: RemoteRunHandle, namesOnly = false) {
     requireConversation(remoteRun);
-    const path = `${this.sandbox(remoteRun.sandboxId)}/events`;
+    const { path } = this.sandbox(remoteRun.sandboxId);
     const query = new URLSearchParams({ conversation: remoteRun.conversationId, sort: 'asc', limit: '200' });
     if (namesOnly) query.set('tools', 'names');
     const events: BoatEvent[] = [];
     const seen = new Set<string>();
     for (;;) {
-      const page = await this.request<BoatEventPage>(`${path}?${query}`);
+      const page = decodeEventPage(await this.request(`${path}/events?${query}`));
       events.push(...page.events.filter(event => !event.conversationId || event.conversationId === remoteRun.conversationId));
-      const cursor = page.pageInfo?.nextCursor;
-      if (!cursor || seen.has(cursor)) return events;
-      seen.add(cursor);
-      query.set('cursor', cursor);
+      if (!page.nextCursor || seen.has(page.nextCursor)) return events;
+      seen.add(page.nextCursor);
+      query.set('cursor', page.nextCursor);
     }
   }
 
   async status(remoteRun: RemoteRunHandle): Promise<HarnessStatus> {
     requireConversation(remoteRun);
-    const path = this.sandbox(remoteRun.sandboxId);
+    const { path } = this.sandbox(remoteRun.sandboxId);
     if (!remoteRun.promptId) throw new Error('promptId is required for Boat prompt status.');
-    const { promptRun } = await this.request<{ promptRun: { status: string; done: boolean } }>(
-      `${path}/prompts/${encodeURIComponent(remoteRun.promptId)}`,
-    );
+    const promptRun = decodePromptRun(await this.request(`${path}/prompts/${encodeURIComponent(remoteRun.promptId)}`));
     if (!promptRun.done || ['sending', 'queued', 'running'].includes(promptRun.status)) return { state: 'running' };
     if (promptRun.status === 'interrupted') return { state: 'cancelled' };
     if (promptRun.status === 'failed') {
@@ -317,8 +388,7 @@ export class BoatHarnessAdapter implements HarnessAdapter {
       return !event.data?.is_streaming && content ? [content] : [];
     });
     const output = finalText(matches).join('\n\n') || finalText(responses).join('\n\n') ||
-      nonEmpty(matches.findLast(event => nonEmpty(event.data?.content))?.data?.content) ||
-      finalText(events.filter(event => event.type === 'response' && !event.data?.is_reverted)).at(-1);
+      nonEmpty(matches.findLast(event => nonEmpty(event.data?.content))?.data?.content);
     return { state: 'completed', output, uiBlocks: toolChecklist(responses) };
   }
 
@@ -341,7 +411,8 @@ export class BoatHarnessAdapter implements HarnessAdapter {
   private async control(remoteRun: RemoteRunHandle, action: 'steer' | 'interrupt', fields: Data = {}) {
     requireConversation(remoteRun);
     const { sandboxId, conversationId } = remoteRun;
-    await this.request(`${this.sandbox(sandboxId)}/${action}?conversation=${encodeURIComponent(conversationId)}`, {
+    const { path } = this.sandbox(sandboxId);
+    await this.request(`${path}/${action}?conversation=${encodeURIComponent(conversationId)}`, {
       ...fields, conversation: conversationId,
     });
   }
@@ -358,7 +429,8 @@ export class BoatHarnessAdapter implements HarnessAdapter {
     const { sandboxId } = agent;
     if (!sandboxId || !this.env.BOAT_API_KEY) return;
     try {
-      const { events } = await this.request<BoatEventPage>(`${this.sandbox(sandboxId)}/events?type=prompt&limit=50&sort=desc`);
+      const { path } = this.sandbox(sandboxId);
+      const { events } = decodeEventPage(await this.request(`${path}/events?type=prompt&limit=50&sort=desc`));
       const matches = events.filter(event => event.type === 'prompt' && event.data?.prompt?.includes(marker(correlationToken)));
       if (matches.length !== 1) return;
       const { taskId, id, conversationId } = matches[0];

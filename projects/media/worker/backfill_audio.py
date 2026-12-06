@@ -122,7 +122,7 @@ def backfill(
                     ok = process_asset(
                         queue, store, owner_id, asset_id, proxy_key, Path(workdir)
                     )
-                except Exception as exc:  # noqa: BLE001
+                except Exception as exc:
                     # One corrupt or missing proxy must not abort the batch.
                     failed += 1
                     if on_error is not None:

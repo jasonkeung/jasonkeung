@@ -27,10 +27,11 @@ To build and run the container from the repository root:
 
 ```sh
 docker build -f projects/personal-agent/Dockerfile -t personal-agent .
-docker run --rm -p 127.0.0.1:3030:3030 -v personal-agent-data:/app/.data personal-agent
+docker run --rm -p 127.0.0.1:3030:3030 -v personal-agent-data:/app/.data \
+  -e PERSONAL_AGENT_ALLOW_INSECURE_LOCAL_AUTH=1 personal-agent
 ```
 
-Open http://localhost:3030 for the PWA. Add `-e PERSONAL_AGENT_AUTH_TOKEN` to pass an exported token to the container when exposing it beyond localhost. The PWA prompts for the token and keeps it in local storage until you sign out. Open `/#token=<URL-encoded-token>` for one-tap sign-in. The PWA clears the fragment as soon as it reads it. API clients use the `Authorization: Bearer …` header.
+Open http://localhost:3030 for the PWA. The Docker image runs with `NODE_ENV=production` and requires a non-blank `PERSONAL_AGENT_AUTH_TOKEN`. Use `-e PERSONAL_AGENT_AUTH_TOKEN` with an exported token for authenticated deployments. The opt-out shown above is for unauthenticated local Docker runs bound to loopback. The PWA prompts for the token and keeps it in local storage until you sign out. Open `/#token=<URL-encoded-token>` for one-tap sign-in. The PWA clears the fragment as soon as it reads it. API clients use the `Authorization: Bearer …` header.
 
 ## Scripts
 
@@ -48,7 +49,8 @@ npm run typecheck -w @jasonkeung/personal-agent
 | --- | --- | --- |
 | `PORT` | `3030` | HTTP server port |
 | `HOST` | `0.0.0.0` | HTTP bind host |
-| `PERSONAL_AGENT_AUTH_TOKEN` | _(unset in dev)_ | Optional bearer token gating `/api/*` (set in production) |
+| `PERSONAL_AGENT_AUTH_TOKEN` | _(unset in dev)_ | Bearer token gating `/api/*`. Required when `NODE_ENV=production`. |
+| `PERSONAL_AGENT_ALLOW_INSECURE_LOCAL_AUTH` | _(unset)_ | Set to `1` to allow a local production-mode Docker run without a token. |
 | `PERSONAL_AGENT_DATA_DIR` | `./.data` | Local JSON persistence path when `DATABASE_URL` is unset |
 | `DATABASE_URL` | _(unset)_ | PostgreSQL connection string for runtime storage and migrations |
 | `PERSONAL_AGENT_HARNESS` | `fake` | Adapter for seeded and newly created agents (`fake` or `boat`) |

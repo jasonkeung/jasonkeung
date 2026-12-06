@@ -164,6 +164,38 @@ it('polls prompt status and progress and builds the completed tool checklist', a
   expect(await adapter.status(handle)).toEqual({ state: 'failed', error: 'Agent credentials expired' });
 });
 
+it('keeps a textless follow-up from reusing an earlier prompt response', async () => {
+  const { env } = await mockBoat(({ url }) => url.pathname.endsWith('/events')
+    ? { body: { events: [
+      event('prompt', 'prompt-1', { prompt: 'First prompt' }),
+      event('response', 'prompt-1', { content: 'answer to first prompt' }),
+      event('prompt', handle.promptId, { prompt: 'Follow-up prompt' }),
+    ] } }
+    : { body: { promptRun: { status: 'finished', done: true } } });
+  const adapter = new BoatHarnessAdapter(env);
+
+  await expect(adapter.status({ ...handle, promptId: 'prompt-1' })).resolves.toEqual({
+    state: 'completed', output: 'answer to first prompt', uiBlocks: [],
+  });
+  await expect(adapter.status(handle)).resolves.toEqual({
+    state: 'completed', output: undefined, uiBlocks: [],
+  });
+});
+
+it('rejects a prompt run response without a boolean done field', async () => {
+  const { env } = await mockBoat(() => ({ body: { promptRun: { status: 'finished' } } }));
+  await expect(new BoatHarnessAdapter(env).status(handle)).rejects.toThrow(/promptRun.*boolean done/);
+});
+
+it.each([
+  ['non-array events', { events: {} }, /event page.*events array/],
+  ['invalid event record', { events: [null] }, /event record.*string type/],
+  ['invalid next cursor', { events: [], pageInfo: { nextCursor: 123 } }, /nextCursor.*string or null/],
+])('rejects a Boat event page with %s', async (_name, body, error) => {
+  const { env } = await mockBoat(() => ({ body }));
+  await expect(new BoatHarnessAdapter(env).events(handle)).rejects.toThrow(error);
+});
+
 it('targets all controls using the encoded conversation and recovers only unique prompts', async () => {
   let count = 1;
   const { calls, env } = await mockBoat(({ method }) => method === 'POST' ? { status: 204 } : {

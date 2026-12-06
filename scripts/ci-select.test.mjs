@@ -1,4 +1,6 @@
 import assert from 'node:assert/strict';
+import { globSync, readFileSync, statSync } from 'node:fs';
+import { posix } from 'node:path';
 import test from 'node:test';
 import { selectJobs } from './ci-select.mjs';
 
@@ -93,6 +95,31 @@ test('matrix entries carry the service-specific Docker build inputs', () => {
     { service: 'api', dockerfile: 'projects/media/backend/Dockerfile', context: 'projects/media/backend' },
     { service: 'worker', dockerfile: 'projects/media/worker/Dockerfile', context: 'projects/media' },
   ]);
+});
+
+test('every production Docker COPY source selects its image', () => {
+  const root = new URL('../', import.meta.url);
+  const { image_matrix: matrix } = selectJobs([], { eventName: 'push' });
+  for (const { service, dockerfile, context } of JSON.parse(matrix)) {
+    const job = 'image_' + service.replaceAll('-', '_');
+    const contents = readFileSync(new URL(dockerfile, root), 'utf8').replace(/\\\r?\n/g, ' ');
+    const copies = [...contents.matchAll(/^\s*COPY\s+((?:--\S+\s+)*)(.+)$/gim)];
+    assert.ok(copies.length, `${dockerfile} has no COPY instructions`);
+    for (const [, flags, operands] of copies) {
+      if (flags.split(/\s+/).some(flag => flag.startsWith('--from='))) continue;
+      const paths = operands.trimStart().startsWith('[') ? JSON.parse(operands) : operands.trim().split(/\s+/);
+      assert.ok(Array.isArray(paths) && paths.length >= 2, `Invalid COPY in ${dockerfile}: ${operands}`);
+      for (const source of paths.slice(0, -1)) {
+        const path = posix.join(context, source);
+        const matches = /[*?[]/.test(source) ? globSync(path, { cwd: root }) : [path];
+        assert.ok(matches.length, `${dockerfile} COPY source ${path} matched no files`);
+        for (const match of matches) {
+          const file = statSync(new URL(match, root)).isDirectory() ? posix.join(match, 'sample.txt') : match;
+          assert.equal(selectJobs([file])[job], 'true', `${dockerfile} COPY source ${file} must select ${job}`);
+        }
+      }
+    }
+  }
 });
 
 test('path order and duplicate paths do not affect outputs or matrix order', () => {

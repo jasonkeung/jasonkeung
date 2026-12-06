@@ -59,6 +59,11 @@ export async function createApp(options: {
   webRoot?: string;
 } = {}) {
   const env = options.env ?? process.env;
+  const token = env.PERSONAL_AGENT_AUTH_TOKEN;
+  if (!options.auth && env.NODE_ENV === 'production' && !token?.trim() &&
+      env.PERSONAL_AGENT_ALLOW_INSECURE_LOCAL_AUTH !== '1') {
+    throw new Error('PERSONAL_AGENT_AUTH_TOKEN is required when NODE_ENV=production. Set PERSONAL_AGENT_ALLOW_INSECURE_LOCAL_AUTH=1 only for local unauthenticated runs.');
+  }
   const harness = env.PERSONAL_AGENT_HARNESS ?? 'fake';
   if (harness !== 'fake' && harness !== 'boat') throw new Error('PERSONAL_AGENT_HARNESS must be fake or boat.');
   const store = options.store ?? await createStore(env);
@@ -74,7 +79,7 @@ export async function createApp(options: {
     if (!options.store) await store.close?.();
     throw error;
   }
-  const api = createApi(options.auth ?? bearerAuth(env.PERSONAL_AGENT_AUTH_TOKEN), new Workspace(store, harness, boat), runs);
+  const api = createApi(options.auth ?? bearerAuth(token), new Workspace(store, harness, boat), runs);
 
   const server = createServer(async (request, response) => {
     response.setHeader('X-Content-Type-Options', 'nosniff');

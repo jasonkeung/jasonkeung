@@ -26,17 +26,21 @@ function boatTurnInFlight(state: Readonly<State>, run: Run) {
   );
 }
 
-function finish(state: State, run: Run, status: Run['status'], result: Partial<HarnessStatus> = {}) {
+type RunConclusion = Exclude<HarnessStatus, { state: 'running' }> | { state: 'indeterminate'; error: string };
+
+function finish(state: State, run: Run, result: RunConclusion) {
   const timestamp = now();
+  const error = result.state === 'failed' || result.state === 'indeterminate' ? result.error : undefined;
+  const output = result.state === 'completed' ? result.output : undefined;
   Object.assign(run, {
-    status, updatedAt: timestamp, completedAt: timestamp, output: result.output, error: result.error,
+    status: result.state, updatedAt: timestamp, completedAt: timestamp, output, error,
   });
-  appendEvent(state, run, status, result.error ? { error: result.error } : {});
-  if (status === 'completed') {
+  appendEvent(state, run, result.state, error ? { error } : {});
+  if (result.state === 'completed') {
     state.messages.push({
       id: randomUUID(), channelId: run.channelId, runId: run.id, authorType: 'agent',
       authorName: state.targets.find(agent => agent.id === run.targetId)?.name ?? run.harness,
-      content: result.output ?? '', uiBlocks: result.uiBlocks ?? [], createdAt: timestamp,
+      content: output ?? '', uiBlocks: result.uiBlocks ?? [], createdAt: timestamp,
     });
   }
 }
@@ -151,7 +155,7 @@ export class RunService {
       const result = await this.store.transact(state => {
         const current = this.requireRun(state, scope, id);
         if (current.status === 'dispatching') throw new HttpError(409, 'Dispatch outcome is unknown.');
-        if (isActive(current)) finish(state, current, 'cancelled');
+        if (isActive(current)) finish(state, current, { state: 'cancelled' });
         return current;
       });
       if (adapter instanceof FakeHarnessAdapter && run.remoteRun) adapter.forget(run.remoteRun);
@@ -180,7 +184,7 @@ export class RunService {
           Object.assign(current, { remoteRun: handle, status: 'running', updatedAt: now() });
           appendEvent(state, current, 'running');
         } else {
-          finish(state, current, 'indeterminate', { error: 'Remote submission could not be confirmed after restart.' });
+          finish(state, current, { state: 'indeterminate', error: 'Remote submission could not be confirmed after restart.' });
         }
       });
     }
@@ -215,7 +219,7 @@ export class RunService {
     const fail = (status: 'failed' | 'indeterminate', error: unknown) => this.store.transact(state => {
       const current = this.requireRun(state, run, run.id);
       if (current.status !== (status === 'failed' ? 'queued' : 'dispatching')) return;
-      finish(state, current, status, { error: error instanceof Error ? error.message : String(error) });
+      finish(state, current, { state: status, error: error instanceof Error ? error.message : String(error) });
     });
     if (!agent || !channel || agent.adapter !== run.adapter) {
       await fail('failed', 'Channel or agent is unavailable.');
@@ -286,7 +290,19 @@ export class RunService {
       for (const event of events) appendEvent(state, current, event.kind, event.payload);
       current.remoteCursor = nextCursor;
       current.updatedAt = now();
-      if (result.state !== 'running') finish(state, current, result.state, result);
+      switch (result.state) {
+        case 'running':
+          break;
+        case 'cancelled':
+        case 'completed':
+        case 'failed':
+          finish(state, current, result);
+          break;
+        default: {
+          const _exhaustive: never = result;
+          throw new Error(`Unexpected harness status: ${_exhaustive}`);
+        }
+      }
     });
     if (result.state !== 'running' && adapter instanceof FakeHarnessAdapter) adapter.forget(run.remoteRun);
   }

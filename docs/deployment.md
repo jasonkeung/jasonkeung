@@ -46,9 +46,10 @@ apply the migration before starting the dependent containers.
   scoped `MEDIA_R2_*` settings from the environment template. Configure
   optional `MEDIA_EMBEDDING_*` and `MEDIA_TRANSLATE_*` settings at runtime.
   [API environment template](../projects/media/backend/.env.example)
-- **Personal Agent** uses its own `DATABASE_URL`, `PERSONAL_AGENT_AUTH_TOKEN`,
-  `PERSONAL_AGENT_HARNESS`, and the `BOAT_*` settings for Boat mode. Set
-  `PORT` to match Coolify's exposed port and probe if you override 3030.
+- **Personal Agent** uses its own `DATABASE_URL`, `PERSONAL_AGENT_HARNESS`,
+  and the `BOAT_*` settings for Boat mode. Set a non-blank
+  `PERSONAL_AGENT_AUTH_TOKEN` for production startup. If you override 3030,
+  set `PORT` to match Coolify's exposed port and probe.
   If using the JSON store, mount a persistent volume at `/app/.data`.
   [Personal Agent environment reference](../projects/personal-agent/README.md#environment-variables)
 - **Worker** uses the same Media `DATABASE_URL` as the API on the `coolify`
