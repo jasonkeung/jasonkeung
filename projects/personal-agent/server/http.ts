@@ -5,6 +5,9 @@ import { agentHarnesses, isActive, machineTypes, widgetActions, type AgentUpdate
 import { HttpError, type RunService } from './runs.js';
 import { muteLevels, threadStatuses, type Board } from './board.js';
 import type { NotificationService } from './notifications.js';
+import { hostPortInput, type ComputerService } from './computer.js';
+import { parseInput, surfaceCreate, surfaceUpdate, type SurfaceService } from './surfaces.js';
+import { sessionInput, type VoiceService } from './voice.js';
 import { principal } from './access.js';
 import type { AuthProvider } from './auth.js';
 import { body, choice, json, object, required, textField } from './http-io.js';
@@ -136,7 +139,7 @@ function boardStream(request: IncomingMessage, response: ServerResponse, board: 
 }
 
 export function createApi(auth: AuthProvider, workspace: Workspace, runs: RunService, board: Board, notifications: NotificationService,
-  multiplayer: Multiplayer) {
+  multiplayer: Multiplayer, surfaces: SurfaceService, computer: ComputerService, voice: VoiceService) {
   const inviteAttempts = new Map<string, number>();
   let windowStart = Date.now();
   return async (request: IncomingMessage, response: ServerResponse, url: URL) => {
@@ -174,6 +177,15 @@ export function createApi(auth: AuthProvider, workspace: Workspace, runs: RunSer
     switch (resource) {
       case 'events':
         if (collection && method === 'GET') return boardStream(request, response, board, scope, authenticate);
+        break;
+      case 'voice':
+        if (item && id === 'config' && method === 'GET') return json(response, voice.config);
+        if (item && id === 'sessions' && method === 'POST') {
+          return json(response, await voice.start(scope, parseInput(sessionInput, await body(request))), 201);
+        }
+        if (id === 'sessions' && action && parts.length === 4 && parts[3] === 'end' && method === 'POST') {
+          return json(response, await voice.end(scope, action));
+        }
         break;
       case 'inbox':
         if (collection && method === 'GET') return json(response, await multiplayer.inbox(scope,
@@ -238,6 +250,14 @@ export function createApi(auth: AuthProvider, workspace: Workspace, runs: RunSer
             name, description: textField(data, 'description', { allowEmpty: true }) ?? '',
           }), 201);
         }
+        if (subresource && action === 'surfaces') {
+          if (method === 'GET') return json(response, await surfaces.list(scope, id));
+          if (method === 'POST') return json(response, await surfaces.create(scope, id, parseInput(surfaceCreate, await body(request, 192))), 201);
+        }
+        if (id && action === 'surfaces' && parts[3] && parts.length === 4) {
+          if (method === 'PATCH') return json(response, await surfaces.update(scope, id, parts[3], parseInput(surfaceUpdate, await body(request, 192))));
+          if (method === 'DELETE') return json(response, await surfaces.remove(scope, id, parts[3]));
+        }
         if (subresource && action === 'members' && method === 'GET') return json(response, await multiplayer.access(scope, id));
         if (id && parts[3] && parts.length === 4 && method === 'DELETE') {
           if (action === 'members') return json(response, await multiplayer.removeMember(scope, id, parts[3]));
@@ -289,6 +309,12 @@ export function createApi(auth: AuthProvider, workspace: Workspace, runs: RunSer
           return json(response, await workspace.agents(scope));
         }
         if (resource === 'targets') break;
+        if (subresource && action === 'computer' && method === 'GET') return json(response, await computer.inspect(scope, id));
+        if (id && action === 'computer' && parts.length === 4 && method === 'POST') {
+          if (parts[3] === 'desktop' || parts[3] === 'wake') return json(response, await computer.desktop(scope, id, parts[3] === 'wake'));
+          if (parts[3] === 'host-port') return json(response, await computer.host(scope, id, parseInput(hostPortInput, await body(request))), 201);
+        }
+
         if (collection && method === 'POST') {
           const data = await body(request);
           return json(response, await workspace.createAgent(scope, {

@@ -1,5 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import { setTimeout as delay } from 'node:timers/promises';
+import { httpsUrl } from '../shared/surfaces.js';
 import type { Agent, Data, MachineType, RemoteRunHandle, Run, RunEvent, UiBlock } from '../shared/domain.js';
 export type { RemoteRunHandle } from '../shared/domain.js';
 
@@ -22,7 +23,15 @@ export type HarnessStatus =
 
 type SandboxOptions = { name: string; type?: MachineType; ttlSeconds?: number };
 
+export type SandboxInspection = { sandboxId: string; state: string; desktopUrl?: string };
+export type SandboxDesktop = { sandboxId: string; url: string };
+export type HostedPort = SandboxDesktop & { port: number };
+export type PortOptions = { public?: boolean; title?: string; localhost?: boolean };
+
 export interface HarnessAdapter {
+  inspectSandbox?(sandboxId: string): Promise<SandboxInspection>;
+  desktopSession?(sandboxId: string): Promise<SandboxDesktop>;
+  exposePort?(sandboxId: string, port: number, options?: PortOptions): Promise<HostedPort>;
   createSandbox?(options: SandboxOptions): Promise<{ sandboxId: string }>;
   ensureReady(agent: Agent): Promise<{ sandboxId: string }>;
   submit(agent: Agent, input: HarnessInput): Promise<RemoteRunHandle>;
@@ -68,6 +77,18 @@ export class FakeHarnessAdapter implements HarnessAdapter {
 
   async ensureReady(agent: Agent) {
     return { sandboxId: `fake-${agent.id}` };
+  }
+
+  async inspectSandbox(sandboxId: string) {
+    return { sandboxId, state: 'idle', desktopUrl: (await this.desktopSession(sandboxId)).url };
+  }
+
+  async desktopSession(sandboxId: string) {
+    return { sandboxId, url: `https://computer.example.test/${encodeURIComponent(sandboxId)}` };
+  }
+
+  async exposePort(sandboxId: string, port: number) {
+    return { sandboxId, port, url: `https://preview.example.test/${encodeURIComponent(sandboxId)}/${port}` };
   }
 
   async submit(agent: Agent, input: HarnessInput) {
@@ -312,6 +333,52 @@ export class BoatHarnessAdapter implements HarnessAdapter {
     if (!this.env.BOAT_API_KEY) throw new Error('BOAT_API_KEY is required to create a Boat sandbox.');
     const sandboxId = decodeSandboxId(await this.request('/sandboxes', { name, type, ttlSeconds }));
     return { sandboxId };
+  }
+
+  private resultUrl(value: unknown) {
+    const parsed = httpsUrl.safeParse(value);
+    const key = this.env.BOAT_API_KEY;
+    if (!parsed.success) return;
+    if (key && (parsed.data.includes(key) || parsed.data.includes(encodeURIComponent(key)) ||
+        [...new URL(parsed.data).searchParams.values()].some(value => value.includes(key)))) return;
+    return parsed.data;
+  }
+
+  async inspectSandbox(id: string): Promise<SandboxInspection> {
+    const { sandboxId, path } = this.sandbox(id);
+    const result = await this.request(path);
+    const envelope = record(result);
+    const desktopUrl = this.resultUrl(record(envelope?.sandbox)?.desktopUrl ?? envelope?.desktopUrl);
+    return { sandboxId, state: decodeSandboxState(result).state, desktopUrl };
+  }
+
+  async desktopSession(id: string): Promise<SandboxDesktop> {
+    const { sandboxId, path } = this.sandbox(id);
+    const signal = AbortSignal.timeout(this.readyTimeoutMs);
+    try {
+      for (;;) {
+        const result = record(await this.request(`${path}/desktop`, { publicAccess: false }, signal));
+        const url = this.resultUrl(result?.desktopUrl ?? result?.url);
+        if (url) return { sandboxId, url };
+        if (result?.provisioning !== true) break;
+        await delay(this.pollIntervalMs, undefined, { signal });
+      }
+    } catch (error) {
+      if (!(error instanceof BoatRequestError)) throw error;
+    }
+    const fallback = await this.inspectSandbox(id);
+    if (!fallback.desktopUrl) throw new Error('Boat does not expose a desktop URL for this sandbox.');
+    return { sandboxId, url: fallback.desktopUrl };
+  }
+
+  async exposePort(id: string, port: number, options: PortOptions = {}): Promise<HostedPort> {
+    const { sandboxId, path } = this.sandbox(id);
+    const result = record(await this.request(`${path}/host`, { port, ...options }));
+    const url = this.resultUrl(result?.url);
+    if (!url || options.public && (result?.isProtected === true || new URL(url).searchParams.has('_token'))) {
+      throw new Error('Boat did not return the requested hosted URL.');
+    }
+    return { sandboxId, port, url };
   }
 
   async ensureReady(agent: Agent): Promise<{ sandboxId: string }> {

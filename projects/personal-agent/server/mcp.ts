@@ -10,6 +10,7 @@ import { json, readJson } from './http-io.js';
 import { inboxStatuses, type Multiplayer } from './multiplayer.js';
 import type { RunService } from './runs.js';
 import type { Workspace } from './workspace.js';
+import { surfaceCreate, surfaceUpdate, type SurfaceService } from './surfaces.js';
 import { blockSchema } from './widgets.js';
 
 const versions = ['2025-11-25', '2025-06-18', '2025-03-26'];
@@ -37,7 +38,7 @@ function tool<T extends z.ZodObject>(name: string, description: string, schema: 
   return { definition: { name, description, inputSchema }, invoke: (scope: Scope, data: unknown) => run(scope, schema.parse(data)) };
 }
 
-function boardTools(workspace: Workspace, board: Board, runs: RunService, multiplayer: Multiplayer) {
+function boardTools(workspace: Workspace, board: Board, runs: RunService, multiplayer: Multiplayer, surfaces: SurfaceService) {
   return [
     tool('board_whoami', 'Identify the current workspace actor and channel scope.', z.strictObject({}), scope => principal(scope)),
     tool('board_list_channels', 'List the channels available to the current actor.', z.strictObject({}), scope => workspace.channels(scope)),
@@ -58,6 +59,15 @@ function boardTools(workspace: Workspace, board: Board, runs: RunService, multip
     tool('board_interact_widget', 'Apply a validated action to an interactive widget.', z.strictObject({
       threadId: identifier, blockId: identifier, action: z.enum(widgetActions), patch: params, summary: z.string().trim().min(1).max(500).optional(),
     }), (scope, { threadId, blockId, ...input }) => runs.interact(scope, threadId, blockId, input)),
+    tool('board_list_surfaces', 'List persistent surfaces on a channel.', z.strictObject({ channelId: identifier }),
+      (scope, { channelId }) => surfaces.list(scope, channelId)),
+    tool('board_upsert_surface', 'Create or update a whiteboard, HTML app, or microrepo preview. Whiteboard patches accept items (upserts), removeIds, and clear.',
+      surfaceCreate.extend({
+        channelId: identifier, surfaceId: identifier.optional(), kind: z.enum(['whiteboard', 'html_app', 'microrepo']),
+        expectedVersion: surfaceUpdate.shape.expectedVersion,
+      }), (scope, { channelId, surfaceId, kind, expectedVersion, ...input }) => surfaceId
+        ? surfaces.update(scope, channelId, surfaceId, { ...input, expectedVersion }, kind)
+        : surfaces.create(scope, channelId, { ...input, kind })),
     tool('board_get_inbox', 'List mentions of external agents available to the current actor.', z.strictObject({
       agentId: identifier.optional(), status: z.enum(inboxStatuses).optional(),
     }), (scope, { agentId, status }) => multiplayer.inbox(scope, agentId, status)),
@@ -77,8 +87,8 @@ function originFor(request: IncomingMessage, configured?: string) {
 }
 
 export function createMcp(auth: AuthProvider, workspace: Workspace, board: Board, runs: RunService, multiplayer: Multiplayer,
-  configuredOrigin?: string) {
-  const tools = boardTools(workspace, board, runs, multiplayer);
+  surfaces: SurfaceService, configuredOrigin?: string) {
+  const tools = boardTools(workspace, board, runs, multiplayer, surfaces);
   const sessions = new Map<string, { binding: string; ownerKey: string; version: string; expires: number }>();
 
   return async (request: IncomingMessage, response: ServerResponse, path: string) => {

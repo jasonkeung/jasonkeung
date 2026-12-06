@@ -13,6 +13,8 @@ import { migrations } from './migrate.mjs';
 import { RunService } from './runs.js';
 import { FileStore, localOwner, PostgresStore, type Store } from './store.js';
 import { Workspace } from './workspace.js';
+import { SurfaceService } from './surfaces.js';
+import { VoiceService } from './voice.js';
 
 function dispatchedRunId(message: Message) {
   const id = message.dispatchedAgents[0]?.runId;
@@ -827,6 +829,72 @@ it.skipIf(!databaseUrl)('applies migration 007 twice to a populated PostgreSQL b
     expect(await new Workspace(second).channels(member)).toEqual([]);
     expect(await right.inbox(member, agent.id, 'all')).toEqual([]);
   } finally {
+    await Promise.all(stores.map(store => store.close()));
+    await pool.end();
+    await admin.query(`DROP SCHEMA IF EXISTS "${schema}" CASCADE`);
+    await admin.end();
+  }
+}, 15_000);
+
+it.skipIf(!databaseUrl)('migrates a populated PG17 board through 008 and serializes surface edits across pools', async () => {
+  if (!databaseUrl) throw new Error('A PostgreSQL test URL is required.');
+  const admin = new pg.Pool({ connectionString: databaseUrl });
+  const schema = 'pa_m4_' + randomUUID().replaceAll('-', '');
+  const isolated = new URL(databaseUrl);
+  isolated.searchParams.set('options', `-c search_path=${schema}`);
+  const pool = new pg.Pool({ connectionString: isolated.href });
+  const stores: PostgresStore[] = [];
+  let voice: VoiceService | undefined;
+  try {
+    await admin.query(`CREATE SCHEMA "${schema}"`);
+    await pool.query('CREATE TABLE personal_agent_migrations (version integer PRIMARY KEY)');
+    for (const [index, file] of migrations.slice(0, 7).entries()) {
+      await pool.query(await readFile(new URL(`../migrations/${file}`, import.meta.url), 'utf8'));
+      await pool.query('INSERT INTO personal_agent_migrations VALUES ($1)', [index + 1]);
+    }
+    await pool.query(`
+      INSERT INTO channels (id, workspace_id, owner_id, slug, name)
+        VALUES ('inbox', 'default', 'local', 'inbox', 'Inbox');
+      INSERT INTO channel_members (channel_id, user_id, role) VALUES ('inbox', 'local', 'owner');
+      INSERT INTO threads (id, workspace_id, owner_id, channel_id, created_by)
+        VALUES ('existing', 'default', 'local', 'inbox', 'local');
+      INSERT INTO messages (id, channel_id, thread_id, author_type, author_name, actor_type, actor_id, owner_user_id, kind, content)
+        VALUES ('legacy', 'inbox', 'existing', 'user', 'Jason', 'human', 'local', 'local', 'message', 'Keep this conversation');
+    `);
+
+    const first = await PostgresStore.open(isolated.href);
+    stores.push(first);
+    const second = await PostgresStore.open(isolated.href);
+    stores.push(second);
+    expect((await pool.query('SELECT max(version) AS version FROM personal_agent_migrations')).rows[0]).toEqual({ version: 8 });
+    const left = new SurfaceService(first);
+    const right = new SurfaceService(second);
+    const board = await left.create(localOwner, 'inbox', { kind: 'whiteboard', title: 'Planning' });
+    const event = vi.fn();
+    const unsubscribe = second.boardEvents.subscribe(localOwner, undefined, event);
+    try {
+      await Promise.all([left, right].map((surface, index) => surface.update(localOwner, 'inbox', board.id, {
+        patch: { items: [{ id: 'item-' + index, kind: 'note', text: 'Collaborate', x: index, y: index }] },
+      })));
+      expect(await right.list(localOwner, 'inbox')).toMatchObject([{ id: board.id, version: 3, state: {
+        items: expect.arrayContaining([expect.objectContaining({ id: 'item-0' }), expect.objectContaining({ id: 'item-1' })]),
+      } }]);
+      await vi.waitFor(() => expect(event).toHaveBeenCalledWith(expect.objectContaining({ type: 'surface.updated', entityId: board.id })));
+    } finally { unsubscribe(); }
+    const fake = new FakeHarnessAdapter(0);
+    voice = new VoiceService(first, new RunService(first, { boat: fake, fake }), left, 'fake', { GEMINI_API_KEY: 'test' });
+    const call = await voice.start(localOwner, { agentId: 'main-personal-agent', channelId: 'inbox', threadId: 'existing' });
+    await voice.end(localOwner, call.call.id);
+    await pool.query(await readFile(new URL('../migrations/008_surfaces_and_voice.sql', import.meta.url), 'utf8'));
+    expect(await new Board(second).messages(localOwner, 'existing')).toMatchObject({ messages: [
+      { id: 'legacy', content: 'Keep this conversation' },
+      { id: call.messageId, kind: 'call', callMeta: { agentName: 'Main', status: 'ended', transcript: [] } },
+    ] });
+    expect(await second.query(reader => reader.one('voiceCalls', { id: call.call.id }))).toMatchObject({ status: 'ended', transcript: [] });
+    await right.remove(localOwner, 'inbox', board.id);
+    expect(await left.list(localOwner, 'inbox')).toEqual([]);
+  } finally {
+    await voice?.close();
     await Promise.all(stores.map(store => store.close()));
     await pool.end();
     await admin.query(`DROP SCHEMA IF EXISTS "${schema}" CASCADE`);

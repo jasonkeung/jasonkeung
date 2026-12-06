@@ -95,7 +95,7 @@ export function HtmlWidget({ block, state = block.state ?? emptyState, theme, on
       if (data.kind === 'patch' && isRecord(data.patch)) {
         const entry = { patch: data.patch, summary: typeof data.summary === 'string' ? data.summary : undefined };
         if (inFlight.current) {
-          queuedPatch.current = entry;
+          queuedPatch.current = { ...entry, patch: { ...queuedPatch.current?.patch, ...entry.patch } };
           return;
         }
         const flush = (next: { patch: Data; summary?: string }) => {

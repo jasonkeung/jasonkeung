@@ -9,6 +9,6 @@ export default defineConfig({
   server: {
     port: 5174,
     strictPort: true,
-    proxy: { '/api': api, '/healthz': api },
+    proxy: { '/api/voice/ws': { target: api, ws: true }, '/api': api, '/healthz': api },
   },
 });

@@ -138,11 +138,11 @@ it('signs in using the hash, persists across remounts, and signs out', async () 
 });
 
 function mockBoard(initialNotifications: { id: string; title: string; body: string; channelId: string; threadId: string;
-  createdAt: string; readAt?: string }[] = [], widgets: UiBlock[] = []) {
+  createdAt: string; readAt?: string }[] = [], widgets: UiBlock[] = [], milestone4 = false) {
   const timestamp = new Date().toISOString();
   const channel = { id: 'inbox', slug: 'inbox', name: 'Inbox' };
   const agents = [
-    { id: 'main-personal-agent', name: 'Main', handle: 'main', enabled: true, harness: 'codex' },
+    { id: 'main-personal-agent', name: 'Main', handle: 'main', enabled: true, harness: 'codex', actorKind: 'internal_agent', ownerUserId: 'local' },
     { id: 'offline', name: 'Offline', handle: 'offline', enabled: false, harness: 'claude' },
   ];
   const messages = [
@@ -150,6 +150,9 @@ function mockBoard(initialNotifications: { id: string; title: string; body: stri
       dispatchedAgents: [{ agentId: agents[0].id, handle: 'main', runId: 'original', status: 'received' }] },
   ];
   const run = { id: 'original', targetId: agents[0].id, status: 'running', input: messages[0].content };
+  const whiteboard = { id: 'board', title: 'Planning', kind: 'whiteboard', version: 1, state: { items: [] } };
+  const previews = [{ id: 'preview', title: 'Prototype', kind: 'microrepo', version: 1,
+    state: { url: 'https://preview.example.test/', branch: 'main' } }];
   let notifications = initialNotifications;
   let resolved = false;
   let threadExists = false;
@@ -171,7 +174,24 @@ function mockBoard(initialNotifications: { id: string; title: string; body: stri
       return Response.json({ count: 1 });
     }
     if (path === '/api/channels') return Response.json([channel]);
-    if (path === '/api/agents') return Response.json(agents);
+    if (path === '/api/agents') return Response.json(agents, { headers: { 'X-Workspace-User': 'local' } });
+    if (milestone4 && path === '/api/voice/config') return Response.json({ enabled: true, model: 'test', provider: 'gemini_live' });
+    if (milestone4 && path === '/api/channels/inbox/members') return Response.json({
+      members: [{ userId: 'local', name: 'Jason' }], agentPolicies: [], invites: [],
+    });
+    if (milestone4 && path === '/api/channels/inbox/surfaces') return Response.json([whiteboard, ...previews]);
+    if (milestone4 && path === '/api/channels/inbox/surfaces/board') {
+      const fields = JSON.parse(String(options?.body));
+      whiteboard.state.items = fields.patch.items;
+      whiteboard.version++;
+      return Response.json(whiteboard);
+    }
+    if (milestone4 && path === '/api/agents/main-personal-agent/computer') return Response.json({ state: 'idle', desktopAvailable: true });
+    if (milestone4 && path === '/api/agents/main-personal-agent/computer/desktop') return Response.json({ url: 'https://desktop.example.test/' });
+    if (milestone4 && path === '/api/voice/sessions') {
+      threadExists = true;
+      return Response.json({ call: { id: 'voice' }, threadId: 'thread', messageId: 'voice-log', wsPath: '/api/voice/ws?sessionId=voice&ticket=test' });
+    }
     if (path === '/api/channels/inbox/prefs') return Response.json({ muteLevel: 'all' });
     if (path === '/api/channels/inbox/threads' && options?.method === 'POST') {
       threadExists = true;
@@ -256,6 +276,9 @@ it('starts a thread using keyboard autocomplete, steers in place, and opens the 
   fireEvent.change(screen.getByRole('textbox', { name: 'Reply to this thread…' }), { target: { value: '@main Include the appendix' } });
   expect(screen.getByText('Steer @main')).toBeVisible();
   fireEvent.click(screen.getByRole('button', { name: 'Reply' }));
+  await waitFor(() => expect(fetcher.mock.calls).toContainEqual(['/api/threads/thread/messages', expect.objectContaining({
+    method: 'POST', body: JSON.stringify({ content: '@main Include the appendix' }),
+  })]));
   expect(await screen.findByText('Steered @main')).toBeVisible();
 
   await act(async () => finish());
@@ -525,4 +548,101 @@ it('creates an external agent, mints a channel-scoped MCP token and shows pendin
   })]);
   fireEvent.click(settings.getByRole('button', { name: 'Revoke Claude desktop' }));
   expect(await settings.findByText('Token revoked.')).toBeVisible();
+});
+
+it('switches the side panel between a collaborative whiteboard, HTTPS previews and the agent computer', async () => {
+  mockBoard([], [], true);
+  render(<><style>{'[popover][data-open] { display: block !important }'}</style><App /></>);
+  fireEvent.click(await screen.findByRole('button', { name: 'Side panel' }));
+  const panel = within(await screen.findByRole('dialog', { name: 'Channel surfaces' }));
+  fireEvent.click(panel.getByRole('tab', { name: 'Whiteboard' }));
+  expect(await panel.findByRole('img', { name: 'Whiteboard drawing' })).toBeVisible();
+  fireEvent.change(panel.getByRole('textbox', { name: 'Sticky note' }), { target: { value: 'Ship the prototype' } });
+  fireEvent.click(panel.getByRole('button', { name: 'Add note' }));
+  expect(await panel.findByText('Ship the prototype', { selector: '.whiteboard-note' })).toBeVisible();
+
+  fireEvent.click(panel.getByRole('tab', { name: 'Apps & previews' }));
+  expect(await panel.findByTitle('Prototype')).toHaveAttribute('sandbox', 'allow-scripts');
+  expect(panel.getByRole('link', { name: 'Open preview' })).toHaveAttribute('href', 'https://preview.example.test/');
+  expect(panel.getByText('main')).toBeVisible();
+
+  fireEvent.click(panel.getByRole('tab', { name: 'Computer' }));
+  fireEvent.click(await panel.findByRole('button', { name: 'Open desktop' }));
+  expect(await panel.findByRole('link', { name: 'Launch desktop' })).toHaveAttribute('href', 'https://desktop.example.test/');
+  expect(panel.getByRole('form', { name: 'Expose port' })).toBeVisible();
+});
+
+it('starts calls from both composers and renders live captions, mute and text nudge controls', async () => {
+  const { fetcher } = mockBoard([], [], true);
+  const sockets: TestSocket[] = [];
+  class TestSocket {
+    static OPEN = 1;
+    readyState = TestSocket.OPEN;
+    bufferedAmount = 0;
+    onmessage?: (message: { data: string }) => void;
+    send = vi.fn();
+    close = vi.fn();
+    constructor() { sockets.push(this); }
+    receive(payload: unknown) { this.onmessage?.({ data: JSON.stringify(payload) }); }
+  }
+  class TestAudio {
+    state = 'running';
+    destination = {};
+    audioWorklet = { addModule: vi.fn(async () => undefined) };
+    createMediaStreamSource() { return { connect: vi.fn() }; }
+    async close() {}
+    async resume() {}
+  }
+  class Worklet {
+    port = {};
+    connect() {}
+    disconnect() {}
+  }
+  const track = { stop: vi.fn(), enabled: true };
+  const getUserMedia = vi.fn(async () => ({ getTracks: () => [track], getAudioTracks: () => [track] }));
+  const descriptor = Object.getOwnPropertyDescriptor(navigator, 'mediaDevices');
+  Object.defineProperty(navigator, 'mediaDevices', { configurable: true, value: { getUserMedia } });
+  vi.stubGlobal('WebSocket', TestSocket);
+  vi.stubGlobal('AudioContext', TestAudio);
+  vi.stubGlobal('AudioWorkletNode', Worklet);
+  try {
+    render(<><style>{'[popover][data-open] { display: block !important }'}</style><App /></>);
+    const composer = (label: string) => {
+      const form = screen.getByRole('textbox', { name: label }).closest('form');
+      if (!form) throw new Error('Expected composer form.');
+      return within(form);
+    };
+    await screen.findByRole('textbox', { name: 'Start a new thread…' });
+    const button = composer('Start a new thread…').getByRole('button', { name: 'Call' });
+    await waitFor(() => expect(button).not.toHaveAttribute('aria-disabled', 'true'));
+    fireEvent.click(button);
+    fireEvent.click(await screen.findByRole('button', { name: 'Call with Main' }));
+
+    await screen.findByRole('textbox', { name: 'Reply to this thread…' });
+    const bar = within(await screen.findByRole('region', { name: 'Live voice call' }));
+    expect(bar.getByText('Connecting')).toBeVisible();
+    await act(async () => {
+      sockets[0].receive({ type: 'ready' });
+      sockets[0].receive({ type: 'transcript', line: { at: 'now', speaker: 'agent', text: 'Ready to talk.' } });
+    });
+    expect(bar.getByText('Listening')).toBeVisible();
+    expect(bar.getByText('Main: Ready to talk.')).toBeVisible();
+    fireEvent.click(bar.getByRole('button', { name: 'Mute mic' }));
+    expect(track.enabled).toBe(false);
+    fireEvent.change(bar.getByRole('textbox', { name: 'Text nudge' }), { target: { value: 'Check the preview' } });
+    fireEvent.click(bar.getByRole('button', { name: 'Send' }));
+    expect(sockets[0].send).toHaveBeenCalledWith(JSON.stringify({ type: 'text', text: 'Check the preview' }));
+    fireEvent.click(bar.getByRole('button', { name: 'End call' }));
+    await waitFor(() => expect(screen.queryByRole('region', { name: 'Live voice call' })).not.toBeInTheDocument());
+
+    fireEvent.click(composer('Reply to this thread…').getByRole('button', { name: 'Call' }));
+    fireEvent.click(await screen.findByRole('button', { name: 'Call with Main' }));
+    await screen.findByRole('region', { name: 'Live voice call' });
+    expect(fetcher.mock.calls.flatMap(([path, options]) => path === '/api/voice/sessions' ? [JSON.parse(String(options?.body))] : []))
+      .toEqual([{ agentId: 'main-personal-agent', channelId: 'inbox' }, { agentId: 'main-personal-agent', channelId: 'inbox', threadId: 'thread' }]);
+    expect(getUserMedia).toHaveBeenCalledTimes(2);
+  } finally {
+    if (descriptor) Object.defineProperty(navigator, 'mediaDevices', descriptor);
+    else Reflect.deleteProperty(navigator, 'mediaDevices');
+  }
 });

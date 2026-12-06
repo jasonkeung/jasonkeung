@@ -2,18 +2,20 @@ import { useId, useRef, useState, type FormEvent, type KeyboardEvent } from 'rea
 import { Badge } from '@jasonkeung/design-system/badge';
 import { Button } from '@jasonkeung/design-system/button';
 import { Textarea } from '@jasonkeung/design-system/textarea';
-import { ArrowUp } from 'lucide-react';
+import { Dialog, DialogContent, DialogTitle, DialogTrigger } from '@jasonkeung/design-system/dialog';
+import { ArrowUp, Phone } from 'lucide-react';
 import { mentionHandles, type Agent } from '../../shared/domain.js';
 import { errorMessage } from '../api.js';
 
 export const agentHandle = (agent: Agent) => agent.handle ?? agent.id;
 
-export function Composer({ label, action, agents, running = [], onPost }: {
+export function Composer({ label, action, agents, running = [], onPost, voice }: {
   label: string;
   action: string;
   agents: Agent[];
   running?: string[];
   onPost: (content: string) => Promise<void>;
+  voice: { agents: Agent[]; unavailable?: string; start: (id: string, name: string) => Promise<void> };
 }) {
   const id = useId();
   const input = useRef<HTMLTextAreaElement>(null);
@@ -102,9 +104,40 @@ export function Composer({ label, action, agents, running = [], onPost }: {
         <div className="board-chips" aria-live="polite">
           {steering.map(agent => <Badge key={agent.id} variant="info">Steer @{agentHandle(agent)}</Badge>)}
         </div>
-        <Button type="submit" size="sm" disabled={busy || !draft.trim()}><ArrowUp aria-hidden="true" />{busy ? 'Posting…' : action}</Button>
+        <div className="board-controls"><CallPicker voice={voice} />
+        <Button type="submit" size="sm" disabled={busy || !draft.trim()}><ArrowUp aria-hidden="true" />{busy ? 'Posting…' : action}</Button></div>
       </div>
     </form>
     {error && <p className="composer-error" role="alert">{error}</p>}
   </div>;
+}
+
+function CallPicker({ voice }: { voice: Parameters<typeof Composer>[0]['voice'] }) {
+  const hint = useId();
+  const [open, setOpen] = useState(false);
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState('');
+  return <Dialog open={open} onOpenChange={next => {
+    if (!busy) { setOpen(next); setError(''); }
+  }}>
+    <DialogTrigger render={<Button type="button" size="sm" variant="outline" aria-disabled={Boolean(voice.unavailable)}
+      aria-describedby={voice.unavailable ? hint : undefined} title={voice.unavailable} />}
+      onClick={event => { if (voice.unavailable) event.preventDefault(); }}><Phone aria-hidden="true" />Call</DialogTrigger>
+    {voice.unavailable && <span id={hint} className="sr-only">{voice.unavailable}</span>}
+    <DialogContent>
+      <DialogTitle>Call an agent</DialogTitle>
+      <ul className="voice-agent-picker">{voice.agents.map(agent => <li key={agent.id}>
+        <Button type="button" variant="outline" disabled={busy}
+          onClick={async () => {
+            setBusy(true);
+            setError('');
+            try { await voice.start(agent.id, agent.name); setOpen(false); }
+            catch (failure) { setError(errorMessage(failure)); }
+            finally { setBusy(false); }
+          }}>Call with {agent.name}</Button>
+      </li>)}</ul>
+      {busy && <p role="status">Connecting to microphone…</p>}
+      {error && <p role="alert">{error}</p>}
+    </DialogContent>
+  </Dialog>;
 }

@@ -4,6 +4,9 @@ import { createServer, type ServerResponse } from 'node:http';
 import { extname, resolve, sep } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { pipeline } from 'node:stream/promises';
+import { ComputerService } from './computer.js';
+import { SurfaceService } from './surfaces.js';
+import { VoiceService, type VoiceOptions } from './voice.js';
 import { Board } from './board.js';
 import { BoatHarnessAdapter, FakeHarnessAdapter, type HarnessAdapter } from './boat.js';
 import { bearerAuth, type AuthProvider } from './auth.js';
@@ -63,6 +66,7 @@ export async function createApp(options: {
   fake?: FakeHarnessAdapter;
   boat?: HarnessAdapter;
   webRoot?: string;
+  voice?: VoiceOptions;
 } = {}) {
   const env = options.env ?? process.env;
   const token = env.PERSONAL_AGENT_AUTH_TOKEN;
@@ -74,10 +78,8 @@ export async function createApp(options: {
   if (harness !== 'fake' && harness !== 'boat') throw new Error('PERSONAL_AGENT_HARNESS must be fake or boat.');
   const store = options.store ?? await createStore(env);
   const boat = options.boat ?? new BoatHarnessAdapter(env);
-  const runs = new RunService(store, {
-    fake: options.fake ?? new FakeHarnessAdapter(),
-    boat,
-  }, harness);
+  const adapters = { fake: options.fake ?? new FakeHarnessAdapter(), boat };
+  const runs = new RunService(store, adapters, harness);
   const worker = new Worker(runs, harness === 'boat' ? 1000 : 100);
   let notifications: NotificationService | undefined;
   try {
@@ -92,8 +94,11 @@ export async function createApp(options: {
   const workspace = new Workspace(store, harness, boat);
   const board = new Board(store);
   const multiplayer = new Multiplayer(store, harness);
-  const api = createApi(auth, workspace, runs, board, notifications, multiplayer);
-  const mcp = createMcp(auth, workspace, board, runs, multiplayer, env.PERSONAL_AGENT_PUBLIC_ORIGIN);
+  const surfaces = new SurfaceService(store);
+  const computer = new ComputerService(store, surfaces, adapters, harness);
+  const voice = new VoiceService(store, runs, surfaces, harness, env, options.voice);
+  const api = createApi(auth, workspace, runs, board, notifications, multiplayer, surfaces, computer, voice);
+  const mcp = createMcp(auth, workspace, board, runs, multiplayer, surfaces, env.PERSONAL_AGENT_PUBLIC_ORIGIN);
 
   const server = createServer(async (request, response) => {
     response.setHeader('X-Content-Type-Options', 'nosniff');
@@ -119,11 +124,12 @@ export async function createApp(options: {
       json(response, { error: 'Internal server error.' }, 500);
     }
   });
-  return { server, store, worker, notifications };
+  voice.attach(server, auth);
+  return { server, store, worker, notifications, voice };
 }
 
 if (process.argv[1] && pathToFileURL(resolve(process.argv[1])).href === import.meta.url) {
-  const { server, store, worker, notifications } = await createApp();
+  const { server, store, worker, notifications, voice } = await createApp();
   const host = process.env.HOST ?? '0.0.0.0';
   const port = Number(process.env.PORT ?? 3030);
   server.listen(port, host, () => {
@@ -143,7 +149,8 @@ if (process.argv[1] && pathToFileURL(resolve(process.argv[1])).href === import.m
     });
     try {
       const workerStopped = worker.stop().catch(error => console.error('Personal Agent worker shutdown failed:', error));
-      const drained = Promise.all([closed, workerStopped]);
+      const voiceStopped = voice.close().catch(error => console.error('Personal Agent voice shutdown failed:', error));
+      const drained = Promise.all([closed, workerStopped, voiceStopped]);
       if (await Promise.race([drained, timeout]) === 'timeout') {
         console.warn('Personal Agent shutdown exceeded 10 seconds.');
         server.closeAllConnections();
