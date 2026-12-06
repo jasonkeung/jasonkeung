@@ -57,7 +57,7 @@ npm run typecheck -w @jasonkeung/personal-agent
 | `VAPID_PRIVATE_KEY` | _(unset)_ | Matching Web Push private key. Keep it on the server. |
 | `VAPID_SUBJECT` | `mailto:agent@jasonkeung.com` | Contact URI supplied to push providers. |
 | `GEMINI_API_KEY` | _(unset)_ | Server-side key that enables live voice calls. |
-| `GEMINI_LIVE_MODEL` | `gemini-2.5-flash-native-audio-preview-12-2025` | Gemini model used for calls. |
+| `GEMINI_LIVE_MODEL` | `gemini-4-live` | Gemini model used for calls. |
 | `PERSONAL_AGENT_HARNESS` | `fake` | Adapter for seeded and newly created agents (`fake` or `boat`) |
 | `BOAT_API_KEY` | _(unset)_ | Boat API key used to provision and run Boat agents |
 | `BOAT_API_URL` | `https://boat.dev/api/v1` | Boat API base URL |
