@@ -46,7 +46,8 @@ export function createClient(token: string) {
     async agents(signal: AbortSignal) {
       const response = await check(await fetch('/api/agents', { headers: authorization, signal }));
       const agents: Agent[] = await response.json();
-      return { agents, boatMode: response.headers.get('X-Agent-Mode') === 'boat' };
+      return { agents, ownerId: response.headers.get('X-Workspace-User') ?? undefined,
+        canProvision: response.headers.get('X-Workspace-Role') !== 'member', boatMode: response.headers.get('X-Agent-Mode') === 'boat' };
     },
     async request<T>(path: string, method = 'GET', body?: unknown, signal?: AbortSignal): Promise<T> {
       const response = await check(await fetch(`/api${path}`, {

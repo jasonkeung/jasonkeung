@@ -454,3 +454,16 @@ pre, code, time, .technical, .agent-form input[name="sandboxId"] { font-family: 
 .widget-activity summary > span { display: inline-flex; gap: .45rem; align-items: center; }
 .widget-activity ul { display: grid; gap: .35rem; padding-block: .4rem; }
 .widget-activity li { display: flex; align-items: baseline; flex-wrap: wrap; gap: .45rem; }
+
+.access-settings, .access-settings section { display: grid; gap: var(--space-2); min-width: 0; }
+.access-settings { gap: var(--space-4); }
+.access-settings > section + section { padding-top: var(--space-3); border-top: 1px solid var(--border-subtle); }
+.access-settings h3 { font: 700 1.125rem/1.2 var(--font-display); text-transform: uppercase; }
+.access-settings small { display: block; color: var(--muted-foreground); }
+.access-settings [data-slot="textarea"] { width: 100%; margin-top: var(--space-1); }
+.access-list { display: grid; gap: var(--space-2); margin: 0; padding: 0; list-style: none; }
+.access-list li, .access-actions { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: var(--space-2); }
+.access-list li { padding-block: var(--space-1); overflow-wrap: anywhere; }
+.access-list a { text-decoration: underline; }
+.access-item { min-width: 0; flex: 1 1 9rem; }
+.access-error { color: var(--danger-text); }

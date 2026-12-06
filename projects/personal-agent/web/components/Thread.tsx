@@ -9,6 +9,7 @@ import {
   type Run, type ThreadMessagePage, type ThreadSummary, type WidgetStateSnapshot,
 } from '../../shared/domain.js';
 import { ApiError, errorMessage, type Client } from '../api.js';
+import { ChannelAccessModal } from './ChannelAccessModal.js';
 import { Choice } from './Choice.js';
 import { Composer, agentHandle } from './Composer.js';
 import type { ExpandWidget, WidgetInteraction } from './UiBlocks.js';
@@ -56,10 +57,24 @@ function groupActivity(messages: Message[]) {
   return groups;
 }
 
+const dispatchLabels = {
+  received: 'Received by',
+  steered: 'Steered',
+  steering: 'Steering',
+  steer_failed: 'Could not steer',
+  queued_inbox: 'Inbox queued',
+  forbidden: 'Owner only',
+};
+
+function authorName(message: Message) {
+  return message.actorType === 'external_agent'
+    ? message.authorName.replace(/ \(via (.*)\)$/, ' · via $1')
+    : message.authorName;
+}
+
 function DispatchChips({ message }: { message: Message }) {
-  return message.dispatchedAgents.map(dispatch => <Badge key={dispatch.agentId} variant="info" title={dispatch.error}>
-    {dispatch.status === 'received' ? 'Received by' : dispatch.status === 'steered' ? 'Steered' :
-      dispatch.status === 'steering' ? 'Steering' : 'Could not steer'} @{dispatch.handle}
+  return message.dispatchedAgents.map(dispatch => <Badge key={dispatch.agentId} variant={dispatch.status === 'forbidden' ? 'warning' : 'info'} title={dispatch.error}>
+    {dispatchLabels[dispatch.status]} @{dispatch.handle}
   </Badge>);
 }
 
@@ -70,7 +85,7 @@ function ActivityStrip({ events }: { events: Message[] }) {
         {events.length === 1 ? events[0].content : `${events.length} widget updates`}</span></summary>
       <ul>{events.map(event => <li key={event.id}>
         <time dateTime={event.createdAt}>{clock.format(new Date(event.createdAt))}</time>
-        <span><strong>{event.authorName}</strong> · {event.content}</span>
+        <span><strong>{authorName(event)}</strong> · {event.content}</span>
         <DispatchChips message={event} />
       </li>)}</ul>
     </details>
@@ -85,7 +100,7 @@ function MessageItem({ message, onTranscript, ...widgets }: Parameters<typeof Ui
     <span className="avatar" data-author={message.authorType} aria-hidden="true">{message.authorName.slice(0, 1)}</span>
     <article className="message-body">
       <div className="message-meta">
-        <strong>{message.authorName}</strong>
+        <strong>{authorName(message)}</strong>
         <time dateTime={message.createdAt}>{clock.format(new Date(message.createdAt))}</time>
       </div>
       {message.content && <div className="markdown">
@@ -286,8 +301,8 @@ function ThreadDetail({ thread, agents, client, revision, refresh, goBack, theme
   </section>;
 }
 
-export function Thread({ channel, agents, client, boardRevision, mobile, hidden, onUnauthorized, requestedThread, theme }: {
-  channel: Channel; agents: Agent[]; client: Client; boardRevision: number; mobile: boolean; hidden: boolean; onUnauthorized: () => void; requestedThread?: { thread?: string }; theme: Theme;
+export function Thread({ channel, agents, client, boardRevision, ownerId, mobile, hidden, onUnauthorized, requestedThread, theme }: {
+  channel: Channel; agents: Agent[]; client: Client; boardRevision: number; ownerId?: string; mobile: boolean; hidden: boolean; onUnauthorized: () => void; requestedThread?: { thread?: string }; theme: Theme;
 }) {
   const [snapshot, setSnapshot] = useState<{ threads: ThreadSummary[]; prefs: ChannelPrefs }>();
   const [filter, setFilter] = useState<'open' | 'resolved'>('open');
@@ -345,6 +360,7 @@ export function Thread({ channel, agents, client, boardRevision, mobile, hidden,
             <SegmentedControlItem value="open">Open</SegmentedControlItem>
             <SegmentedControlItem value="resolved">Resolved</SegmentedControlItem>
           </SegmentedControl>
+          <ChannelAccessModal channelId={channel.id} channelName={channel.name} client={client} revision={boardRevision} />
           <MuteChoice label="Channel mute" value={snapshot?.prefs.muteLevel ?? 'all'} disabled={!snapshot || pending}
             onChange={level => void setChannelMute(level)} />
         </div>
@@ -363,7 +379,7 @@ export function Thread({ channel, agents, client, boardRevision, mobile, hidden,
                 <span>{item.replyCount} {item.replyCount === 1 ? 'reply' : 'replies'}</span>
                 {item.participantIds.slice(0, 4).map(id => {
                   const agent = agents.find(candidate => candidate.id === id);
-                  return <Badge key={id} variant="info">{agent ? `@${agentHandle(agent)}` : id === item.ownerId ? 'You' : id}</Badge>;
+                  return agent || id === ownerId ? <Badge key={id} variant="info">{agent ? `@${agentHandle(agent)}` : 'You'}</Badge> : null;
                 })}
                 {item.activeRunCount > 0 && <Badge>{item.activeRunCount} running</Badge>}
                 {item.resolvedAt && <Badge>Resolved</Badge>}

@@ -294,7 +294,7 @@ describe('personal agent API and worker', () => {
       name: 'Field Research', description: 'Collect findings.',
     }), 201);
     expect(channel).toEqual({
-      id: expect.any(String), ownerId: 'owner', workspaceId: 'local', slug: 'field-research',
+      id: expect.any(String), ownerId: 'local', workspaceId: 'default', slug: 'field-research',
       name: 'Field Research', description: 'Collect findings.', createdAt: expect.any(String), updatedAt: expect.any(String),
     });
     const minimal = await read<Channel>(await request('/api/channels', 'POST', { name: 'Minimal' }), 201);
@@ -491,8 +491,8 @@ describe('thread Board API', () => {
     expect(page.widgetStates).toEqual(expect.arrayContaining([
       expect.objectContaining({ blockId: checklist.id, version: 1, state: { done: { 0: true } } }),
       expect.objectContaining({ blockId: html.id, version: 2, state: { chart: { x: 1, y: 2 } } }),
-      expect.objectContaining({ blockId: 'poll', state: { votes: { owner: ['b'] } } }),
-      expect.objectContaining({ blockId: 'approval', state: expect.objectContaining({ decision: 'approved', decidedBy: 'owner' }) }),
+      expect.objectContaining({ blockId: 'poll', state: { votes: { local: ['b'] } } }),
+      expect.objectContaining({ blockId: 'approval', state: expect.objectContaining({ decision: 'approved', decidedBy: 'local' }) }),
       expect.objectContaining({ blockId: 'form', state: expect.objectContaining({ values: { priority: 2 } }) }),
     ]));
     expect((await read<ThreadMessagePage>(await request(`${thread}/messages?root=1`))).messages).toEqual([original]);
@@ -596,7 +596,7 @@ describe('thread Board API', () => {
       await writer.save('targets', { ...current, actorKind: 'external_agent' });
     });
     const message = await root('Check with @Main-Dev.');
-    expect(message).toMatchObject({ mentions: ['main-dev'], dispatchedAgents: [] });
+    expect(message).toMatchObject({ mentions: ['main-dev'], dispatchedAgents: [{ agentId: 'main-dev', status: 'queued_inbox' }] });
     expect(await read(await request('/api/runs'))).toEqual([]);
   });
 
@@ -610,7 +610,7 @@ describe('thread Board API', () => {
     const thread = `/api/threads/${id}`;
     expect((await read<ThreadSummary[]>(await request(threads))).map(item => item.id)).toEqual([second.threadId, id]);
     await read(await request(`${thread}/resolve`, 'POST'));
-    expect(await read(await request(`${threads}?status=resolved`))).toEqual([expect.objectContaining({ id, resolvedBy: 'owner' })]);
+    expect(await read(await request(`${threads}?status=resolved`))).toEqual([expect.objectContaining({ id, resolvedBy: 'local' })]);
     expect(await read(await request(`${threads}?status=open`))).toEqual([expect.objectContaining({ id: second.threadId })]);
     await read(await request(`${thread}/reopen`, 'POST'));
     await read(await request(`${thread}/resolve`, 'POST'));

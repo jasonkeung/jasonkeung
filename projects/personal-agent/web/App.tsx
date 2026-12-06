@@ -29,6 +29,39 @@ function TokenForm({ onToken }: { onToken: (token: string) => void }) {
   );
 }
 
+function JoinForm({ code, onJoin }: { code: string; onJoin: (result: { token: string; channelId: string }) => void }) {
+  const [name, setName] = useState('');
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState('');
+
+  async function join(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    if (!name.trim() || busy) return;
+    setBusy(true);
+    setError('');
+    try {
+      onJoin(await createClient('').request('/invites/accept', 'POST', { code, name: name.trim() }));
+    } catch (failure) {
+      setError(errorMessage(failure));
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  return <main className="workspace-gate">
+    <form className="form-stack" onSubmit={join}>
+      <Brand />
+      <h1>Join channel</h1>
+      <label>Display name
+        <Input className="w-full" name="name" autoComplete="nickname" value={name} maxLength={100} required
+          onChange={(event: React.ChangeEvent<HTMLInputElement>) => setName(event.target.value)} />
+      </label>
+      <Button type="submit" disabled={busy || !name.trim()}>{busy ? 'Joining…' : 'Join channel'}</Button>
+      {error && <p role="alert">{error}</p>}
+    </form>
+  </main>;
+}
+
 function Brand() {
   return <div className="brand"><span><Sparkles size={17} aria-hidden="true" /></span>Personal Agent</div>;
 }
@@ -37,6 +70,8 @@ interface WorkspaceData {
   channels: Channel[];
   agents: Agent[];
   boatMode?: boolean;
+  ownerId?: string;
+  canProvision?: boolean;
 }
 
 const tokenKey = 'personal-agent-token';
@@ -74,6 +109,8 @@ export function App() {
     url.searchParams.delete('thread');
     window.history.replaceState(window.history.state, '', url.pathname + url.search + url.hash);
   }, []);
+  const [invite, setInvite] = useState(() => new URLSearchParams(window.location.search).get('invite'));
+  const joining = !!invite && token === '';
   const [locked, setLocked] = useState(false);
   const [error, setError] = useState('');
   const [data, setData] = useState(emptyWorkspace);
@@ -141,7 +178,29 @@ export function App() {
   }, [client]);
 
   useEffect(() => {
-    if (locked || token === undefined) return;
+    if (!invite || !token || locked) return;
+    let active = true;
+    void client.request<{ channelId: string }>('/invites/accept', 'POST', { code: invite }).then(
+      ({ channelId }) => {
+        if (!active) return;
+        const url = new URL(window.location.href);
+        url.searchParams.delete('invite');
+        window.history.replaceState(window.history.state, '', url.pathname + url.search + url.hash);
+        setInvite(null);
+        setDestination({ channel: channelId, thread: undefined });
+        refresh();
+      },
+      failure => {
+        if (!active) return;
+        setInvite(null);
+        setError(errorMessage(failure));
+      },
+    );
+    return () => { active = false; };
+  }, [client, invite, locked, refresh, token]);
+
+  useEffect(() => {
+    if (locked || joining || token === undefined) return;
     const controller = new AbortController();
     const signal = controller.signal;
     Promise.all([
@@ -158,10 +217,10 @@ export function App() {
       else setError(errorMessage(failure));
     });
     return () => controller.abort();
-  }, [client, locked, revision, signOut, token]);
+  }, [client, locked, joining, revision, signOut, token]);
 
   useEffect(() => {
-    if (locked || token === undefined) return;
+    if (locked || joining || token === undefined) return;
     const controller = new AbortController();
     const signal = controller.signal;
     let lastId: string | undefined;
@@ -206,7 +265,7 @@ export function App() {
       clearTimeout(retry);
       clearTimeout(batch);
     };
-  }, [client, locked, refresh, signOut, token]);
+  }, [client, locked, joining, refresh, signOut, token]);
 
   const relock = useCallback(() => signOut(true), [signOut]);
 
@@ -214,6 +273,17 @@ export function App() {
     setDestination({ channel, thread });
     setShowChannels(false);
   }
+
+  if (invite && joining) return <JoinForm code={invite} onJoin={({ token: next, channelId }) => {
+    const url = new URL(window.location.href);
+    url.searchParams.delete('invite');
+    window.history.replaceState(window.history.state, '', url.pathname + url.search + url.hash);
+    localStorage.setItem(tokenKey, next);
+    setInvite(null);
+    setToken(next);
+    setLocked(false);
+    navigate(channelId);
+  }} />;
 
   if (locked) return <TokenForm onToken={next => {
     localStorage.setItem(tokenKey, next);
@@ -224,7 +294,7 @@ export function App() {
   const channel = data.channels.find(item => item.id === destination.channel)
     ?? data.channels.find(item => item.slug === 'inbox') ?? data.channels[0];
   const navigation = {
-    channels: data.channels, current: channel?.id ?? '', agents: data.agents, boatMode: data.boatMode,
+    channels: data.channels, ownerId: data.ownerId, canProvision: data.canProvision, client, current: channel?.id ?? '', agents: data.agents, boatMode: data.boatMode,
     onChannel: (id: string) => navigate(id),
     onSignOut: token ? () => signOut() : undefined,
     onCreateAgent: async (fields: AgentCreation) => {
@@ -281,9 +351,9 @@ export function App() {
         <Sidebar {...navigation} theme={theme} onThemeChange={changeTheme}
           mobile={mobile} hidden={mobile ? !showChannels : !sidebar} />
         {channel ? <Thread key={channel.id} channel={channel} agents={data.agents} client={client} boardRevision={boardRevision}
-          mobile={mobile} hidden={mobile && showChannels} onUnauthorized={relock} theme={theme}
+          ownerId={data.ownerId} mobile={mobile} hidden={mobile && showChannels} onUnauthorized={relock} theme={theme}
           requestedThread={channel.id === destination.channel ? destination : undefined} />
-          : (!mobile || !showChannels) && <main className="workspace-placeholder" role="status">{error ? 'Workspace unavailable' : 'Opening workspace…'}</main>}
+          : (!mobile || !showChannels) && <main className="workspace-placeholder" role="status">{error ? 'Workspace unavailable' : data.boatMode === undefined ? 'Opening workspace…' : 'No channels available.'}</main>}
       </div>
     </div>
   );
