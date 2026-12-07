@@ -19,9 +19,9 @@ const RunTranscript = lazy(() => import('./RunsPanel.js'));
 export type SurfaceTab = 'transcript' | 'whiteboard' | 'apps' | 'computer';
 export type PanelSelection = { tab: SurfaceTab; runId?: string; widget?: { title: string; render: ReactNode } };
 
-export function SidePanel({ channelId, client, selection, select, close, revision, agents, ownerId, workspaceOwner, theme, docked, focusToken }: {
+export function SidePanel({ channelId, client, selection, select, close, revision, agents, ownerId, workspaceOwner, theme, docked, focusToken, resizeHandle }: {
   channelId: string; client: Client; selection: PanelSelection; select: (next: PanelSelection) => void; close: () => void;
-  revision: number; agents: Agent[]; ownerId?: string; workspaceOwner?: boolean; theme: Theme; docked: boolean; focusToken?: number;
+  revision: number; agents: Agent[]; ownerId?: string; workspaceOwner?: boolean; theme: Theme; docked: boolean; focusToken?: number; resizeHandle?: ReactNode;
 }) {
   const [surfaces, setSurfaces] = useState<ChannelSurface[]>();
   const [error, setError] = useState('');
@@ -96,9 +96,10 @@ export function SidePanel({ channelId, client, selection, select, close, revisio
     </TabsContent>
   </Tabs>;
 
-  if (docked) return <aside className="surface-dock" aria-label={title} onKeyDown={event => {
+  if (docked) return <aside id="surface-dock" className="surface-dock" aria-label={title} onKeyDown={event => {
     if (event.key === 'Escape' && !event.defaultPrevented) close();
   }}>
+    {resizeHandle}
     <header className="surface-heading"><h2 ref={titleRef} tabIndex={-1}>{title}</h2>
       <Button size="icon" variant="ghost" aria-label="Close side panel" title="Close side panel" onClick={close}><X aria-hidden="true" /></Button>
     </header>
