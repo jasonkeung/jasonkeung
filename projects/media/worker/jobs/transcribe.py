@@ -21,6 +21,7 @@ DEFAULT_OPENAI_STT_BASE_URL = "https://api.openai.com/v1"
 DEFAULT_OPENAI_STT_MODEL = "whisper-1"
 DEFAULT_OPENROUTER_STT_BASE_URL = "https://openrouter.ai/api/v1"
 DEFAULT_OPENROUTER_STT_MODEL = "google/gemini-3.1-flash-lite"
+DEFAULT_OPENROUTER_TRANSCRIBE_MODEL = "microsoft/mai-transcribe-2.5"
 DEFAULT_GEMINI_STT_BASE_URL = "https://generativelanguage.googleapis.com/v1beta"
 DEFAULT_GEMINI_STT_MODEL = "gemini-3.1-flash-lite"
 DEFAULT_EMBEDDING_BASE_URL = "https://api.openai.com/v1"
@@ -141,8 +142,23 @@ class DeepgramTranscriber:
         return utterances
 
 
+def _speaker_label(value: object) -> str | None:
+    if isinstance(value, bool) or value is None:
+        return None
+    if isinstance(value, int):
+        return f"SPEAKER_{value:02d}"
+    if isinstance(value, str):
+        cleaned = value.strip()
+        if not cleaned:
+            return None
+        if cleaned.isdigit():
+            return f"SPEAKER_{int(cleaned):02d}"
+        return cleaned[:40]
+    return None
+
+
 class OpenAITranscriber:
-    """OpenAI-compatible STT client that uploads the audio derivative bytes."""
+    """OpenAI-compatible STT client (/audio/transcriptions) with optional diarization."""
 
     def __init__(
         self,
@@ -150,11 +166,13 @@ class OpenAITranscriber:
         *,
         model: str = DEFAULT_OPENAI_STT_MODEL,
         base_url: str = DEFAULT_OPENAI_STT_BASE_URL,
+        diarize: bool = False,
         client: httpx.Client | None = None,
     ):
         self.api_key = api_key
         self.base_url = base_url.rstrip("/")
         self.model = model
+        self.diarize = diarize
         self.client = client or httpx.Client(timeout=300)
 
     def transcribe(self, store: BlobStore, audio_key: str) -> list[dict]:
@@ -170,14 +188,17 @@ class OpenAITranscriber:
             if len(chunk) != size:
                 raise MediaError("audio range size mismatch")
             data.extend(chunk)
+        form_data: dict[str, object] = {
+            "model": self.model,
+            "response_format": "verbose_json",
+            "timestamp_granularities[]": ["segment", "word"],
+        }
+        if self.diarize:
+            form_data["diarize"] = "true"
         response = self.client.post(
             f"{self.base_url}/audio/transcriptions",
             headers={"Authorization": f"Bearer {self.api_key}"},
-            data={
-                "model": self.model,
-                "response_format": "verbose_json",
-                "timestamp_granularities[]": ["segment", "word"],
-            },
+            data=form_data,
             files={"file": ("audio.m4a", bytes(data), "audio/mp4")},
         )
         response.raise_for_status()
@@ -196,7 +217,19 @@ class OpenAITranscriber:
                 for word in words
                 if (word_start := _milliseconds(word.get("start"))) is not None and start <= word_start < end
             ]
-            utterance = _utterance(segment, segment.get("text"), language, segment_words)
+            label = _speaker_label(segment.get("speaker"))
+            if label is None:
+                for word in segment_words:
+                    label = _speaker_label(word.get("speaker") or word.get("speaker_label"))
+                    if label is not None:
+                        break
+            utterance = _utterance(
+                segment,
+                segment.get("text"),
+                segment.get("language") or language,
+                segment_words,
+                label=label,
+            )
             if utterance is not None:
                 utterances.append(utterance)
         return utterances
@@ -680,6 +713,16 @@ def _select_transcriber() -> DeepgramTranscriber | OpenAITranscriber | GeminiTra
             base_url=os.getenv("MEDIA_STT_BASE_URL") or DEFAULT_GEMINI_STT_BASE_URL,
             model=os.getenv("MEDIA_STT_MODEL") or DEFAULT_GEMINI_STT_MODEL,
         )
+    if provider in {"openrouter-stt", "mai"}:
+        api_key = os.getenv("MEDIA_STT_API_KEY") or _openrouter_fallback_key()
+        if not api_key:
+            raise MediaError("STT provider not configured")
+        return OpenAITranscriber(
+            api_key,
+            base_url=os.getenv("MEDIA_STT_BASE_URL") or DEFAULT_OPENROUTER_STT_BASE_URL,
+            model=os.getenv("MEDIA_STT_MODEL") or DEFAULT_OPENROUTER_TRANSCRIBE_MODEL,
+            diarize=os.getenv("MEDIA_STT_DIARIZE", "1") != "0",
+        )
     if provider == "openai":
         api_key = os.getenv("MEDIA_STT_API_KEY") or os.getenv("OPENAI_API_KEY")
         if not api_key:
@@ -688,6 +731,7 @@ def _select_transcriber() -> DeepgramTranscriber | OpenAITranscriber | GeminiTra
             api_key,
             base_url=os.getenv("MEDIA_STT_BASE_URL", DEFAULT_OPENAI_STT_BASE_URL),
             model=os.getenv("MEDIA_STT_MODEL", DEFAULT_OPENAI_STT_MODEL),
+            diarize=os.getenv("MEDIA_STT_DIARIZE", "0") == "1",
         )
     if provider == "deepgram":
         api_key = os.getenv("MEDIA_STT_API_KEY") or os.getenv("DEEPGRAM_API_KEY")

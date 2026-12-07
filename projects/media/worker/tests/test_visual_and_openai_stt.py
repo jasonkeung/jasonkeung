@@ -337,6 +337,60 @@ class OpenAITranscriberTest(TestCase):
         self.assertEqual(parsed[0]["language"], "zh-Hant")
         self.assertEqual(parsed[0]["text"], "這裏講廣東話")
 
+    def test_openrouter_stt_mai_transcribe_diarization_words_and_canto(self):
+        with patch.dict(
+            "os.environ",
+            {
+                "MEDIA_STT_PROVIDER": "openrouter-stt",
+                "MEDIA_EMBEDDING_API_KEY": "or-key",
+                "MEDIA_EMBEDDING_BASE_URL": "https://openrouter.ai/api/v1",
+            },
+            clear=True,
+        ):
+            selected = _select_transcriber()
+        self.assertIsInstance(selected, OpenAITranscriber)
+        self.assertEqual(selected.base_url, "https://openrouter.ai/api/v1")
+        self.assertEqual(selected.model, "microsoft/mai-transcribe-2.5")
+        self.assertTrue(selected.diarize)
+
+        store = FakeBlobStore()
+        audio_key = f"derivatives/{ASSET_ID_1}/audio.m4a"
+        store.add(audio_key, b"fake-m4a", "audio/mp4")
+        client = FakeClient(
+            {
+                "language": "yue",
+                "segments": [
+                    {"id": 0, "start": 0.2, "end": 2.4, "text": "我哋去Costco买嘢", "speaker": 0},
+                    {"id": 1, "start": 3.0, "end": 5.0, "text": "Sounds good!", "speaker": 1, "language": "en"},
+                ],
+                "words": [
+                    {"word": "我哋", "start": 0.2, "end": 0.6, "speaker": 0},
+                    {"word": "Costco", "start": 0.8, "end": 1.3, "speaker": 0},
+                    {"word": "Sounds", "start": 3.0, "end": 3.6, "speaker": 1},
+                    {"word": "good!", "start": 3.6, "end": 4.2, "speaker": 1},
+                ],
+            }
+        )
+        transcriber = OpenAITranscriber(
+            "or-key",
+            base_url="https://openrouter.ai/api/v1",
+            model="microsoft/mai-transcribe-2.5",
+            diarize=True,
+            client=client,
+        )
+        utterances = transcriber.transcribe(store, audio_key)
+        self.assertEqual(len(utterances), 2)
+        self.assertEqual(utterances[0]["language"], "zh-Hant")
+        self.assertEqual(utterances[0]["text"], "我哋去Costco買嘢")
+        self.assertEqual(utterances[0]["diarization_label"], "SPEAKER_00")
+        self.assertEqual(len(utterances[0]["words"]), 2)
+        self.assertEqual(utterances[1]["language"], "en")
+        self.assertEqual(utterances[1]["diarization_label"], "SPEAKER_01")
+        self.assertEqual(len(utterances[1]["words"]), 2)
+        url, kwargs = client.calls[0]
+        self.assertEqual(url, "https://openrouter.ai/api/v1/audio/transcriptions")
+        self.assertEqual(kwargs["data"]["diarize"], "true")
+
     def test_auto_selection_prefers_deepgram_when_key_present(self):
         with patch.dict(
             "os.environ",
