@@ -1,9 +1,9 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { Download, Film, Play, RefreshCw, Scissors, X } from 'lucide-react';
 import { Card } from '@jasonkeung/design-system/card';
 import { editPath, mediaRequest, presignedUrl } from './api';
 import { captureDay, displayDate, formatTimestamp } from './format';
-import { useCaptions } from './captions';
+import { useCaptions, useSyncVideoTrack } from './captions';
 import CaptionsBar from './CaptionsBar';
 import { Dialog, DialogClose, DialogContent, DialogTitle } from '@jasonkeung/design-system/dialog';
 import { Button } from '@jasonkeung/design-system/button';
@@ -34,8 +34,11 @@ function EditPlayer({ token, edit, close }) {
   const [error, setError] = useState(false);
   const [captionsOn, setCaptionsOn] = useState(false);
   const [download, setDownload] = useState('idle');
+  const videoRef = useRef(null);
+  const trackRef = useRef(null);
   const captions = useCaptions(token, `${editPath(edit.id)}/captions`, captionsOn);
   const outputUrl = presignedUrl(detail?.output_url);
+  const syncTrack = useSyncVideoTrack(videoRef, trackRef, captionsOn, captions.trackUrl, outputUrl);
 
   useEffect(() => {
     const controller = new AbortController();
@@ -74,9 +77,12 @@ function EditPlayer({ token, edit, close }) {
         </div>
         <div className="mt-4 overflow-hidden rounded-xl bg-(--surface-inverse)">
           {outputUrl ? (
-            <video key={outputUrl} src={outputUrl} controls playsInline preload="auto" aria-label={edit.title || 'Untitled cut'}
+            <video key={outputUrl} ref={videoRef} src={outputUrl} controls playsInline preload="auto" aria-label={edit.title || 'Untitled cut'}
               className="aspect-video max-h-[55dvh] w-full">
-              {captions.trackUrl && <track kind="subtitles" src={captions.trackUrl} srcLang={captions.trackLang} label={captions.trackLabel} default />}
+              {captions.trackUrl && (
+                <track key={captions.trackUrl} ref={trackRef} kind="subtitles" src={captions.trackUrl}
+                  srcLang={captions.trackLang} label={captions.trackLabel} default onLoad={syncTrack} />
+              )}
             </video>
           ) : (
             <div className="grid aspect-video max-h-[45dvh] place-content-center justify-items-center gap-3 px-4 text-center text-(--text-inverse)">

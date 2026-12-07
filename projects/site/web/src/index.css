@@ -140,6 +140,14 @@ body {
     font-family: var(--font-body);
   }
 
+  #media-app video::cue {
+    font-family: var(--font-body);
+    font-size: clamp(0.85rem, 1.8vw, 1.05rem);
+    line-height: 1.35;
+    color: #fff;
+    background-color: rgba(0, 0, 0, 0.72);
+  }
+
   #media-app h1,
   #media-app h2,
   #media-app h3,

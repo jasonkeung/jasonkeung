@@ -375,11 +375,18 @@ describe('Media search', () => {
 });
 
 describe('Media captions', () => {
-  it('enables captions and switches language', async () => {
+  it('shows the active text track, remounts on language changes, and disables captions', async () => {
     const user = userEvent.setup();
+    URL.createObjectURL.mockReturnValueOnce('blob:mock-captions').mockReturnValueOnce('blob:chinese-captions');
     await start();
     await user.click(screen.getByRole('button', { name: /Coast.mp4/ }));
     const dialog = await screen.findByRole('dialog', { name: 'Coast.mp4' });
+    const player = within(dialog).getByLabelText('Coast.mp4');
+    const english = { label: 'English', language: 'en', mode: 'disabled' };
+    const chinese = { label: 'Chinese (Traditional)', language: 'zh-Hant', mode: 'disabled' };
+    const other = { label: 'Other', language: 'vi', mode: 'showing' };
+    const textTracks = Object.assign(new EventTarget(), { 0: english, 1: chinese, 2: other, length: 3 });
+    Object.defineProperty(player, 'textTracks', { value: textTracks });
 
     const toggle = within(dialog).getByRole('button', { name: 'Captions off' });
     expect(toggle).toHaveAttribute('aria-pressed', 'false');
@@ -390,10 +397,12 @@ describe('Media captions', () => {
       expect.stringMatching(/\/api\/media\/assets\/clip\/captions\?format=vtt&language=en$/),
       expect.anything(),
     ));
-    const player = within(dialog).getByLabelText('Coast.mp4');
     const track = player.querySelector('track');
     expect(track).toHaveAttribute('src', 'blob:mock-captions');
     expect(track).toHaveAttribute('kind', 'subtitles');
+    expect(URL.createObjectURL.mock.calls[0][0].type).toBe('text/vtt;charset=utf-8');
+    expect(english.mode).toBe('showing');
+    expect(other.mode).toBe('disabled');
 
     expect(track).toHaveAttribute('label', 'English');
     const languages = within(dialog).getByRole('combobox', { name: 'Caption language' });
@@ -403,10 +412,39 @@ describe('Media captions', () => {
     ]);
     await user.selectOptions(languages, 'zh-Hant');
     await waitFor(() => expect(player.querySelector('track')).toHaveAttribute('label', 'Chinese (Traditional)'));
+    const replacement = player.querySelector('track');
+    expect(replacement).not.toBe(track);
+    expect(chinese.mode).toBe('showing');
+    expect(english.mode).toBe('disabled');
     expect(fetchMock).toHaveBeenCalledWith(
       expect.stringMatching(/\/api\/media\/assets\/clip\/captions\?format=vtt&language=zh-Hant$/),
       expect.anything(),
     );
+
+    for (const [target, event] of [[replacement, 'load'], [player, 'loadedmetadata'], [textTracks, 'addtrack']]) {
+      chinese.mode = 'disabled';
+      fireEvent(target, new Event(event));
+      expect(chinese.mode).toBe('showing');
+    }
+
+    await user.click(within(dialog).getByRole('button', { name: 'Captions on' }));
+    expect(chinese.mode).toBe('disabled');
+    expect(player.querySelector('track')).toBeNull();
+  });
+
+  it('announces an empty VTT without mounting a track', async () => {
+    const user = userEvent.setup();
+    endpoints((route, query) => {
+      if (route === '/assets/clip/captions') return reply({ language: query.get('language'), content: 'WEBVTT' });
+    });
+    await start();
+    await user.click(screen.getByRole('button', { name: /Coast.mp4/ }));
+    const dialog = await screen.findByRole('dialog', { name: 'Coast.mp4' });
+    await user.click(within(dialog).getByRole('button', { name: 'Captions off' }));
+
+    expect(await within(dialog).findByText('No speech detected in this clip.')).toHaveAttribute('role', 'status');
+    expect(within(dialog).getByLabelText('Coast.mp4').querySelector('track')).toBeNull();
+    expect(URL.createObjectURL).not.toHaveBeenCalled();
   });
 
   it('shows a calm message when translation is not configured', async () => {
@@ -449,6 +487,8 @@ describe('Media edits', () => {
     const dialog = await screen.findByRole('dialog', { name: 'Highlights' });
     const player = await within(dialog).findByLabelText('Highlights');
     expect(player).toHaveAttribute('src', `${storage}/edit.mp4`);
+    const english = { label: 'English', language: 'en', mode: 'disabled' };
+    Object.defineProperty(player, 'textTracks', { value: [english] });
 
     await user.click(within(dialog).getByRole('button', { name: 'Captions off' }));
     await waitFor(() => expect(fetchMock).toHaveBeenCalledWith(
@@ -457,6 +497,7 @@ describe('Media edits', () => {
     ));
     expect(player.querySelector('track')).toHaveAttribute('src', 'blob:mock-captions');
     expect(player.querySelector('track')).toHaveAttribute('label', 'English');
+    expect(english.mode).toBe('showing');
     await user.selectOptions(within(dialog).getByRole('combobox', { name: 'Caption language' }), 'vi');
     await waitFor(() => expect(player.querySelector('track')).toHaveAttribute('label', 'Vietnamese'));
 
