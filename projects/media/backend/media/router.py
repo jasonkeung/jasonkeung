@@ -563,17 +563,21 @@ def list_jobs(
     return {"jobs": [dict(row) for row in rows]}
 
 
+def _http_client(request: Request) -> httpx.Client | None:
+    return getattr(request.app.state, "http_client", None)
+
+
 def _embedding_provider(request: Request) -> EmbeddingProvider:
     return (
         getattr(request.app.state, "media_embedding_provider", None)
-        or EmbeddingProvider.from_env()
+        or EmbeddingProvider.from_env(client=_http_client(request))
     )
 
 
 def _translation_provider(request: Request) -> TranslationProvider:
     return (
         getattr(request.app.state, "media_translation_provider", None)
-        or TranslationProvider.from_env()
+        or TranslationProvider.from_env(client=_http_client(request))
     )
 
 
@@ -781,6 +785,23 @@ def _search_moments(db, owner_id, query, vector, source_kind, asset_id, limit):
     ]
 
 
+def _dedupe_adjacent_moments(rows: list[dict], *, gap_ms: int = 5000) -> list[dict]:
+    """Collapse overlapping or near-adjacent moments from the same asset and source."""
+    kept: list[dict] = []
+    seen_by_key: dict[tuple[str, str], list[tuple[int, int]]] = {}
+    for row in rows:
+        key = (str(row.get("asset_id") or ""), str(row.get("source_kind") or ""))
+        start = row.get("start_ms")
+        end = row.get("end_ms")
+        if isinstance(start, int) and isinstance(end, int):
+            spans = seen_by_key.setdefault(key, [])
+            if any(start <= prev_end + gap_ms and end + gap_ms >= prev_start for prev_start, prev_end in spans):
+                continue
+            spans.append((start, end))
+        kept.append(row)
+    return kept
+
+
 @router.get("/search")
 def search_media(
     request: Request,
@@ -805,14 +826,18 @@ def search_media(
     reranker = None
     if rerank:
         try:
-            reranker = getattr(request.app.state, "media_decision_reranker", None) or DecisionReranker.from_env()
+            reranker = getattr(request.app.state, "media_decision_reranker", None) or DecisionReranker.from_env(
+                client=_http_client(request)
+            )
         except (httpx.InvalidURL, ValueError) as exc:
             LOGGER.warning("Media reranker configuration invalid (%s)", type(exc).__name__)
-    stage1_limit = max(limit, 50)
-    results = _search_moments(db, principal.owner_id, query, vector, source_kind, asset_id, stage1_limit)
+    stage1_limit = max(limit * 2, 60)
+    results = _dedupe_adjacent_moments(
+        _search_moments(db, principal.owner_id, query, vector, source_kind, asset_id, stage1_limit)
+    )
     if reranker and results:
         try:
-            reranked = reranker.rerank(query, results[:40])
+            reranked = _dedupe_adjacent_moments(reranker.rerank(query, results[:40]))
         except (httpx.HTTPError, httpx.InvalidURL, ValueError) as exc:
             LOGGER.warning("Media reranking failed (%s)", type(exc).__name__)
         else:

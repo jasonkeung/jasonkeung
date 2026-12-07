@@ -265,6 +265,8 @@ class OpenAITranscriberTest(TestCase):
         self.assertEqual(url, "https://openrouter.ai/api/v1/chat/completions")
         self.assertEqual(kwargs["headers"]["Authorization"], "Bearer or-key")
         self.assertEqual(kwargs["json"]["model"], "google/gemini-3.1-flash-lite")
+        self.assertEqual(kwargs["json"]["response_format"]["type"], "json_schema")
+        self.assertTrue(kwargs["json"]["response_format"]["json_schema"]["strict"])
 
         google_client = FakeClient(
             {
@@ -293,6 +295,21 @@ class OpenAITranscriberTest(TestCase):
             "https://generativelanguage.googleapis.com/v1beta/models/gemini-3.1-flash-lite:generateContent",
         )
         self.assertEqual(g_kwargs["headers"]["x-goog-api-key"], "gem-key")
+        self.assertIn("responseSchema", g_kwargs["json"]["generationConfig"])
+
+    def test_decode_stt_json_recovers_wrapped_objects_and_bare_arrays(self):
+        from worker.jobs.transcribe import _decode_stt_json
+
+        self.assertEqual(
+            _decode_stt_json('Sure, here is the JSON:\n{"language":"en","utterances":[]}'),
+            {"language": "en", "utterances": []},
+        )
+        self.assertEqual(
+            _decode_stt_json('[{"start_ms": 0, "end_ms": 500, "text": "Hi"}]'),
+            {"language": "en", "utterances": [{"start_ms": 0, "end_ms": 500, "text": "Hi"}]},
+        )
+        with self.assertRaises(ValueError):
+            _decode_stt_json("   ")
 
     def test_auto_selection_prefers_deepgram_when_key_present(self):
         with patch.dict(

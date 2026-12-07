@@ -1,6 +1,7 @@
 import os
 from contextlib import asynccontextmanager
 
+import httpx
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 
@@ -14,10 +15,13 @@ from wordle.routes import router as wordle_router
 @asynccontextmanager
 async def lifespan(application: FastAPI):
     pool = create_pool()
+    http_client = httpx.Client(timeout=30.0)
     application.state.db_pool = pool
+    application.state.http_client = http_client
     try:
         yield
     finally:
+        http_client.close()
         if pool is not None:
             pool.close()
 

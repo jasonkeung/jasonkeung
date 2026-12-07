@@ -50,6 +50,7 @@ class EmbeddingProvider:
             f"{self.base_url}/embeddings",
             headers={"Authorization": f"Bearer {self.api_key}"},
             json={"input": text, "model": self.model},
+            timeout=15.0,
         )
         response.raise_for_status()
         try:
