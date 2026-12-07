@@ -63,7 +63,9 @@ function continuesMessage(previous: Message | Message[] | undefined, message: Me
   if (!previous || Array.isArray(previous) || previous.kind === 'call' || message.kind === 'call') return false;
   const elapsed = Date.parse(message.createdAt) - Date.parse(previous.createdAt);
   return elapsed >= 0 && elapsed <= 5 * 60_000
-    && previous.authorType === message.authorType && previous.actorId === message.actorId && previous.authorName === message.authorName;
+    && Boolean(previous.actorId) && previous.actorId === message.actorId
+    && previous.actorType === message.actorType && previous.ownerUserId === message.ownerUserId
+    && previous.authorType === message.authorType && previous.authorName === message.authorName;
 }
 
 const dispatchLabels = {
@@ -371,9 +373,10 @@ export function Thread({ channel, agents, client, boardRevision, surfaceRevision
     return () => controller.abort();
   }, [boardRevision, channel.id, client, hidden, onUnauthorized, revision]);
 
-  const [panel, setPanel] = useState<(PanelSelection & { expanded?: boolean })>();
+  const [panel, setPanel] = useState<(PanelSelection & { expanded?: boolean; focusToken?: number })>();
   const trigger = useRef<HTMLElement>(null);
   const panelToggleRef = useRef<HTMLButtonElement>(null);
+  const focusCounter = useRef(0);
   const [docked, setDocked] = useState(() => window.matchMedia?.('(min-width: 1280px)').matches ?? false);
   const [access, setAccess] = useState<ChannelAccess>();
   const live = useVoiceCall(client, channel.id, refresh);
@@ -397,8 +400,9 @@ export function Thread({ channel, agents, client, boardRevision, surfaceRevision
 
   function openPanel(button: HTMLElement, widget = false) {
     trigger.current = button;
-    setPanel(previous => widget ? { tab: 'apps', expanded: true, runId: previous?.runId }
-      : previous ? undefined : { tab: 'transcript' });
+    const focusToken = ++focusCounter.current;
+    setPanel(previous => widget ? { tab: 'apps', expanded: true, runId: previous?.runId, focusToken }
+      : previous ? undefined : { tab: 'transcript', focusToken });
   }
 
   const panelToggle = (!panel || !docked) && <Button ref={panelToggleRef} type="button" variant="ghost" size="icon"
@@ -409,11 +413,11 @@ export function Thread({ channel, agents, client, boardRevision, surfaceRevision
   function showPanel(widget?: PanelSelection['widget']) {
     if (!panel || hidden) return null;
     return <Suspense fallback={<p role="status">Opening side panel…</p>}><SidePanel channelId={channel.id} client={client} selection={{ ...panel, widget: panel.expanded ? widget : undefined }}
-      select={setPanel} close={() => {
+      select={next => setPanel(previous => ({ ...next, focusToken: previous?.focusToken }))} close={() => {
         setPanel(undefined);
         requestAnimationFrame(() => (trigger.current?.isConnected ? trigger.current : panelToggleRef.current)?.focus());
       }} revision={panel.tab === 'transcript' ? boardRevision + revision + surfaceRevision : surfaceRevision}
-      agents={agents} ownerId={ownerId} workspaceOwner={workspaceOwner} theme={theme} docked={docked} /></Suspense>;
+      agents={agents} ownerId={ownerId} workspaceOwner={workspaceOwner} theme={theme} docked={docked} focusToken={panel.focusToken} /></Suspense>;
   }
 
   const callable = agents.filter(agent => agent.enabled && agent.actorKind === 'internal_agent' &&
@@ -518,7 +522,7 @@ export function Thread({ channel, agents, client, boardRevision, surfaceRevision
     {thread && <ThreadDetail key={thread.id} thread={thread} agents={agents} client={client} theme={theme} mobile={mobile}
       panelToggle={panelToggle} openPanel={openPanel} showPanel={showPanel} onTranscript={(id, button) => {
         trigger.current = button;
-        setPanel({ tab: 'transcript', runId: id });
+        setPanel({ tab: 'transcript', runId: id, focusToken: ++focusCounter.current });
       }} voice={voiceOptions(thread.id)} voiceBar={<>
         {activeCall(thread.id)}
         {live.error && <p className="workspace-error" role="alert">{live.error}</p>}

@@ -150,7 +150,7 @@ function mockBoard(initialNotifications: { id: string; title: string; body: stri
     { id: 'offline', name: 'Offline', handle: 'offline', enabled: false, harness: 'claude' },
   ];
   const messages = [
-    { id: 'root', authorType: 'user', authorName: 'You', content: 'Compare the sources', uiBlocks: widgets, createdAt: timestamp, kind: 'message',
+    { id: 'root', authorType: 'user', actorType: 'human', actorId: 'local', ownerUserId: 'local', authorName: 'You', content: 'Compare the sources', uiBlocks: widgets, createdAt: timestamp, kind: 'message',
       dispatchedAgents: [{ agentId: agents[0].id, handle: 'main', runId: 'original', status: 'received' }] },
   ];
   const run = { id: 'original', targetId: agents[0].id, status: 'running', input: messages[0].content };

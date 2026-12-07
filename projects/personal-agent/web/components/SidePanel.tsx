@@ -19,9 +19,9 @@ const RunTranscript = lazy(() => import('./RunsPanel.js'));
 export type SurfaceTab = 'transcript' | 'whiteboard' | 'apps' | 'computer';
 export type PanelSelection = { tab: SurfaceTab; runId?: string; widget?: { title: string; render: ReactNode } };
 
-export function SidePanel({ channelId, client, selection, select, close, revision, agents, ownerId, workspaceOwner, theme, docked }: {
+export function SidePanel({ channelId, client, selection, select, close, revision, agents, ownerId, workspaceOwner, theme, docked, focusToken }: {
   channelId: string; client: Client; selection: PanelSelection; select: (next: PanelSelection) => void; close: () => void;
-  revision: number; agents: Agent[]; ownerId?: string; workspaceOwner?: boolean; theme: Theme; docked: boolean;
+  revision: number; agents: Agent[]; ownerId?: string; workspaceOwner?: boolean; theme: Theme; docked: boolean; focusToken?: number;
 }) {
   const [surfaces, setSurfaces] = useState<ChannelSurface[]>();
   const [error, setError] = useState('');
@@ -43,7 +43,7 @@ export function SidePanel({ channelId, client, selection, select, close, revisio
     });
     return () => controller.abort();
   }, [client, path, revision, reload]);
-  useEffect(() => { if (docked) titleRef.current?.focus(); }, [docked]);
+  useEffect(() => { if (docked) titleRef.current?.focus(); }, [docked, focusToken]);
 
   async function write(method: string, input: unknown, id?: string) {
     const result = await client.request<ChannelSurface>(id ? `${path}/${id}` : path, method, input);

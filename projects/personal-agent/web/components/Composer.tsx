@@ -19,6 +19,8 @@ export function Composer({ label, action, agents, running = [], onPost, voice }:
 }) {
   const id = useId();
   const input = useRef<HTMLTextAreaElement>(null);
+  const shiftEnter = useRef(false);
+  const enterHandled = useRef(false);
   const [draft, setDraft] = useState('');
   const [caret, setCaret] = useState(0);
   const [choice, setChoice] = useState(0);
@@ -46,9 +48,12 @@ export function Composer({ label, action, agents, running = [], onPost, voice }:
   }
 
   function keys(event: KeyboardEvent<HTMLTextAreaElement>) {
-    if (event.nativeEvent.isComposing || event.shiftKey || event.altKey || event.ctrlKey || event.metaKey) return;
+    shiftEnter.current = event.key === 'Enter' && event.shiftKey;
+    enterHandled.current = false;
+    if (event.nativeEvent.isComposing || event.keyCode === 229 || event.shiftKey || event.altKey || event.ctrlKey || event.metaKey) return;
     if (event.key === 'Enter') {
       event.preventDefault();
+      enterHandled.current = true;
       if (selected) choose(selected);
       else if (!busy && draft.trim()) event.currentTarget.form?.requestSubmit();
       return;
@@ -62,6 +67,19 @@ export function Composer({ label, action, agents, running = [], onPost, voice }:
       event.preventDefault();
       setDismissed(true);
     }
+  }
+
+  function beforeInput(event: FormEvent<HTMLTextAreaElement>) {
+    const native = event.nativeEvent as InputEvent;
+    if (native.inputType !== 'insertLineBreak') return;
+    const allowLineBreak = shiftEnter.current;
+    const alreadyHandled = enterHandled.current;
+    shiftEnter.current = false;
+    enterHandled.current = false;
+    if (native.isComposing || allowLineBreak || alreadyHandled) return;
+    event.preventDefault();
+    if (selected) choose(selected);
+    else if (!busy && draft.trim()) event.currentTarget.form?.requestSubmit();
   }
 
   async function submit(event: FormEvent) {
@@ -91,6 +109,7 @@ export function Composer({ label, action, agents, running = [], onPost, voice }:
           setChoice(0);
           setDismissed(false);
         }}
+        onBeforeInput={beforeInput}
         onClick={event => setCaret(event.currentTarget.selectionStart)} onKeyUp={event => setCaret(event.currentTarget.selectionStart)} onKeyDown={keys} />
       <span className="sr-only" aria-live="polite">
         {selected ? `Mention @${agentHandle(selected)}. Use arrow keys to browse and Enter to select.` : ''}

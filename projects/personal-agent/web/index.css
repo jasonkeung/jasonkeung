@@ -234,7 +234,7 @@ pre, code, time, .technical, .agent-form input[name="sandboxId"] { font-family: 
   grid-template-columns: minmax(0, 1fr);
   gap: var(--space-1);
   padding: var(--space-2);
-  border: 1px solid var(--border-default);
+  border: 1px solid var(--control-border);
   border-radius: var(--radius-lg);
   background: var(--surface-card);
   box-shadow: var(--shadow-xs);
@@ -480,7 +480,7 @@ pre, code, time, .technical, .agent-form input[name="sandboxId"] { font-family: 
     background: color-mix(in srgb, var(--surface-card) 60%, var(--surface-sunken));
   }
   .message:hover { background: color-mix(in srgb, var(--surface-sunken) 65%, var(--surface-page)); }
-  .message-time-gutter { opacity: 0; }
+  .message-time-gutter { opacity: .55; }
   .message:is(:hover, :focus-within) .message-time-gutter { opacity: 1; }
   .message:is(:hover, :focus-within) .message-transcript,
   .agent-row:is(:hover, :focus-within) .edit-agent { color: var(--text-primary); }
