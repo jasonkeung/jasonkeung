@@ -169,6 +169,37 @@ describe('Media search', () => {
     expect(player.currentTime).toBe(5);
   });
 
+  it('shows the search mode and filters results by source', async () => {
+    const user = userEvent.setup();
+    endpoints((route, params) => {
+      if (route !== '/search') return;
+      const source = params.get('source_kind');
+      return reply({
+        mode: source ? 'hybrid+rerank' : 'keyword',
+        results: source ? moments.filter((item) => item.source_kind === source) : moments,
+      });
+    });
+    await start();
+
+    await user.type(screen.getByRole('searchbox', { name: 'Search library' }), 'wave');
+    await user.click(screen.getByRole('button', { name: 'Search' }));
+    expect(await screen.findByText('Keyword')).toBeVisible();
+
+    const sources = within(screen.getByRole('group', { name: 'Search result source' }));
+    await user.click(sources.getByRole('button', { name: 'Visual' }));
+    expect(await screen.findByText('AI Reranked')).toBeVisible();
+    expect(sources.getByRole('button', { name: 'Visual' })).toHaveAttribute('aria-pressed', 'true');
+    expect(screen.getByText('a bird flies past')).toBeVisible();
+    expect(screen.queryByText('a wave crashes on the shore')).not.toBeInTheDocument();
+    expect(fetchMock).toHaveBeenCalledWith(
+      expect.stringMatching(/\/search\?q=wave&limit=20&source_kind=visual$/),
+      expect.anything(),
+    );
+
+    await user.click(sources.getByRole('button', { name: 'All' }));
+    expect(await screen.findByText('a wave crashes on the shore')).toBeVisible();
+  });
+
   it('fetches an asset not in the timeline when opening a moment', async () => {
     const user = userEvent.setup();
     await start();

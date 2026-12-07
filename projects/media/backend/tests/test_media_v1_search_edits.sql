@@ -242,7 +242,16 @@ begin
   from public.search_media_moments(owner_id, p_query_embedding := vec_a) m
   order by m.score desc
   limit 1;
-  assert found_desc = 'lazy dog' and found_score > 0.9;
+  assert found_desc = 'lazy dog' and abs(found_score - 1.0 / 61.0) < 0.000001;
+
+  select m.description, m.score into found_desc, found_score
+  from public.search_media_moments(owner_id, p_query_text := 'lazy', p_query_embedding := vec_a) m
+  limit 1;
+  assert found_desc = 'lazy dog' and abs(found_score - 2.0 / 61.0) < 0.000001;
+  assert (select count(*) from public.search_media_moments(owner_id, p_query_embedding := vec_a)) = 1;
+  assert (select count(*) from public.search_media_moments(
+    owner_id, p_query_text := 'another', p_query_embedding := vec_a, p_source_kind := 'annotation'
+  )) = 1;
 
   assert (select count(*) from public.search_media_moments(owner_id, p_query_embedding := vec_a, p_source_kind := 'visual')) = 1;
   assert (select count(*) from public.search_media_moments(owner_id, p_query_text := 'lazy', p_asset_id := asset2.id)) = 1;

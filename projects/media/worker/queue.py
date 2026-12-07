@@ -9,6 +9,8 @@ from psycopg.sql import SQL, Identifier
 from psycopg.types.json import Jsonb
 from psycopg_pool import ConnectionPool
 
+from backend.media.indexing import RESET_JOB, enqueue_asset_job, invalidate_captions, refresh_transcript_index
+
 
 def _as_uuid(value: Any) -> UUID | None:
     if value is None:
@@ -63,8 +65,9 @@ class MediaQueue:
 
     @contextmanager
     def _conn(self):
-        if hasattr(self.db, "connection"):
-            with self.db.connection() as conn:
+        checkout = getattr(self.db, "connection", None)
+        if callable(checkout):
+            with checkout() as conn:
                 yield conn
         else:
             yield self.db
@@ -153,6 +156,113 @@ class MediaQueue:
             if (asset_id := _as_uuid(row.get("id"))) is not None
         }
 
+    def library_stats(self, owner_id: UUID) -> dict:
+        with self._conn() as conn:
+            assets = conn.execute(
+                "SELECT media_type, count(*) AS total FROM media_assets WHERE owner_id = %s GROUP BY media_type",
+                (str(owner_id),),
+            ).fetchall()
+            derivatives = conn.execute(
+                """
+                SELECT kind, count(*) AS total FROM media_derivatives
+                WHERE owner_id = %s AND status = 'ready' AND kind IN ('proxy', 'audio')
+                GROUP BY kind
+                """,
+                (str(owner_id),),
+            ).fetchall()
+            utterances = conn.execute(
+                """
+                SELECT count(DISTINCT asset_id) AS assets_with_utterances, count(*) AS utterances_total
+                FROM media_utterances WHERE owner_id = %s
+                """,
+                (str(owner_id),),
+            ).fetchone()
+            moments = conn.execute(
+                """
+                SELECT source_kind, count(*) AS total, count(embedding) AS embedded
+                FROM media_moments WHERE owner_id = %s GROUP BY source_kind
+                """,
+                (str(owner_id),),
+            ).fetchall()
+            jobs = conn.execute(
+                """
+                SELECT job_type, status, count(*) AS total
+                FROM media_jobs WHERE owner_id = %s GROUP BY job_type, status
+                """,
+                (str(owner_id),),
+            ).fetchall()
+        ready = {row["kind"]: row["total"] for row in derivatives}
+        by_type = {}
+        for row in jobs:
+            by_type.setdefault(row["job_type"], {})[row["status"]] = row["total"]
+        return {
+            "assets_by_type": {row["media_type"]: row["total"] for row in assets},
+            "ready_proxies": ready.get("proxy", 0),
+            "ready_audio": ready.get("audio", 0),
+            **utterances,
+            "moments_by_source": {
+                row["source_kind"]: {"total": row["total"], "embedded": row["embedded"]} for row in moments
+            },
+            "jobs_by_type_status": by_type,
+        }
+
+    def assets_missing_job(self, owner_id: UUID, kind: str, job_type: str) -> list[UUID]:
+        with self._conn() as conn:
+            rows = conn.execute(
+                """
+                SELECT a.id
+                FROM media_assets a JOIN media_derivatives d ON d.owner_id = a.owner_id AND d.asset_id = a.id
+                WHERE a.owner_id = %s AND a.media_type = 'video' AND d.kind = %s AND d.status = 'ready'
+                  AND NOT EXISTS (
+                      SELECT 1 FROM media_jobs j
+                      WHERE j.owner_id = a.owner_id AND j.asset_id = a.id AND j.job_type = %s
+                  )
+                ORDER BY a.id
+                """,
+                (str(owner_id), kind, job_type),
+            ).fetchall()
+        return [row["id"] for row in rows]
+
+    def assets_missing_transcript_index(self, owner_id: UUID, *, require_embeddings: bool) -> list[UUID]:
+        with self._conn() as conn:
+            rows = conn.execute(
+                """
+                SELECT DISTINCT u.asset_id
+                FROM media_utterances u WHERE u.owner_id = %s AND NOT u.is_background
+                  AND (NOT EXISTS (
+                      SELECT 1 FROM media_moments m WHERE m.owner_id = u.owner_id
+                        AND m.asset_id = u.asset_id AND m.source_kind = 'transcript'
+                  ) OR (%s AND EXISTS (
+                      SELECT 1 FROM media_moments m WHERE m.owner_id = u.owner_id
+                        AND m.asset_id = u.asset_id AND m.source_kind = 'transcript' AND m.embedding IS NULL
+                  )))
+                ORDER BY u.asset_id
+                """,
+                (str(owner_id), require_embeddings),
+            ).fetchall()
+        return [row["asset_id"] for row in rows]
+
+    def retry_failed_indexing_jobs(self, owner_id: UUID) -> int:
+        with self._conn() as conn:
+            result = conn.execute(
+                f"""
+                UPDATE media_jobs SET {RESET_JOB}
+                WHERE owner_id = %s AND status = 'failed'
+                  AND (
+                      job_type IN ('describe_keyframes', 'index_transcript')
+                      OR (
+                          job_type = 'transcribe'
+                          AND NOT EXISTS (
+                              SELECT 1 FROM media_utterances u
+                              WHERE u.owner_id = media_jobs.owner_id AND u.asset_id = media_jobs.asset_id
+                          )
+                      )
+                  )
+                """,
+                (str(owner_id),),
+            )
+        return result.rowcount
+
     def edit(self, job: Job) -> dict | None:
         with self._conn() as conn:
             row = conn.execute(
@@ -179,27 +289,39 @@ class MediaQueue:
             conn.execute(query, params)
 
     def enqueue_asset_job(
-        self, job: Job, job_type: str, payload: dict | None = None
+        self,
+        job: Job,
+        job_type: str,
+        payload: dict | None = None,
+        *,
+        requeue: bool = False,
+        requeue_failed: bool = True,
     ) -> None:
         with self._conn() as conn:
-            conn.execute(
-                """
-                INSERT INTO media_jobs (owner_id, asset_id, job_type, payload)
-                VALUES (%s, %s, %s, %s)
-                ON CONFLICT (owner_id, asset_id, job_type)
-                WHERE asset_id IS NOT NULL
-                DO NOTHING
-                """,
-                (
-                    job.owner_id,
-                    str(job.asset_id),
-                    job_type,
-                    Jsonb(payload or {}),
-                ),
+            enqueue_asset_job(
+                conn,
+                job.owner_id,
+                job.asset_id,
+                job_type,
+                payload,
+                requeue=requeue,
+                requeue_failed=requeue_failed,
             )
 
-    def replace_utterances(self, job: Job, utterances: list[dict]) -> None:
+    def speech_utterances(self, job: Job) -> list[dict]:
         with self._conn() as conn:
+            return conn.execute(
+                """
+                SELECT start_ms, end_ms, text, words, diarization_label
+                FROM media_utterances
+                WHERE owner_id = %s AND asset_id = %s AND NOT is_background
+                ORDER BY start_ms, end_ms, id
+                """,
+                (job.owner_id, str(job.asset_id)),
+            ).fetchall()
+
+    def replace_utterances(self, job: Job, utterances: list[dict], *, refresh_index: bool = False) -> None:
+        with self._conn() as conn, conn.transaction():
             conn.execute(
                 "DELETE FROM media_utterances WHERE owner_id = %s AND asset_id = %s",
                 (job.owner_id, str(job.asset_id)),
@@ -226,11 +348,12 @@ class MediaQueue:
                         Jsonb(u["words"]),
                     ),
                 )
+            invalidate_captions(conn, job.owner_id, [str(job.asset_id)])
+            if refresh_index:
+                refresh_transcript_index(conn, job.owner_id, job.asset_id)
 
-    def replace_moments(
-        self, job: Job, source_kind: str, moments: list[dict]
-    ) -> None:
-        with self._conn() as conn:
+    def replace_moments(self, job: Job, source_kind: str, moments: list[dict]) -> None:
+        with self._conn() as conn, conn.transaction():
             conn.execute(
                 """
                 DELETE FROM media_moments
@@ -317,15 +440,18 @@ class MediaQueue:
             finished_at = None
 
         with self._conn() as conn:
+            refreshed = "job_type = 'index_transcript' AND payload ? 'refresh_requested'"
             row = conn.execute(
-                """
+                f"""
                 UPDATE media_jobs
-                SET status = %s,
-                    error = %s,
-                    available_at = COALESCE(%s, available_at),
-                    worker_id = %s,
-                    claimed_at = %s,
-                    finished_at = %s
+                SET status = CASE WHEN {refreshed} THEN 'queued' ELSE %s END,
+                    error = CASE WHEN {refreshed} THEN NULL ELSE %s END,
+                    available_at = CASE WHEN {refreshed} THEN now() ELSE COALESCE(%s, available_at) END,
+                    worker_id = CASE WHEN {refreshed} THEN NULL ELSE %s END,
+                    claimed_at = CASE WHEN {refreshed} THEN NULL ELSE %s END,
+                    finished_at = CASE WHEN {refreshed} THEN NULL ELSE %s END,
+                    attempts = CASE WHEN {refreshed} THEN 0 ELSE attempts END,
+                    payload = CASE WHEN {refreshed} THEN payload - 'refresh_requested' ELSE payload END
                 WHERE id = %s
                   AND owner_id = %s
                   AND status = 'running'

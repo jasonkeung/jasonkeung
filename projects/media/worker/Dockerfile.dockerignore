@@ -7,3 +7,4 @@
 !backend/media/__init__.py
 !backend/media/config.py
 !backend/media/storage.py
+!backend/media/indexing.py

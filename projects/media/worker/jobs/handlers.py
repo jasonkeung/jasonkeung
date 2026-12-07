@@ -11,7 +11,7 @@ from .keyframes import describe_keyframes
 from .metadata import extract_metadata
 from .proxy import JPEG, MP4, M4A, photo_preview, video_derivatives
 from .source import download
-from .transcribe import transcribe
+from .transcribe import index_transcript, transcribe
 
 Handler = Callable[[MediaQueue, BlobStore, Job, dict, Path], None]
 
@@ -62,6 +62,7 @@ HANDLERS: dict[str, Handler] = {
     "extract_metadata": metadata,
     "generate_proxy": generate_proxy,
     "transcribe": transcribe,
+    "index_transcript": index_transcript,
     "describe_keyframes": describe_keyframes,
     "render_edit": render_edit,
 }

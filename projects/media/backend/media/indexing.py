@@ -1,0 +1,68 @@
+from psycopg.types.json import Jsonb
+
+RESET_JOB = """
+    status = 'queued', attempts = 0, error = NULL, available_at = now(),
+    claimed_at = NULL, worker_id = NULL, finished_at = NULL
+"""
+
+
+def enqueue_asset_job(
+    db,
+    owner_id,
+    asset_id,
+    job_type,
+    payload=None,
+    *,
+    requeue=False,
+    requeue_failed=True,
+):
+    if requeue:
+        statuses = "('succeeded', 'failed')" if requeue_failed else "('succeeded')"
+        conflict = f"DO UPDATE SET {RESET_JOB} WHERE media_jobs.status IN {statuses}"
+    else:
+        conflict = "DO NOTHING"
+    db.execute(
+        f"""
+        INSERT INTO media_jobs (owner_id, asset_id, job_type, payload)
+        VALUES (%s, %s, %s, %s)
+        ON CONFLICT (owner_id, asset_id, job_type) WHERE asset_id IS NOT NULL
+        {conflict}
+        """,
+        (str(owner_id), str(asset_id), job_type, Jsonb(payload or {})),
+    )
+
+
+def refresh_transcript_index(db, owner_id, asset_id):
+    enqueue_asset_job(db, owner_id, asset_id, "index_transcript", requeue=True)
+    # The upsert locks the job even when it is running. Finish will queue another pass.
+    db.execute(
+        """
+        UPDATE media_jobs SET payload = payload || '{"refresh_requested": true}'::jsonb
+        WHERE owner_id = %s AND asset_id = %s AND job_type = 'index_transcript' AND status = 'running'
+        """,
+        (str(owner_id), str(asset_id)),
+    )
+
+
+def invalidate_captions(db, owner_id, asset_ids):
+    if not asset_ids:
+        return
+    db.execute(
+        """
+        DELETE FROM media_caption_tracks c
+        WHERE c.owner_id = %s
+          AND (c.asset_id = ANY(%s::uuid[]) OR EXISTS (
+              SELECT 1 FROM media_edits e
+              WHERE e.owner_id = c.owner_id AND e.id = c.edit_id
+                AND (e.asset_id = ANY(%s::uuid[]) OR EXISTS (
+                    SELECT 1
+                    FROM jsonb_array_elements(
+                        CASE WHEN jsonb_typeof(e.instructions->'clips') = 'array'
+                             THEN e.instructions->'clips' ELSE '[]'::jsonb END
+                    ) AS clip
+                    WHERE clip->>'asset_id' = ANY(%s::text[])
+                ))
+          ))
+        """,
+        (str(owner_id), asset_ids, asset_ids, asset_ids),
+    )

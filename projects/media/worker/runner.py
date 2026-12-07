@@ -133,8 +133,8 @@ def main() -> int:
         signal.signal(sig, lambda *_: shutdown.set())
     try:
         concurrency = int(os.getenv("MEDIA_WORKER_CONCURRENCY", "1"))
-        if not 1 <= concurrency <= 2:
-            raise ValueError("MEDIA_WORKER_CONCURRENCY must be 1 or 2")
+        if not 1 <= concurrency <= 4:
+            raise ValueError("MEDIA_WORKER_CONCURRENCY must be between 1 and 4")
         database_url = os.environ["DATABASE_URL"].strip()
         if not database_url:
             raise ValueError("Missing DATABASE_URL")

@@ -339,6 +339,16 @@ class MediaJobsTest(TestCase):
 
 
 class QueueTest(TestCase):
+    def test_direct_connection_can_expose_non_callable_connection_attribute(self):
+        class FakeConn:
+            @property
+            def connection(self):
+                return self
+
+        connection = FakeConn()
+        with MediaQueue(connection)._conn() as checked_out:
+            self.assertIs(checked_out, connection)
+
     def test_retry_backoff_and_terminal_failure_use_the_exact_claim(self):
         calls = []
 

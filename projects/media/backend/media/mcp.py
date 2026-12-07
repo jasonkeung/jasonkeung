@@ -78,6 +78,7 @@ TOOLS: list[dict[str, Any]] = [
                 },
                 "asset_id": _uuid("Restrict results to a single asset."),
                 "limit": _number("Maximum results (1-50)."),
+                "rerank": {"type": "boolean", "default": True, "description": "Use AI reranking when configured."},
             },
             "required": ["query"],
         },
@@ -252,7 +253,7 @@ TOOLS: list[dict[str, Any]] = [
         "name": "update_utterance",
         "description": (
             "Annotate one utterance by assigning a speaker or toggling its "
-            "background flag. Invalidates cached captions for that asset."
+            "background flag. Refreshes search and invalidates affected captions."
         ),
         "inputSchema": {
             "type": "object",
@@ -337,14 +338,27 @@ def _dispatch_tool(
     arguments: dict[str, Any],
 ) -> Any:
     if name == "search_media":
+        query = arguments.get("query")
+        if not isinstance(query, str) or not query.strip() or len(query) > 500:
+            raise HTTPException(422, "query must be a non-empty string of at most 500 characters")
+        source_kind = arguments.get("source_kind")
+        if source_kind is not None and source_kind not in ("transcript", "visual", "annotation"):
+            raise HTTPException(422, "source_kind must be transcript, visual, or annotation")
+        limit = arguments.get("limit", 20)
+        if isinstance(limit, bool) or not isinstance(limit, int) or not 1 <= limit <= 50:
+            raise HTTPException(422, "limit must be an integer between 1 and 50")
+        rerank = arguments.get("rerank", True)
+        if not isinstance(rerank, bool):
+            raise HTTPException(422, "rerank must be a boolean")
         return search_media(
             request,
             principal,
             db,
-            arguments["query"],
-            source_kind=arguments.get("source_kind"),
+            query,
+            source_kind=source_kind,
             asset_id=_as_uuid(arguments.get("asset_id")),
-            limit=arguments.get("limit", 20),
+            limit=limit,
+            rerank=rerank,
         )
     if name == "list_assets":
         return list_assets(

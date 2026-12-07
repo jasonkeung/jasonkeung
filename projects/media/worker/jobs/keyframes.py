@@ -26,13 +26,15 @@ VISION_PROMPT = (
 
 
 def _keyframe_timestamps(
-    duration: float, interval_seconds: float, max_frames: int
+    duration: float, interval_seconds: float = KEYFRAME_INTERVAL_SECONDS, max_frames: int = KEYFRAME_MAX_FRAMES
 ) -> list[float]:
+    if duration > interval_seconds * max_frames:
+        step = duration / (max_frames + 1)
+        return [step * (i + 1) for i in range(max_frames)]
     count = int(duration / interval_seconds)
     if count < 1:
         # At least one frame, placed at min(500ms, duration/2).
         return [min(0.5, duration / 2)]
-    count = min(count, max_frames)
     timestamps = [interval_seconds * (i + 1) for i in range(count)]
     if timestamps[-1] >= duration:
         timestamps[-1] = max(0.0, duration - 0.001)
@@ -66,9 +68,9 @@ def extract_keyframes(
                 "134217728",
                 "-threads",
                 "2",
-                *input_args(video_path),
                 "-ss",
                 f"{timestamp:.3f}",
+                *input_args(video_path),
                 "-frames:v",
                 "1",
                 "-vf",
@@ -79,7 +81,8 @@ def extract_keyframes(
             ],
             60,
         )
-        frames.append((int(round(timestamp * 1000)), destination))
+        if destination.exists() and destination.stat().st_size > 0:
+            frames.append((int(round(timestamp * 1000)), destination))
     return frames
 
 
@@ -181,27 +184,34 @@ def describe_keyframes(
         return
     proxy_path = _download_proxy(store, proxy_key, scratch)
     frames = extract_keyframes(proxy_path, scratch / "keyframes")
+    if not frames:
+        queue.replace_moments(job, "visual", [])
+        return
     if describer is None:
         describer = configured_describer()
         if describer is None:
             raise MediaError("Vision provider not configured")
     descriptions = describer.describe(frames)
-    if embedder is None:
-        embedder = configured_embedder()
     duration_ms = int(round(float(probe(proxy_path)["format"]["duration"]) * 1000))
     interval_ms = int(round(KEYFRAME_INTERVAL_SECONDS * 1000))
     moments = []
     for item in descriptions:
+        description = (item["description"] or "").strip()
+        if not description:
+            continue
         start_ms = item["timestamp_ms"]
         moments.append(
             {
                 "start_ms": start_ms,
-                "end_ms": min(start_ms + interval_ms, duration_ms),
-                "description": item["description"],
-                "embedding": (
-                    embedder.embed(item["description"]) if embedder else None
-                ),
+                "end_ms": max(start_ms + 1, min(start_ms + interval_ms, duration_ms)),
+                "description": description,
+                "embedding": None,
                 "metadata": {},
             }
         )
+    embedder = embedder or configured_embedder()
+    if embedder and moments:
+        embeddings = embedder.embed_batch([moment["description"] for moment in moments])
+        for moment, embedding in zip(moments, embeddings, strict=True):
+            moment["embedding"] = embedding
     queue.replace_moments(job, "visual", moments)

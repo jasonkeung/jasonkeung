@@ -1,6 +1,6 @@
 -- Standalone PostgreSQL schema for Jason Keung (Games + Media).
 -- Requires PostgreSQL 15+ with the pgvector extension (e.g. pgvector/pgvector:pg17).
--- Applies the combined state of migrations 0021-0030 and 0080-0081 without
+-- Applies the combined state of migrations 0021-0030 and 0080-0082 without
 -- Supabase-specific auth.users foreign keys, auth.uid() defaults, or RLS roles.
 
 begin;
@@ -453,43 +453,40 @@ returns table (
 language sql
 set search_path = public, pg_catalog
 as $$
-  select
-    m.id,
-    m.asset_id,
-    m.start_ms,
-    m.end_ms,
-    m.source_kind,
-    m.description,
-    m.metadata,
-    (
-      coalesce(
-        case
-          when m.embedding is not null and p_query_embedding is not null
-          then 1 - (m.embedding <=> p_query_embedding)
-        end,
-        0::double precision
-      )
-      +
-      coalesce(
-        case
-          when nullif(btrim(coalesce(p_query_text, '')), '') is not null
-          then ts_rank_cd(m.search_text, websearch_to_tsquery('simple'::regconfig, p_query_text))
-        end,
-        0::double precision
-      )
-    )::double precision as score
-  from public.media_moments m
-  where m.owner_id = p_owner_id
-    and (p_source_kind is null or m.source_kind = p_source_kind)
-    and (p_asset_id is null or m.asset_id = p_asset_id)
-    and (
-      (p_query_embedding is not null and m.embedding is not null)
-      or (
-        nullif(btrim(coalesce(p_query_text, '')), '') is not null
-        and m.search_text @@ websearch_to_tsquery('simple'::regconfig, p_query_text)
-      )
-    )
-  order by score desc, m.start_ms asc
+  with vector_candidates as (
+    select m.id, m.embedding <=> p_query_embedding as distance
+    from public.media_moments m
+    where p_query_embedding is not null and m.embedding is not null
+      and m.owner_id = p_owner_id
+      and (p_source_kind is null or m.source_kind = p_source_kind)
+      and (p_asset_id is null or m.asset_id = p_asset_id)
+    order by m.embedding <=> p_query_embedding
+    limit least(greatest(coalesce(p_limit, 20), 1), 100)
+  ),
+  vector_hits as (
+    select id, 1.0 - distance as cosine_sim, row_number() over (order by distance, id) as rn
+    from vector_candidates
+  ),
+  lexical_candidates as (
+    select m.id, m.start_ms, ts_rank_cd(m.search_text, websearch_to_tsquery('simple'::regconfig, p_query_text)) as relevance
+    from public.media_moments m
+    where m.owner_id = p_owner_id
+      and (p_source_kind is null or m.source_kind = p_source_kind)
+      and (p_asset_id is null or m.asset_id = p_asset_id)
+      and m.search_text @@ websearch_to_tsquery('simple'::regconfig, p_query_text)
+    order by relevance desc, m.start_ms, m.id
+    limit least(greatest(coalesce(p_limit, 20), 1), 100)
+  ),
+  lexical_hits as (
+    select id, row_number() over (order by relevance desc, start_ms, id) as rn
+    from lexical_candidates
+  )
+  select m.id, m.asset_id, m.start_ms, m.end_ms, m.source_kind, m.description, m.metadata,
+    (coalesce(1.0 / (60.0 + v.rn), 0.0) + coalesce(1.0 / (60.0 + l.rn), 0.0))::double precision as score
+  from vector_hits v full join lexical_hits l on v.id = l.id
+  join public.media_moments m on m.id = coalesce(v.id, l.id)
+  where v.cosine_sim >= 0.20 or l.id is not null
+  order by score desc, m.start_ms, m.id
   limit least(greatest(coalesce(p_limit, 20), 1), 100)
 $$;
 

@@ -1,14 +1,7 @@
-"""Pluggable text-embedding and caption-translation providers.
-
-Both providers default to OpenAI-compatible HTTP endpoints and are configured
-through environment variables. The router prefers providers injected onto
-``app.state`` (mirroring ``media_blob_store``); otherwise it builds them from
-the environment via ``from_env``. Embeddings degrade gracefully to keyword
-search when no API key is configured, while translation raises a clear error
-so the API can respond with 503.
-"""
+"""HTTP providers for media embeddings, Decisions reranking, and caption translation."""
 
 import json
+import math
 import os
 from typing import Any
 
@@ -59,8 +52,18 @@ class EmbeddingProvider:
             json={"input": text, "model": self.model},
         )
         response.raise_for_status()
-        data = response.json()
-        return data["data"][0]["embedding"]
+        try:
+            embedding = response.json()["data"][0]["embedding"]
+        except (KeyError, IndexError, TypeError) as exc:
+            raise ValueError("Embedding provider returned malformed data") from exc
+        if (
+            not isinstance(embedding, list)
+            or len(embedding) != 1536
+            or not all(type(value) in (int, float) and math.isfinite(value) for value in embedding)
+            or not any(embedding)
+        ):
+            raise ValueError("Embedding provider returned an invalid search vector")
+        return embedding
 
     @classmethod
     def from_env(cls, client: httpx.Client | None = None) -> "EmbeddingProvider":
@@ -70,6 +73,113 @@ class EmbeddingProvider:
             model=os.getenv("MEDIA_EMBEDDING_MODEL", DEFAULT_EMBEDDING_MODEL),
             client=client,
         )
+
+
+OPENROUTER_DECISIONS_URL = "https://openrouter.ai/api/alpha/decisions"
+GOOGLE_DECISIONS_URL = "https://generativelanguage.googleapis.com/v1beta/decisions"
+
+
+def _moment_time(milliseconds: int) -> str:
+    minutes, seconds = divmod(milliseconds // 1000, 60)
+    return f"{minutes:02d}:{seconds:02d}"
+
+
+class DecisionReranker:
+    def __init__(
+        self,
+        *,
+        api_key: str,
+        base_url: str = OPENROUTER_DECISIONS_URL,
+        model: str | None = None,
+        min_score: float = 0.35,
+        client: httpx.Client | None = None,
+    ):
+        self.api_key = api_key
+        self.url = base_url.rstrip("/")
+        if not self.url.endswith("/decisions"):
+            self.url += "/decisions"
+        host = httpx.URL(self.url).host
+        self.google = host == "googleapis.com" or host.endswith(".googleapis.com")
+        self.model = model or ("gemini-decision-1" if self.google else "google/gemini-decision-1")
+        if not 0 <= min_score <= 1:
+            raise ValueError("MEDIA_RERANK_MIN_SCORE must be between 0 and 1")
+        self.min_score = min_score
+        self.client = client
+
+    @classmethod
+    def from_env(cls, client: httpx.Client | None = None) -> "DecisionReranker | None":
+        if os.getenv("MEDIA_RERANK_ENABLED") == "0":
+            return None
+        api_key = os.getenv("MEDIA_RERANK_API_KEY")
+        url = OPENROUTER_DECISIONS_URL
+        model = None
+        if api_key:
+            url = os.getenv("MEDIA_RERANK_BASE_URL") or url
+            model = os.getenv("MEDIA_RERANK_MODEL")
+        else:
+            embedding_key = os.getenv("MEDIA_EMBEDDING_API_KEY")
+            if embedding_key:
+                host = httpx.URL(os.getenv("MEDIA_EMBEDDING_BASE_URL", "")).host
+                if host == "openrouter.ai" or host.endswith(".openrouter.ai"):
+                    api_key = embedding_key
+            api_key = api_key or os.getenv("OPENROUTER_API_KEY")
+            if not api_key:
+                api_key = os.getenv("GEMINI_API_KEY")
+                url = GOOGLE_DECISIONS_URL
+        if not api_key:
+            return None
+        return cls(
+            api_key=api_key,
+            base_url=url,
+            model=model,
+            min_score=float(os.getenv("MEDIA_RERANK_MIN_SCORE") or "0.35"),
+            client=client,
+        )
+
+    def rerank(self, query: str, candidates: list[dict]) -> list[dict]:
+        if not candidates:
+            return []
+        questions = {}
+        encoded_candidates = []
+        for index, row in enumerate(candidates):
+            key = f"m{index}"
+            encoded_candidates.append(
+                {
+                    "id": key,
+                    "source_kind": row["source_kind"],
+                    "filename": " ".join((row.get("filename") or "").split())[:200],
+                    "start": _moment_time(row["start_ms"]),
+                    "end": _moment_time(row["end_ms"]),
+                    "text": " ".join(row["description"].split())[:600],
+                }
+            )
+            questions[key] = {
+                "type": "noul",
+                "instructions": f"Does the candidate with id '{key}' meaningfully match the user's search query?",
+            }
+        state = json.dumps({"query": query[:500], "candidates": encoded_candidates}, ensure_ascii=False)
+        headers = {"x-goog-api-key": self.api_key} if self.google else {"Authorization": f"Bearer {self.api_key}"}
+        post = self.client.post if self.client is not None else httpx.post
+        response = post(
+            self.url,
+            headers=headers,
+            json={"model": self.model, "input" if self.google else "state": state, "questions": questions},
+            timeout=10,
+        )
+        response.raise_for_status()
+        try:
+            answers = response.json()["answers"]
+            scores = [answers[key]["noul"] for key in questions]
+        except (KeyError, TypeError) as exc:
+            raise ValueError("Decisions provider returned malformed answers") from exc
+        ranked = []
+        for candidate, score in zip(candidates, scores, strict=True):
+            if type(score) not in (int, float) or not 0 <= score <= 1:
+                raise ValueError("Decisions provider returned an invalid probability")
+            if score >= self.min_score or (candidate.get("exact_lexical") and score >= 0.20):
+                ranked.append((score, candidate["score"], candidate))
+        ranked.sort(key=lambda hit: (hit[0], hit[1]), reverse=True)
+        return [{**candidate, "score": score} for score, _, candidate in ranked]
 
 
 class TranslationProvider:

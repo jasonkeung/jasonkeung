@@ -11,7 +11,7 @@ COPY worker/requirements.txt ./requirements.txt
 RUN pip install --no-cache-dir -r requirements.txt
 COPY worker/runner.py worker/queue.py worker/backfill_audio.py ./worker/
 COPY worker/jobs/*.py ./worker/jobs/
-COPY backend/media/__init__.py backend/media/config.py backend/media/storage.py ./backend/media/
+COPY backend/media/__init__.py backend/media/config.py backend/media/storage.py backend/media/indexing.py ./backend/media/
 
 ENV PYTHONUNBUFFERED=1 PYTHONDONTWRITEBYTECODE=1 \
     MEDIA_WORKER_SCRATCH=/tmp/media-worker OMP_NUM_THREADS=2 OPENBLAS_NUM_THREADS=1
