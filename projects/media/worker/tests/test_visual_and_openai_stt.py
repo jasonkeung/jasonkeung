@@ -5,7 +5,7 @@ from unittest import TestCase
 from unittest.mock import patch
 from uuid import UUID
 
-from backend.media.storage import Blob
+from backend.media.storage import Blob, keyframe_key
 from worker.jobs.keyframes import (
     OpenAIVisionDescriber,
     describe_keyframes,
@@ -240,8 +240,8 @@ class OpenAITranscriberTest(TestCase):
                         "message": {
                             "content": (
                                 '{"language":"en","utterances":['
-                                '{"start_ms":1200,"end_ms":4500,"speaker":"SPEAKER_00","is_background":false,"text":"Hiking trail."},'
-                                '{"start_ms":"00:05.500","end_ms":"00:08","speaker":"SPEAKER_01","is_background":true,"text":"TV chatter"}'
+                                '{"start_ms":1200,"end_ms":4500,"speaker":"SPEAKER_00","is_background":false,"language":"YUE","text":"去行山, hiking."},'
+                                '{"start_ms":"00:05.500","end_ms":"00:08","speaker":"SPEAKER_01","is_background":true,"language":"en-US","text":"TV chatter"}'
                                 "]}"
                             )
                         }
@@ -258,6 +258,9 @@ class OpenAITranscriberTest(TestCase):
         self.assertEqual(utterances[0]["end_ms"], 4500)
         self.assertEqual(utterances[0]["diarization_label"], "SPEAKER_00")
         self.assertFalse(utterances[0]["is_background"])
+        self.assertEqual(utterances[0]["language"], "zh-Hant")
+        self.assertEqual(utterances[0]["text"], "去行山, hiking.")
+        self.assertEqual(utterances[1]["language"], "en")
         self.assertEqual(utterances[1]["start_ms"], 5500)
         self.assertEqual(utterances[1]["end_ms"], 8000)
         self.assertTrue(utterances[1]["is_background"])
@@ -267,6 +270,14 @@ class OpenAITranscriberTest(TestCase):
         self.assertEqual(kwargs["json"]["model"], "google/gemini-3.1-flash-lite")
         self.assertEqual(kwargs["json"]["response_format"]["type"], "json_schema")
         self.assertTrue(kwargs["json"]["response_format"]["json_schema"]["strict"])
+        or_item = kwargs["json"]["response_format"]["json_schema"]["schema"]["properties"]["utterances"]["items"]
+        self.assertEqual(or_item["properties"]["language"], {"type": "string"})
+        self.assertIn("language", or_item["required"])
+        prompt = kwargs["json"]["messages"][0]["content"][0]["text"]
+        self.assertIn("繁體中文", prompt)
+        self.assertIn("Never use Simplified Chinese", prompt)
+        self.assertIn("tag mixed Cantonese and English as zh-Hant", prompt)
+
 
         google_client = FakeClient(
             {
@@ -275,7 +286,7 @@ class OpenAITranscriberTest(TestCase):
                         "content": {
                             "parts": [
                                 {
-                                    "text": '{"language":"en","utterances":[{"start_ms":0,"end_ms":900,"speaker":"SPEAKER_00","text":"Hello"}]}'
+                                    "text": '{"language":"zh","utterances":[{"start_ms":0,"end_ms":900,"speaker":"SPEAKER_00","text":"你好"}]}'
                                 }
                             ]
                         }
@@ -288,17 +299,21 @@ class OpenAITranscriberTest(TestCase):
                 "gem-key", base_url=DEFAULT_GEMINI_STT_BASE_URL, client=google_client
             ).transcribe(store, audio_key, Path(scratch))
         self.assertEqual(len(direct_utterances), 1)
-        self.assertEqual(direct_utterances[0]["text"], "Hello")
+        self.assertEqual(direct_utterances[0]["text"], "你好")
+        self.assertEqual(direct_utterances[0]["language"], "zh-Hant")
         g_url, g_kwargs = google_client.calls[0]
         self.assertEqual(
             g_url,
             "https://generativelanguage.googleapis.com/v1beta/models/gemini-3.1-flash-lite:generateContent",
         )
         self.assertEqual(g_kwargs["headers"]["x-goog-api-key"], "gem-key")
-        self.assertIn("responseSchema", g_kwargs["json"]["generationConfig"])
+        schema = g_kwargs["json"]["generationConfig"]["responseSchema"]
+        google_item = schema["properties"]["utterances"]["items"]
+        self.assertEqual(google_item["properties"]["language"], {"type": "STRING"})
+        self.assertIn("language", google_item["required"])
 
     def test_decode_stt_json_recovers_wrapped_objects_and_bare_arrays(self):
-        from worker.jobs.transcribe import _decode_stt_json
+        from worker.jobs.transcribe import GeminiTranscriber, _decode_stt_json
 
         self.assertEqual(
             _decode_stt_json('Sure, here is the JSON:\n{"language":"en","utterances":[]}'),
@@ -310,6 +325,17 @@ class OpenAITranscriberTest(TestCase):
         )
         with self.assertRaises(ValueError):
             _decode_stt_json("   ")
+
+        parsed = GeminiTranscriber._parse(
+            {
+                "language": "yue",
+                "utterances": [
+                    {"start_ms": 0, "end_ms": 1500, "speaker": "SPEAKER_00", "language": "yue", "text": "这里讲广东话"}
+                ],
+            }
+        )
+        self.assertEqual(parsed[0]["language"], "zh-Hant")
+        self.assertEqual(parsed[0]["text"], "這裏講廣東話")
 
     def test_auto_selection_prefers_deepgram_when_key_present(self):
         with patch.dict(
@@ -512,6 +538,13 @@ class DescribeKeyframesTest(TestCase):
         self.assertLessEqual(moments[1]["end_ms"], 15000)
         self.assertEqual(moments[1]["description"], "scene at 10000")
         self.assertEqual(embedder.calls, [["scene at 5000", "scene at 10000"]])
+        for moment in moments:
+            key = keyframe_key(ASSET_ID_1, moment["start_ms"])
+            self.assertEqual(moment["metadata"], {"frame_key": key})
+            content, content_type = store.objects[key]
+            self.assertEqual(content_type, "image/jpeg")
+            self.assertTrue(content.startswith(b"\xff\xd8"))
+
 
     def test_describe_keyframes_returns_cleanly_without_proxy(self):
         store = FakeBlobStore()

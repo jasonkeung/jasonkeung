@@ -5,7 +5,7 @@ from pathlib import Path
 
 import httpx
 
-from backend.media.storage import BlobStore, derivative_key
+from backend.media.storage import BlobStore, derivative_key, keyframe_key
 
 from ..queue import Job, MediaQueue
 from .source import RANGE_BYTES, MediaError, ensure_space, input_args, probe, run_media
@@ -192,6 +192,12 @@ def describe_keyframes(
         if describer is None:
             raise MediaError("Vision provider not configured")
     descriptions = describer.describe(frames)
+    frame_keys = {}
+    for timestamp_ms, path in frames:
+        key = keyframe_key(job.asset_id, timestamp_ms)
+        with path.open("rb") as body:
+            store.put_if_absent(key, body, content_type="image/jpeg")
+        frame_keys[timestamp_ms] = key
     duration_ms = int(round(float(probe(proxy_path)["format"]["duration"]) * 1000))
     interval_ms = int(round(KEYFRAME_INTERVAL_SECONDS * 1000))
     moments = []
@@ -206,7 +212,7 @@ def describe_keyframes(
                 "end_ms": max(start_ms + 1, min(start_ms + interval_ms, duration_ms)),
                 "description": description,
                 "embedding": None,
-                "metadata": {},
+                "metadata": {"frame_key": frame_keys[start_ms]},
             }
         )
     embedder = embedder or configured_embedder()

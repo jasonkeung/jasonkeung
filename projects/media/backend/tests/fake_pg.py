@@ -240,6 +240,8 @@ class FakePostgres:
                         existing.update(
                             status="queued", attempts=0, error=None, claimed_at=None, worker_id=None, finished_at=None
                         )
+                    elif table_name == "media_caption_tracks" and "DO UPDATE SET content = EXCLUDED.content" in conflict:
+                        existing["content"] = row["content"]
                     return []
         if table_name == "media_jobs":
             row.setdefault("status", "queued")
@@ -341,6 +343,10 @@ class FakePostgres:
             elif m := re.match(r"^(\w+)\s*=\s*'([^']*)'$", cond):
                 col, expected = m.group(1), m.group(2)
                 result = [r for r in result if r.get(col) == expected]
+            elif m := re.fullmatch(r"(\w+) IN \((.+)\)", cond):
+                col, values = m.groups()
+                expected = set(re.findall(r"'([^']*)'", values))
+                result = [r for r in result if r.get(col) in expected]
             else:
                 raise NotImplementedError(f"Unsupported WHERE condition: {cond}")
         return result

@@ -113,6 +113,8 @@ def rebase_utterances_for_clips(
                 "end_ms": offset + (end - clip_start),
                 "text": text,
             }
+            if language := utterance.get("language"):
+                cue["language"] = language
             speaker = utterance.get("speaker") or utterance.get("diarization_label")
             if speaker:
                 cue["speaker"] = speaker

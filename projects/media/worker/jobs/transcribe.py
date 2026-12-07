@@ -8,6 +8,8 @@ from pathlib import Path
 
 import httpx
 
+from backend.media.languages import normalize_language as _normalize_language
+from backend.media.languages import to_traditional_chinese
 from backend.media.storage import BlobStore, derivative_key
 
 from ..queue import Job, MediaQueue
@@ -27,8 +29,12 @@ MAX_AUDIO_BYTES = 25 * 1024 * 1024
 GEMINI_STT_CHUNK_SECONDS = 600
 GEMINI_STT_PROMPT = (
     "Transcribe all speech in this audio clip into a JSON object with exact schema: "
-    '{"language": "<iso-639-1>", "utterances": [{"start_ms": <int>, "end_ms": <int>, '
-    '"speaker": "SPEAKER_00", "is_background": false, "text": "..."}]}. '
+    '{"language": "<BCP-47>", "utterances": [{"start_ms": <int>, "end_ms": <int>, '
+    '"speaker": "SPEAKER_00", "is_background": false, "language": "<BCP-47>", "text": "..."}]}. '
+    "Always transcribe spoken Cantonese and every Chinese dialect in Traditional Chinese "
+    "(繁體中文). Never use Simplified Chinese. Use a BCP-47 language tag for every utterance: "
+    "zh-Hant for Cantonese or other Chinese speech, en for English, and vi for Vietnamese. "
+    "Preserve natural code-switching verbatim and tag mixed Cantonese and English as zh-Hant. "
     "Use millisecond offsets from the start of this audio clip, keep utterances natural and concise "
     "(1-2 sentences each), label distinct speakers as SPEAKER_00, SPEAKER_01, etc., and set "
     "is_background to true only for faint background TV, radio, or crowd chatter. "
@@ -51,10 +57,9 @@ def _utterance(
     label: str | None = None,
     confidence: float | None = None,
 ) -> dict | None:
-    text = (text or "").strip()
+    text = to_traditional_chinese((text or "").strip())
     if not text:
         return None
-    language = (language or "").strip()
     start = _milliseconds(item.get("start")) or 0
     end = max(start + 1, _milliseconds(item.get("end")) or 0)
     clean_words = []
@@ -73,7 +78,7 @@ def _utterance(
         "diarization_label": label,
         "confidence": confidence if isinstance(confidence, (int, float)) and 0 <= confidence <= 1 else None,
         "is_background": False,
-        "language": language if 2 <= len(language) <= 20 else "en",
+        "language": _normalize_language(language),
         "text": text,
         "words": sorted(clean_words, key=lambda word: (word["start_ms"], word["end_ms"])),
     }
@@ -248,9 +253,10 @@ GEMINI_STT_OPENROUTER_SCHEMA = {
                             "end_ms": {"type": "integer"},
                             "speaker": {"type": "string"},
                             "is_background": {"type": "boolean"},
+                            "language": {"type": "string"},
                             "text": {"type": "string"},
                         },
-                        "required": ["start_ms", "end_ms", "speaker", "is_background", "text"],
+                        "required": ["start_ms", "end_ms", "speaker", "is_background", "language", "text"],
                         "additionalProperties": False,
                     },
                 },
@@ -273,9 +279,10 @@ GEMINI_STT_GOOGLE_SCHEMA = {
                     "end_ms": {"type": "INTEGER"},
                     "speaker": {"type": "STRING"},
                     "is_background": {"type": "BOOLEAN"},
+                    "language": {"type": "STRING"},
                     "text": {"type": "STRING"},
                 },
-                "required": ["start_ms", "end_ms", "speaker", "is_background", "text"],
+                "required": ["start_ms", "end_ms", "speaker", "is_background", "language", "text"],
             },
         },
     },
@@ -468,13 +475,13 @@ class GeminiTranscriber:
         offset_ms: int = 0,
         max_duration_ms: int | None = None,
     ) -> list[dict]:
-        default_language = str(payload.get("language") or "").strip()
+        default_language = str(payload.get("language") or "")
         utterances: list[dict] = []
         last_end = offset_ms
         for item in payload.get("utterances") or []:
             if not isinstance(item, dict):
                 continue
-            text = str(item.get("text") or "").strip()
+            text = to_traditional_chinese(str(item.get("text") or "").strip())
             if not text:
                 continue
             raw_start = _parse_time_ms(item.get("start_ms"))
@@ -490,7 +497,7 @@ class GeminiTranscriber:
             last_end = max(last_end, end_ms)
             raw_speaker = str(item.get("speaker") or "").strip()
             label = raw_speaker[:40] if raw_speaker else "SPEAKER_00"
-            language = str(item.get("language") or default_language).strip()
+            language = str(item.get("language") or default_language)
             utterances.append(
                 {
                     "start_ms": start_ms,
@@ -498,7 +505,7 @@ class GeminiTranscriber:
                     "diarization_label": label,
                     "confidence": None,
                     "is_background": bool(item.get("is_background", False)),
-                    "language": language if 2 <= len(language) <= 20 else "en",
+                    "language": _normalize_language(language),
                     "text": text,
                     "words": [],
                 }

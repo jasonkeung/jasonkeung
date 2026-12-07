@@ -17,8 +17,8 @@ from media.providers import (
     ProviderNotConfiguredError,
     TranslationProvider,
 )
-from media.router import router
-from media.storage import BlobStore, edit_output_key
+from media.router import _needs_translation, router
+from media.storage import BlobStore, derivative_key, edit_output_key, keyframe_key
 from supabase_auth import AuthVerificationError
 from tests.fake_pg import FakePostgres
 
@@ -99,6 +99,7 @@ def setup(monkeypatch):
     monkeypatch.delenv("MEDIA_EMBEDDING_API_KEY", raising=False)
     monkeypatch.setenv("MEDIA_RERANK_ENABLED", "0")
     monkeypatch.delenv("MEDIA_TRANSLATE_API_KEY", raising=False)
+    monkeypatch.delenv("OPENROUTER_API_KEY", raising=False)
     monkeypatch.setattr(media_auth, "verify_supabase_token", _fake_verify)
     db = FakePostgres(created=CREATED)
     db.tables["media_assets"].extend(
@@ -304,6 +305,7 @@ def test_embedding_provider_embeds():
 
 def test_translation_provider_unconfigured_raises(monkeypatch):
     monkeypatch.delenv("MEDIA_TRANSLATE_API_KEY", raising=False)
+    monkeypatch.delenv("OPENROUTER_API_KEY", raising=False)
     monkeypatch.delenv("MEDIA_EMBEDDING_API_KEY", raising=False)
     with pytest.raises(ProviderNotConfiguredError):
         TranslationProvider.from_env().translate_cues([], "es")
@@ -330,23 +332,63 @@ def test_translation_provider_preserves_index_and_timings():
     assert result == [{"start_ms": 0, "end_ms": 1000, "text": "es:hi", "speaker": "A"}]
 
 
+@pytest.mark.parametrize(
+    ("language", "instruction"),
+    [("en", "natural English only"), ("zh-Hant", "natural Traditional Chinese"), ("vi", "natural Vietnamese")],
+)
+def test_translation_provider_uses_target_instructions_and_timeout(language, instruction):
+    def handler(request):
+        body = json.loads(request.content)
+        assert instruction in body["messages"][0]["content"]
+        assert request.extensions["timeout"]["read"] == 30.0
+        return httpx.Response(200, json={"choices": [{"message": {"content": '{"translations":[]}'}}]})
+
+    with httpx.Client(transport=httpx.MockTransport(handler)) as http:
+        assert TranslationProvider(api_key="k", client=http).translate_cues([], language) == []
+
+
+def test_translation_provider_key_precedence_and_openrouter_defaults(monkeypatch):
+    monkeypatch.delenv("MEDIA_TRANSLATE_BASE_URL", raising=False)
+    monkeypatch.delenv("MEDIA_TRANSLATE_MODEL", raising=False)
+    monkeypatch.setenv("MEDIA_TRANSLATE_API_KEY", "translate")
+    monkeypatch.setenv("MEDIA_EMBEDDING_API_KEY", "embedding")
+    monkeypatch.setenv("OPENROUTER_API_KEY", "openrouter")
+    assert TranslationProvider.from_env().api_key == "translate"
+    monkeypatch.delenv("MEDIA_TRANSLATE_API_KEY")
+    assert TranslationProvider.from_env().api_key == "embedding"
+    monkeypatch.delenv("MEDIA_EMBEDDING_API_KEY")
+    provider = TranslationProvider.from_env()
+    assert provider.api_key == "openrouter"
+    assert provider.base_url == "https://openrouter.ai/api/v1"
+    assert provider.model == "openai/gpt-4o-mini"
+
+
 # --- search API -------------------------------------------------------------
 
 
-def test_search_hybrid_with_embedding_and_signed_proxy(setup):
+def test_search_hybrid_attaches_signed_proxy_thumbnail_and_keyframe(setup):
     client, _, tables, store, app = setup
     fake = FakeEmbeddingProvider()
     app.state.media_embedding_provider = fake
-    tables["media_derivatives"].append(
-        {
-            "owner_id": OWNER,
-            "asset_id": ASSET_A,
-            "kind": "proxy",
-            "status": "ready",
-            "storage_key": f"derivatives/{ASSET_A}/proxy_720p.mp4",
-        }
-    )
-    store.presign_get.return_value = "https://blob.test/media"
+    asset_a = UUID(ASSET_A)
+    proxy = derivative_key(asset_a, "proxy")
+    thumb = derivative_key(asset_a, "thumbnail")
+    frame = keyframe_key(asset_a, 0)
+    for asset_id, kind, status, storage_key in (
+        (ASSET_A, "proxy", "ready", proxy),
+        (ASSET_A, "thumbnail", "ready", thumb),
+        (ASSET_B, "thumbnail", "processing", "unready-thumb"),
+    ):
+        tables["media_derivatives"].append(
+            {
+                "owner_id": OWNER, "asset_id": asset_id, "kind": kind,
+                "status": status, "storage_key": storage_key,
+            }
+        )
+    tables["media_moments"][0].update(source_kind="visual", metadata={"frame_key": frame})
+    tables["media_moments"][2]["metadata"] = {"frame_key": frame}
+    tables["media_assets"][0]["captured_at"] = CREATED
+    store.presign_get.side_effect = lambda key, **kwargs: f"https://blob.test/{key}"
     token = new_token(client, "catalog:read", "media:presign")["token"]
     response = client.get("search", params={"q": "hello"}, headers=bearer(token))
     assert response.status_code == 200, response.text
@@ -354,9 +396,20 @@ def test_search_hybrid_with_embedding_and_signed_proxy(setup):
     assert body["mode"] == "hybrid"
     assert body["query"] == "hello"
     assert fake.calls == 1
-    by_asset = {row["asset_id"]: row["proxy_url"] for row in body["results"]}
-    assert by_asset[ASSET_A] == "https://blob.test/media"
-    assert by_asset[ASSET_B] is None
+    by_asset = {row["asset_id"]: row for row in body["results"]}
+    for kind, key in {"proxy": proxy, "thumbnail": thumb, "frame": frame}.items():
+        assert by_asset[ASSET_A][f"{kind}_url"] == f"https://blob.test/{key}"
+        assert by_asset[ASSET_B][f"{kind}_url"] is None
+    assert by_asset[ASSET_A]["filename"] == "a.mp4"
+    assert by_asset[ASSET_A]["captured_at"] == CREATED
+    assert store.presign_get.call_count == 3
+
+    store.presign_get.reset_mock()
+    read = new_token(client, "catalog:read")["token"]
+    unsigned = client.get("search", params={"q": "hello"}, headers=bearer(read)).json()["results"]
+    assert unsigned
+    assert all(row[field] is None for row in unsigned for field in ("proxy_url", "thumbnail_url", "frame_url"))
+    store.presign_get.assert_not_called()
 
 
 def test_search_keyword_fallback_without_provider(setup):
@@ -630,6 +683,93 @@ def test_asset_captions_translated_and_cached(setup):
 
     client.get(f"assets/{ASSET_A}/captions", params={"language": "es"}, headers=bearer(read))
     assert fake.calls == 1  # second call hit the cache
+
+
+@pytest.mark.parametrize("target_id_field", ["asset_id", "edit_id"])
+@pytest.mark.parametrize(
+    ("requested", "normalized", "translations", "poisoned"),
+    [
+        ("en-US", "en", ["Hello there", "It is hot today"], False),
+        ("en", "en", ["Hello there", "It is hot today"], True),
+        ("zh-TW", "zh-Hant", ["你好", "今日好熱"], False),
+        ("vi-VN", "vi", ["Xin chào", "Hôm nay trời nóng"], False),
+    ],
+)
+def test_mixed_language_captions_translate_every_cue_and_repair_english_cache(
+    setup, target_id_field, requested, normalized, translations, poisoned
+):
+    client, _, tables, _, app = setup
+    tables["media_utterances"][1].update(text="今日好熱, right?", language="yue")
+    if target_id_field == "asset_id":
+        target_id = ASSET_A
+        path = f"assets/{target_id}/captions"
+    else:
+        write = new_token(client, "edits:write")["token"]
+        target_id = create_edit(
+            client, write, clips=[{"asset_id": ASSET_A, "start_ms": 0, "end_ms": 4000}]
+        ).json()["id"]
+        path = f"edits/{target_id}/captions"
+    if poisoned:
+        tables["media_caption_tracks"].append({
+            "id": "stale-track", "owner_id": OWNER, target_id_field: target_id,
+            "language": "en", "format": "vtt", "include_background": False,
+            "content": "WEBVTT\n\n00:00:02.500 --> 00:00:04.000\n今日好熱, right?",
+        })
+
+    provider = create_autospec(TranslationProvider, instance=True)
+    provider.translate_cues.side_effect = lambda cues, language: [
+        {**cue, "text": text} for cue, text in zip(cues, translations, strict=True)
+    ]
+    app.state.media_translation_provider = provider
+    read = new_token(client, "catalog:read")["token"]
+    response = client.get(path, params={"language": requested}, headers=bearer(read))
+    assert response.status_code == 200, response.text
+    assert response.json()["language"] == normalized
+    for speaker, text in zip(("Alice", "Bob"), translations, strict=True):
+        assert f"{speaker}: {text}" in response.json()["content"]
+    assert "今日好熱, right?" not in response.json()["content"]
+
+    cues, language = provider.translate_cues.call_args.args
+    assert language == normalized
+    assert [cue["text"] for cue in cues] == ["first words", "今日好熱, right?"]
+    assert len(tables["media_caption_tracks"]) == 1
+    assert tables["media_caption_tracks"][0]["content"] == response.json()["content"]
+    if poisoned:
+        assert tables["media_caption_tracks"][0]["id"] == "stale-track"
+    cached = client.get(path, params={"language": normalized}, headers=bearer(read))
+    assert cached.json() == response.json()
+    assert provider.translate_cues.call_count == 1
+
+
+@pytest.mark.parametrize(
+    ("source", "text", "target", "expected"),
+    [
+        ("en-GB", "Hello", "en", False),
+        ("en", "Hello 你好", "en", True),
+        ("en", "Hello, xin chào", "en", True),
+        ("en", "Đẹp quá", "en", True),
+        ("zh_hant", "你好", "zh-Hant", False),
+        ("zh-Hant", "广东话", "zh-Hant", True),
+        ("zh-Hans", "简体中文", "zh-Hant", True),
+        ("zh-HK", "聽日見, okay?", "zh-Hant", True),
+        ("yue", "123", "zh-Hant", True),
+        ("vi-VN", "Hôm nay", "vi", False),
+        ("vi", "Hôm nay let's go", "vi", True),
+        ("vi", "Hôm nay 你好", "vi", True),
+    ],
+)
+def test_caption_content_checks_even_when_language_tag_matches(source, text, target, expected):
+    assert _needs_translation([{"language": source}], [{"text": text}], target) is expected
+
+
+def test_cached_track_stale_ignores_speaker_names_and_catches_all_languages():
+    from media.router import _cached_track_stale
+
+    assert not _cached_track_stale("WEBVTT\n\n00:00:00.000 --> 00:00:02.000\n陳先生: Hello there", "en")
+    assert _cached_track_stale("WEBVTT\n\n00:00:00.000 --> 00:00:02.000\n陳先生: 你好", "en")
+    assert _cached_track_stale("WEBVTT\n\n00:00:00.000 --> 00:00:02.000\nAlice: 广东话", "zh-Hant")
+    assert not _cached_track_stale("WEBVTT\n\n00:00:00.000 --> 00:00:02.000\nAlice: 廣東話", "zh-Hant")
+    assert _cached_track_stale("WEBVTT\n\n00:00:00.000 --> 00:00:02.000\nAlice: Hôm nay let's go", "vi")
 
 
 def test_asset_captions_unconfigured_translation_503(setup):

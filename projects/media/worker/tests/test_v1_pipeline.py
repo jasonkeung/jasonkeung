@@ -14,6 +14,7 @@ from worker.jobs.handlers import generate_proxy
 from worker.jobs.transcribe import (
     DeepgramTranscriber,
     OpenAIEmbedder,
+    _normalize_language,
     index_transcript,
     chunk_utterances_for_moments,
     transcribe,
@@ -331,6 +332,27 @@ class TranscribeTest(TestCase):
         self.assertEqual(len(rows), 1)
         self.assertEqual((rows[0]["text"], rows[0]["language"], rows[0]["end_ms"]), ("keep", "en", 2001))
         self.assertEqual(rows[0]["words"], [{"w": "keep", "start_ms": 2000, "end_ms": 2001}])
+
+    def test_canonical_language_codes(self):
+        for raw, expected in {
+            "yue": "zh-Hant", "zh": "zh-Hant", "Zh-HK": "zh-Hant",
+            "zh-TW": "zh-Hant", "zh_Hant": "zh-Hant", "zh-yue": "zh-Hant",
+            "en-GB": "en", "vi-VN": "vi", "fr-CA": "fr-CA", "zh-Hans": "zh-Hans",
+            "not a tag": "en", None: "en",
+        }.items():
+            with self.subTest(raw=raw):
+                self.assertEqual(_normalize_language(raw), expected)
+
+        rows = DeepgramTranscriber._parse({
+            "results": {
+                "channels": [{"detected_language": "yue"}],
+                "utterances": [
+                    {"start": 0, "end": 1, "transcript": "你好"},
+                    {"start": 1, "end": 2, "transcript": "Hello", "language": "en-US"},
+                ],
+            },
+        })
+        self.assertEqual([row["language"] for row in rows], ["zh-Hant", "en"])
 
     def test_overlap_and_long_utterance_split(self):
         rows = [{"start_ms": i * 5000, "end_ms": (i + 1) * 5000, "text": str(i)} for i in range(8)]

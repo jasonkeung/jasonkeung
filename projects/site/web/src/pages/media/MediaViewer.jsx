@@ -8,7 +8,7 @@ import CaptionsBar from './CaptionsBar';
 import TranscriptPanel from './TranscriptPanel';
 import { Dialog, DialogClose, DialogContent, DialogTitle } from '@jasonkeung/design-system/dialog';
 
-function AssetPreview({ token, asset, video, initialTimeMs }) {
+function AssetPreview({ token, asset, video, initialTimeMs, seekKey }) {
   const [preview, setPreview] = useState(null);
   const [original, setOriginal] = useState(null);
   const [failed, setFailed] = useState(null);
@@ -40,6 +40,11 @@ function AssetPreview({ token, asset, video, initialTimeMs }) {
     return () => controller.abort();
   }, [token, asset.id, hasPreview]);
 
+  useEffect(() => {
+    const player = videoRef.current;
+    if (initialTimeMs != null && player?.readyState >= 1) player.currentTime = initialTimeMs / 1000;
+  }, [initialTimeMs, seekKey]);
+
   async function openOriginal() {
     setLookingUp(true);
     setLookupError(false);
@@ -70,7 +75,7 @@ function AssetPreview({ token, asset, video, initialTimeMs }) {
             onError={() => setFailed(src)}
             onLoadedMetadata={(event) => { if (initialTimeMs != null) event.currentTarget.currentTime = initialTimeMs / 1000; }}
             className="aspect-video max-h-[55dvh] w-full">
-            {captions.trackUrl && <track kind="subtitles" src={captions.trackUrl} srcLang={captions.trackLang} label={captions.trackLang} default />}
+            {captions.trackUrl && <track kind="subtitles" src={captions.trackUrl} srcLang={captions.trackLang} label={captions.trackLabel} default />}
           </video>
         ) : (
           <img src={src} alt={asset.filename} referrerPolicy="no-referrer" onError={() => setFailed(src)} className="aspect-video max-h-[55dvh] w-full object-contain" />
@@ -142,11 +147,12 @@ function AssetDetails({ token, asset, devices }) {
   );
 }
 
-export default function MediaViewer({ token, asset, devices, close, previous, next, initialTimeMs }) {
+export default function MediaViewer({ token, asset, devices, close, previous, next, initialTimeMs, seekKey, navigationBusy, navigationError }) {
   const video = asset.media_type === 'video';
 
   function navigate(event) {
-    if (event.altKey || event.ctrlKey || event.metaKey || event.target instanceof HTMLMediaElement) return;
+    if (event.altKey || event.ctrlKey || event.metaKey || event.target instanceof HTMLMediaElement
+      || event.target.closest('input, textarea, select, [contenteditable]:not([contenteditable="false"])')) return;
     const action = event.key === 'ArrowLeft' ? previous : event.key === 'ArrowRight' ? next : null;
     if (action) {
       event.preventDefault();
@@ -163,12 +169,14 @@ export default function MediaViewer({ token, asset, devices, close, previous, ne
             <DialogTitle className="mt-1 break-all text-xl font-semibold">{asset.filename}</DialogTitle>
           </div>
           <div className="flex gap-0.5">
-            <Button variant="ghost" size="icon" aria-label="Previous item" onClick={previous} disabled={!previous}><ChevronLeft aria-hidden="true" /></Button>
-            <Button variant="ghost" size="icon" aria-label="Next item" onClick={next} disabled={!next}><ChevronRight aria-hidden="true" /></Button>
+            <Button variant="ghost" size="icon" aria-label="Previous item" aria-keyshortcuts="ArrowLeft" onClick={previous} disabled={!previous}><ChevronLeft aria-hidden="true" /></Button>
+            <Button variant="ghost" size="icon" aria-label="Next item" aria-keyshortcuts="ArrowRight" onClick={next} disabled={!next}><ChevronRight aria-hidden="true" /></Button>
             <DialogClose id="media-close-viewer" variant="ghost" size="icon" aria-label="Close viewer"><X aria-hidden="true" /></DialogClose>
           </div>
         </div>
-        <AssetPreview key={`preview-${asset.id}`} token={token} asset={asset} video={video} initialTimeMs={initialTimeMs} />
+        {navigationBusy && <p role="status" className="text-sm text-muted-foreground">Opening moment…</p>}
+        {navigationError && <p role="alert" className="text-sm text-destructive">Could not open that moment.</p>}
+        <AssetPreview key={`preview-${asset.id}`} token={token} asset={asset} video={video} initialTimeMs={initialTimeMs} seekKey={seekKey} />
         <AssetDetails key={`details-${asset.id}`} token={token} asset={asset} devices={devices} />
         <details className="mt-5 border-t border-border pt-3 text-sm text-muted-foreground">
           <summary className="cursor-pointer">Notes</summary>

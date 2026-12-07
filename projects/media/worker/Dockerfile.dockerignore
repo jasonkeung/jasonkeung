@@ -8,3 +8,4 @@
 !backend/media/config.py
 !backend/media/storage.py
 !backend/media/indexing.py
+!backend/media/languages.py
