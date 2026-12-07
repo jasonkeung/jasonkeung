@@ -241,10 +241,35 @@ html[data-resizing="true"] iframe { pointer-events: none; }
 .avatar[data-author="agent"] { background: var(--surface-strong); color: var(--text-on-strong); }
 .message-meta { display: flex; align-items: center; gap: var(--space-2); min-height: 1.375rem; }
 .message-meta strong { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: .875rem; font-weight: 600; }
-.message :is(time, .message-transcript) { flex: none; color: var(--muted-foreground); }
+.message :is(time, .message-transcript, .message-run-control) { flex: none; color: var(--muted-foreground); }
 .message time, .board-thread-head time { white-space: nowrap; font-size: .72rem; font-variant-numeric: tabular-nums; }
 .message .message-time-gutter { font-size: .6rem; padding-top: .22rem; text-align: end; }
-.message-transcript { margin-inline-start: auto; }
+.message-transcript, .message-run-control { margin-inline-start: auto; }
+.message-run-control + :is(.message-run-control, .message-transcript) { margin-inline-start: 0; }
+.message-run-control {
+  position: relative;
+  color: var(--accent-text);
+}
+.message-run-control .run-spinner-icon {
+  animation: run-spin 900ms linear infinite;
+  transition: opacity 140ms ease-out, transform 140ms ease-out;
+}
+.message-run-control .run-stop-icon {
+  position: absolute;
+  opacity: 0;
+  transform: scale(.75);
+  transition: opacity 140ms ease-out, transform 140ms ease-out;
+}
+.message-run-control:not(:disabled):focus-visible .run-spinner-icon {
+  opacity: 0;
+  transform: scale(.75);
+}
+.message-run-control:not(:disabled):focus-visible .run-stop-icon {
+  opacity: 1;
+  transform: scale(1);
+}
+.message-run-control:not(:disabled):focus-visible { color: var(--danger-text, var(--text-primary)); }
+@keyframes run-spin { to { transform: rotate(360deg); } }
 .message[data-continuation="true"] .message-body {
   display: grid;
   grid-template-columns: minmax(0, 1fr) auto;
@@ -391,7 +416,7 @@ html[data-resizing="true"] iframe { pointer-events: none; }
   min-height: 0;
 }
 .board-detail { border-inline-start: 1px solid var(--border-subtle); }
-.board-toolbar, .board-controls, .board-chips, .board-active {
+.board-toolbar, .board-controls, .board-chips {
   display: flex;
   align-items: center;
   flex-wrap: wrap;
@@ -461,11 +486,6 @@ html[data-resizing="true"] iframe { pointer-events: none; }
 .board-thread-meta { display: flex; color: var(--muted-foreground); font-size: .75rem; font-weight: 400; white-space: pre; }
 .thread-participants { min-width: 0; overflow: hidden; text-overflow: ellipsis; }
 .thread-running { color: var(--accent-text); }
-.board-active {
-  padding: var(--space-2) var(--space-4);
-  border-bottom: 1px solid var(--border-subtle);
-  background: var(--surface-card);
-}
 .mention-picker {
   position: absolute;
   inset-inline: var(--space-2);
@@ -531,6 +551,15 @@ html[data-resizing="true"] iframe { pointer-events: none; }
   .message:is(:hover, :focus-within) .message-time-gutter { opacity: 1; }
   .message:is(:hover, :focus-within) .message-transcript,
   .agent-row:is(:hover, :focus-within) .edit-agent { color: var(--text-primary); }
+  .message-run-control:not(:disabled):hover .run-spinner-icon {
+    opacity: 0;
+    transform: scale(.75);
+  }
+  .message-run-control:not(:disabled):hover .run-stop-icon {
+    opacity: 1;
+    transform: scale(1);
+  }
+  .message-run-control:not(:disabled):hover { color: var(--danger-text, var(--text-primary)); }
 }
 @media (width >= 768px) and (not (pointer: coarse)) {
   :is(.workspace-bar, .navigation-heading, .agent-row, .board-toolbar, .composer-actions, .surface-heading) [data-slot="button"]:has(> svg:only-child) {
@@ -540,10 +569,11 @@ html[data-resizing="true"] iframe { pointer-events: none; }
     min-height: 2rem;
   }
   .board-toolbar :is([data-slot="segmented-control-item"], [data-slot="select-trigger"]) { min-height: 1.875rem; }
-  .message .message-transcript { width: 1.5rem; height: 1.5rem; min-width: 1.5rem; min-height: 1.5rem; }
+  .message :is(.message-transcript, .message-run-control) { width: 1.5rem; height: 1.5rem; min-width: 1.5rem; min-height: 1.5rem; }
 }
 @media (prefers-reduced-motion: reduce) {
   [data-slot="dialog-content"].transcript-drawer { transition: none; }
+  .message-run-control .run-spinner-icon { animation: none; }
 }
 
 .notifications-trigger { position: relative; margin-inline-start: auto; }
