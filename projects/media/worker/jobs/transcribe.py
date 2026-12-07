@@ -230,6 +230,78 @@ def _strip_json_fences(text: str) -> str:
     return cleaned.strip()
 
 
+GEMINI_STT_OPENROUTER_SCHEMA = {
+    "type": "json_schema",
+    "json_schema": {
+        "name": "transcript_result",
+        "strict": True,
+        "schema": {
+            "type": "object",
+            "properties": {
+                "language": {"type": "string"},
+                "utterances": {
+                    "type": "array",
+                    "items": {
+                        "type": "object",
+                        "properties": {
+                            "start_ms": {"type": "integer"},
+                            "end_ms": {"type": "integer"},
+                            "speaker": {"type": "string"},
+                            "is_background": {"type": "boolean"},
+                            "text": {"type": "string"},
+                        },
+                        "required": ["start_ms", "end_ms", "speaker", "is_background", "text"],
+                        "additionalProperties": False,
+                    },
+                },
+            },
+            "required": ["language", "utterances"],
+            "additionalProperties": False,
+        },
+    },
+}
+GEMINI_STT_GOOGLE_SCHEMA = {
+    "type": "OBJECT",
+    "properties": {
+        "language": {"type": "STRING"},
+        "utterances": {
+            "type": "ARRAY",
+            "items": {
+                "type": "OBJECT",
+                "properties": {
+                    "start_ms": {"type": "INTEGER"},
+                    "end_ms": {"type": "INTEGER"},
+                    "speaker": {"type": "STRING"},
+                    "is_background": {"type": "BOOLEAN"},
+                    "text": {"type": "STRING"},
+                },
+                "required": ["start_ms", "end_ms", "speaker", "is_background", "text"],
+            },
+        },
+    },
+    "required": ["language", "utterances"],
+}
+
+
+def _decode_stt_json(text: str) -> dict:
+    cleaned = _strip_json_fences(text)
+    if not cleaned:
+        raise ValueError("STT model returned empty content")
+    try:
+        parsed = json.loads(cleaned)
+    except json.JSONDecodeError:
+        first_brace = cleaned.find("{")
+        last_brace = cleaned.rfind("}")
+        if first_brace == -1 or last_brace <= first_brace:
+            raise
+        parsed = json.loads(cleaned[first_brace : last_brace + 1])
+    if isinstance(parsed, list):
+        return {"language": "en", "utterances": parsed}
+    if not isinstance(parsed, dict):
+        raise ValueError("STT model returned non-object JSON")
+    return parsed
+
+
 def _is_host(url: str, domain: str) -> bool:
     try:
         host = httpx.URL(url).host or ""
@@ -334,7 +406,10 @@ class GeminiTranscriber:
                             ]
                         }
                     ],
-                    "generationConfig": {"responseMimeType": "application/json"},
+                    "generationConfig": {
+                        "responseMimeType": "application/json",
+                        "responseSchema": GEMINI_STT_GOOGLE_SCHEMA,
+                    },
                 },
             )
             response.raise_for_status()
@@ -351,7 +426,7 @@ class GeminiTranscriber:
                 json={
                     "model": self.model,
                     "reasoning": {"effort": "none"},
-                    "response_format": {"type": "json_object"},
+                    "response_format": GEMINI_STT_OPENROUTER_SCHEMA,
                     "messages": [
                         {
                             "role": "user",
@@ -372,10 +447,9 @@ class GeminiTranscriber:
                 text = payload["choices"][0]["message"]["content"]
             except (KeyError, IndexError, TypeError) as exc:
                 raise ValueError("OpenRouter STT returned malformed response") from exc
-        parsed = json.loads(_strip_json_fences(text))
-        if not isinstance(parsed, dict):
-            raise ValueError("STT model returned non-object JSON")
-        return parsed
+            if not isinstance(text, str):
+                raise ValueError("OpenRouter STT returned empty content")
+        return _decode_stt_json(text)
 
     def transcribe(self, store: BlobStore, audio_key: str, scratch: Path) -> list[dict]:
         audio_path = self._download_audio(store, audio_key, scratch)

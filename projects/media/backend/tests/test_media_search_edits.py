@@ -799,3 +799,17 @@ def test_edit_captions_rebases_two_clips_and_caches_translation(setup):
     assert translated.status_code == 200, translated.text
     assert "es:first words" in translated.json()["content"]
     assert fake.calls == 1
+
+
+def test_dedupe_adjacent_moments_collapses_overlapping_same_source_only():
+    from media.router import _dedupe_adjacent_moments
+
+    rows = [
+        {"id": "1", "asset_id": ASSET_A, "source_kind": "transcript", "start_ms": 10_000, "end_ms": 35_000, "score": 0.95},
+        {"id": "2", "asset_id": ASSET_A, "source_kind": "transcript", "start_ms": 30_000, "end_ms": 55_000, "score": 0.90},
+        {"id": "3", "asset_id": ASSET_A, "source_kind": "visual", "start_ms": 15_000, "end_ms": 20_000, "score": 0.88},
+        {"id": "4", "asset_id": ASSET_A, "source_kind": "transcript", "start_ms": 60_000, "end_ms": 85_000, "score": 0.85},
+        {"id": "5", "asset_id": ASSET_B, "source_kind": "transcript", "start_ms": 10_000, "end_ms": 35_000, "score": 0.80},
+    ]
+    deduped = _dedupe_adjacent_moments(rows)
+    assert [row["id"] for row in deduped] == ["1", "3", "4", "5"]
