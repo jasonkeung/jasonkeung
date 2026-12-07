@@ -1,3 +1,5 @@
+import { z } from 'zod';
+
 type Ownership = { ownerId: string; workspaceId: string };
 
 type ActorIdentity = {
@@ -6,6 +8,7 @@ type ActorIdentity = {
   actorName: string;
   role: 'owner' | 'member';
   allowedChannelIds?: string[];
+  viaAgentToken?: boolean;
 };
 
 export type AuthPrincipal = Ownership & ActorIdentity;
@@ -16,6 +19,7 @@ export type Data = Record<string, unknown>;
 export interface Channel extends Ownership {
   id: string;
   slug: string;
+  personalOnly?: boolean;
   name: string;
   description: string;
   createdAt: string;
@@ -64,7 +68,7 @@ export interface Notification {
   channelId: string;
   threadId?: string;
   messageId?: string;
-  kind: 'thread_root' | 'thread_reply' | 'mention' | 'widget_event' | 'run_completed' | 'run_failed';
+  kind: 'thread_root' | 'thread_reply' | 'mention' | 'widget_event' | 'run_completed' | 'run_failed' | 'reminder';
   title: string;
   body: string;
   readAt?: string;
@@ -181,7 +185,7 @@ export type ChannelAccess = {
 };
 
 export type BoardEventType = 'thread.updated' | 'message.created' | 'message.updated' |
-  'run.updated' | 'channel.updated' | 'agent.updated' | 'notification.created' | 'notification.updated' | 'surface.updated';
+  'run.updated' | 'channel.updated' | 'agent.updated' | 'notification.created' | 'notification.updated' | 'surface.updated' | 'commitment.updated' | 'brain.updated';
 
 export interface BoardEvent extends Ownership {
   id: string;
@@ -269,6 +273,7 @@ export type RunControl =
   | { kind: 'confirmed' | 'unconfirmed'; token: string };
 
 export interface Run extends Ownership {
+  purpose?: RunPurpose;
   id: string;
   channelId: string;
   threadId?: string;
@@ -359,3 +364,104 @@ export type VoiceConfig = { enabled: boolean; provider: 'gemini_live'; model: st
 export type CallMeta = Pick<VoiceCall, 'status' | 'transcript' | 'startedAt' | 'endedAt'> & {
   agentName: string;
 };
+
+export const audienceSchema = z.enum(['owner_only', 'shared_safe']);
+export type Audience = z.infer<typeof audienceSchema>;
+
+export const runPurposeSchema = z.enum(['interactive', 'watch', 'worker', 'worker_return']);
+export type RunPurpose = z.infer<typeof runPurposeSchema>;
+export const isBackgroundRun = (run: Run) => run.purpose === 'watch' || run.purpose === 'worker';
+
+const idSchema = z.string().min(1).max(200);
+const dateSchema = z.iso.datetime({ offset: true });
+const descriptionSchema = z.string().trim().min(1).max(2000);
+const instructionsSchema = z.string().trim().min(1).max(16_000);
+const ownerFields = { workspaceId: idSchema, ownerId: idSchema };
+const timestamps = { createdAt: dateSchema, updatedAt: dateSchema };
+
+const reminderSchedule = { kind: z.literal('reminder'), intervalSeconds: z.undefined().optional() };
+const watchSchedule = { kind: z.literal('watch'), intervalSeconds: z.number().int().min(60).max(2_147_483_647) };
+export const scheduleSchema = z.discriminatedUnion('kind', [
+  z.strictObject(reminderSchedule), z.strictObject(watchSchedule),
+]);
+export type Schedule = z.infer<typeof scheduleSchema>;
+
+export const verificationFailureSchema = z.discriminatedUnion('kind', [
+  z.strictObject({ kind: z.literal('lookup_failed'), detail: descriptionSchema }),
+  z.strictObject({ kind: z.literal('uncertain_side_effect'), detail: descriptionSchema }),
+]);
+export type VerificationFailure = z.infer<typeof verificationFailureSchema>;
+
+const noChange = z.strictObject({ kind: z.literal('no_change') });
+const needsInput = z.strictObject({ kind: z.literal('needs_input'), question: descriptionSchema });
+const verification = z.strictObject({ kind: z.literal('could_not_verify'), failure: verificationFailureSchema });
+export const watchOutcomeSchema = z.discriminatedUnion('kind', [
+  noChange, needsInput, verification,
+  z.strictObject({ kind: z.literal('alert'), summary: descriptionSchema }),
+  z.strictObject({ kind: z.literal('done'), summary: descriptionSchema }),
+]);
+export type WatchOutcome = z.infer<typeof watchOutcomeSchema>;
+export const workerOutcomeSchema = z.discriminatedUnion('kind', [
+  noChange, needsInput, verification, z.strictObject({ kind: z.literal('result'), summary: descriptionSchema }),
+]);
+export type WorkerOutcome = z.infer<typeof workerOutcomeSchema>;
+
+export const commitmentStatusSchema = z.enum(['active', 'paused', 'waiting_on_human', 'done', 'cancelled']);
+const commitmentFields = {
+  ...ownerFields, ...timestamps, id: idSchema, threadId: idSchema, targetId: idSchema, audience: audienceSchema,
+  title: z.string().trim().min(1).max(200), instructions: instructionsSchema, status: commitmentStatusSchema,
+  nextDueAt: dateSchema.optional(), lastCheckedAt: dateSchema.optional(), lastOutcome: watchOutcomeSchema.optional(),
+  lookupFailures: z.number().int().nonnegative(), requestKey: idSchema,
+};
+export const commitmentSchema = z.discriminatedUnion('kind', [
+  z.strictObject({ ...commitmentFields, ...reminderSchedule }),
+  z.strictObject({ ...commitmentFields, ...watchSchedule }),
+]).refine(commitment => commitment.status !== 'active' || commitment.nextDueAt !== undefined);
+export type Commitment = z.infer<typeof commitmentSchema>;
+
+export const commitmentOccurrenceSchema = z.strictObject({
+  id: idSchema, commitmentId: idSchema, scheduledFor: dateSchema, requestKey: idSchema.optional(),
+  state: z.enum(['queued', 'running', 'settled', 'suppressed']), watchRunId: idSchema.optional(), messageId: idSchema.optional(),
+  outcome: watchOutcomeSchema.optional(), createdAt: dateSchema, settledAt: dateSchema.optional(),
+});
+export type CommitmentOccurrence = z.infer<typeof commitmentOccurrenceSchema>;
+
+const commitmentInputFields = {
+  title: commitmentFields.title, instructions: instructionsSchema, audience: audienceSchema,
+  threadId: idSchema.optional(), targetId: idSchema.optional(), requestKey: idSchema, nextDueAt: dateSchema,
+};
+export const reminderInputSchema = z.strictObject({ ...commitmentInputFields, ...reminderSchedule });
+export const watchInputSchema = z.strictObject({ ...commitmentInputFields, ...watchSchedule });
+export const commitmentInputSchema = z.discriminatedUnion('kind', [reminderInputSchema, watchInputSchema]);
+export type CommitmentInput = z.infer<typeof commitmentInputSchema>;
+export const commitmentFiltersSchema = z.strictObject({
+  threadId: idSchema.optional(), status: commitmentStatusSchema.optional(),
+});
+export const commitmentActionSchema = z.strictObject({
+  action: z.enum(['check_now', 'pause', 'resume', 'complete', 'cancel']), requestKey: idSchema.optional(),
+});
+export type CommitmentView = Commitment & { channelId: string; channelName: string; threadTitle: string };
+
+export const brainSlugSchema = z.enum(['MEMORY.md', 'USER.md', 'WORKERS.md']);
+export type BrainSlug = z.infer<typeof brainSlugSchema>;
+export const brainUpdateSchema = z.strictObject({
+  content: z.string().max(64_000), audience: audienceSchema, expectedVersion: z.number().int().positive(),
+});
+export const brainDocSchema = z.strictObject({
+  ...ownerFields, slug: brainSlugSchema, content: brainUpdateSchema.shape.content, audience: audienceSchema,
+  version: brainUpdateSchema.shape.expectedVersion, updatedBy: idSchema, updatedAt: dateSchema,
+});
+export type BrainDoc = z.infer<typeof brainDocSchema>;
+
+export const workerRecipeSchema = z.enum(['research', 'browse', 'code', 'draft']);
+export type WorkerRecipe = z.infer<typeof workerRecipeSchema>;
+export const delegationSchema = z.strictObject({
+  recipe: workerRecipeSchema, brief: instructionsSchema, requestKey: idSchema.optional(),
+});
+export const workerInputSchema = delegationSchema.extend({ parentRunId: idSchema });
+export const workerTaskSchema = z.strictObject({
+  ...ownerFields, id: idSchema, threadId: idSchema, parentRunId: idSchema, workerRunId: idSchema, wakeRunId: idSchema.optional(),
+  recipe: workerRecipeSchema, brief: instructionsSchema, requestKey: idSchema, outcome: workerOutcomeSchema.optional(),
+  createdAt: dateSchema, returnedAt: dateSchema.optional(),
+});
+export type WorkerTask = z.infer<typeof workerTaskSchema>;

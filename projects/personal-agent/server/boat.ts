@@ -57,7 +57,8 @@ interface FakePrompt {
 export class FakeHarnessAdapter implements HarnessAdapter {
   private prompts = new Map<string, FakePrompt>();
 
-  constructor(private readonly delay = 350, private readonly clock = Date.now) {}
+  constructor(private readonly delay = 350, private readonly clock = Date.now,
+    private readonly respond?: (prompt: string) => HarnessStatus | undefined) {}
 
   restore(run: Run, events: RunEvent[]) {
     if (!run.remoteRun || this.prompts.has(run.remoteRun.promptId)) return;
@@ -110,10 +111,19 @@ export class FakeHarnessAdapter implements HarnessAdapter {
     const prompt = this.get(remoteRun);
     if (prompt.cancelled) return { state: 'cancelled' };
     if (this.clock() - prompt.startedAt < this.delay) return { state: 'running' };
+    const scripted = this.respond?.(prompt.input);
+    if (scripted) return scripted;
+    if (/^\{"purpose":"worker_return",/m.test(prompt.input)) {
+      return { state: 'completed', output: 'The internal worker finished its check.' };
+    }
+    if (/^\{"purpose":"(?:watch|worker)",/m.test(prompt.input)) {
+      return { state: 'completed', output: '```pa-outcome\n{"kind":"no_change"}\n```' };
+    }
+    const input = prompt.input.split('\n\nControl-Plane Brief\n')[0];
     const steering = prompt.steering.length ? `\n\n**Steering received**\n${prompt.steering.join('\n')}` : '';
     return {
       state: 'completed',
-      output: `**Local run complete**\n\n${prompt.input}${steering}`,
+      output: `**Local run complete**\n\n${input}${steering}`,
       uiBlocks: [{
         type: 'checklist', title: 'Run summary',
         items: [{ label: 'Prompt received', done: true }, { label: 'Local harness finished', done: true }],

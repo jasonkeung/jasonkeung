@@ -133,7 +133,12 @@ export class NotificationService {
         } else if (id) throw new HttpError(404, 'Notification not found.');
       }
       for (const item of unread) await writer.save('notifications', { ...item, readAt: timestamp });
-      if (unread.length) writer.emit({ workspaceId: scope.workspaceId, ownerId: scope.ownerId, type: 'notification.updated', entityId: id ?? 'all' });
+      if (unread.length) {
+        writer.emit({
+          workspaceId: scope.workspaceId, ownerId: scope.ownerId, type: 'notification.updated',
+          entityId: id ?? 'all', ...(id ? { channelId: unread[0].channelId } : {}),
+        });
+      }
       return { count: unread.length };
     });
   }
@@ -188,5 +193,20 @@ export class NotificationService {
         }
       }
     }));
+  }
+}
+
+export async function notifyReminder(writer: StoreWriter, thread: Thread, message: Message, ownerId: string,
+  title: string, kind: 'reminder' | 'thread_reply') {
+  const participants = await writer.find('threadPrefs', { threadId: thread.id, participating: true });
+  const recipients = new Set([ownerId, ...participants.map(participant => participant.userId)]);
+  const users = await writer.find('workspaceUsers', { workspaceId: thread.workspaceId, id: [...recipients], revokedAt: null });
+  for (const { id: userId } of users) {
+    if (!await channelMembership(writer, { workspaceId: thread.workspaceId, ownerId: userId }, thread.channelId) ||
+        !acceptsNotification(await effectiveMute(writer, thread.channelId, userId, thread.id), false)) continue;
+    await saveNotification(writer, {
+      workspaceId: thread.workspaceId, userId, channelId: thread.channelId, threadId: thread.id, messageId: message.id,
+      kind, title, body: snippet(message.content),
+    });
   }
 }

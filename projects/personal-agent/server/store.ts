@@ -5,7 +5,7 @@ import { isDeepStrictEqual } from 'node:util';
 import pg, { type PoolClient } from 'pg';
 import { migrate } from './migrate.mjs';
 import { BoardEventBus, type BoardChange } from './board-events.js';
-import { isActive, widgetBlockId, type ChannelSurface, type VoiceCall, type AgentToken, type AuthPrincipal, type ChannelAgentPolicy, type ChannelInvite, type ChannelMember, type InboxItem, type WorkspaceUser, type Notification, type PushSubscriptionRecord, type UiBlock, type WidgetStateSnapshot, type Agent, type Channel, type ChannelPrefs, type Data, type Message, type Run, type RunEvent, type Scope, type Thread, type ThreadAgentSession, type ThreadPrefs } from '../shared/domain.js';
+import { isActive, isBackgroundRun, type BrainDoc, type Commitment, type CommitmentOccurrence, type WorkerTask, widgetBlockId, type ChannelSurface, type VoiceCall, type AgentToken, type AuthPrincipal, type ChannelAgentPolicy, type ChannelInvite, type ChannelMember, type InboxItem, type WorkspaceUser, type Notification, type PushSubscriptionRecord, type UiBlock, type WidgetStateSnapshot, type Agent, type Channel, type ChannelPrefs, type Data, type Message, type Run, type RunEvent, type Scope, type Thread, type ThreadAgentSession, type ThreadPrefs } from '../shared/domain.js';
 export type { Agent, Channel, Message, Run, RunEvent } from '../shared/domain.js';
 
 export interface State {
@@ -28,6 +28,10 @@ export interface State {
   channelAgents: ChannelAgentPolicy[];
   surfaces: ChannelSurface[];
   voiceCalls: VoiceCall[];
+  commitments: Commitment[];
+  commitmentOccurrences: CommitmentOccurrence[];
+  brainDocs: BrainDoc[];
+  workerTasks: WorkerTask[];
 }
 
 export interface Store {
@@ -49,7 +53,7 @@ export const scopeOf = ({ ownerId, workspaceId }: Scope): Scope => ({ ownerId, w
 export const owns = (scope: Scope, item: Scope) =>
   item.ownerId === scope.ownerId && item.workspaceId === scope.workspaceId;
 
-export type StoredAgent = Agent & { seedOverrides?: { name?: true; description?: true; enabled?: boolean } };
+export type StoredAgent = Agent & { seedOverrides?: { name?: true; description?: true; enabled?: boolean; harness?: true } };
 type Harness = Run['adapter'];
 type SandboxIds = Record<string, string | undefined>;
 
@@ -127,18 +131,19 @@ function seed(harness: Harness, sandboxIds: SandboxIds, env: NodeJS.ProcessEnv):
       { id: 'inbox', slug: 'inbox', name: 'Inbox', description: 'A place to start anything.' },
       { id: 'research', slug: 'research', name: 'Research', description: 'Collect questions, sources, and findings.' },
     ].map(channel => ({
-      ...localOwner, ...timestamps, ...channel,
+      ...localOwner, ...timestamps, ...channel, personalOnly: false,
     })),
     targets: [
       {
         ...timestamps, id: 'fake-local', name: 'Local Agent', description: 'Deterministic local harness',
         harness: 'fake', adapter: 'fake', workspaceId: localOwner.workspaceId, maxDepth: 2, enabled: harness === 'fake', config: {},
       },
-      defaultAgent('main-personal-agent', 'Main', 'Primary workspace agent', env.BOAT_PERSONAL_HARNESS),
+      defaultAgent('main-personal-agent', 'Main', 'Primary workspace agent', env.BOAT_PERSONAL_HARNESS ?? (harness === 'boat' ? 'pi' : undefined)),
       defaultAgent('main-dev', 'Main Dev', 'Additional workspace agent', env.BOAT_DEV_HARNESS),
     ],
     messages: [], runs: [], events: [], threads: [], sessions: [], notifications: [], pushSubscriptions: [], channelPrefs: [], threadPrefs: [],
     workspaceUsers: [defaultUser(createdAt)], channelMembers: [], channelInvites: [], agentTokens: [], inbox: [], channelAgents: [], surfaces: [], voiceCalls: [],
+    commitments: [], commitmentOccurrences: [], brainDocs: [], workerTasks: [],
   };
 }
 
@@ -241,6 +246,11 @@ function seedDefaults(state: Pick<State, 'channels' | 'targets'>, harness: Harne
     if (!agent.seedOverrides?.description && agent.description === legacyDescriptions[agent.id]) {
       next.description = configured.description;
     }
+    if (harness === 'boat' && agent.id === 'main-personal-agent' && !agent.seedOverrides?.harness &&
+        (env.BOAT_PERSONAL_HARNESS !== undefined || agent.adapter !== 'boat')) next.harness = configured.harness;
+    if (harness === 'boat' && agent.id === 'main-dev' && !agent.seedOverrides?.harness && env.BOAT_DEV_HARNESS !== undefined) {
+      next.harness = configured.harness;
+    }
     if (configured.sandboxId) next.sandboxId = configured.sandboxId;
     next.enabled = agent.id === 'fake-local' && harness === 'boat'
       ? false
@@ -286,6 +296,12 @@ export class FileStore implements Store {
     state.sessions ??= [];
     state.surfaces ??= [];
     state.voiceCalls ??= [];
+    state.commitments ??= [];
+    state.commitmentOccurrences ??= [];
+    state.brainDocs ??= [];
+    state.workerTasks ??= [];
+    for (const channel of state.channels) channel.personalOnly ??= false;
+    for (const run of state.runs) run.purpose ??= 'interactive';
     state.notifications ??= [];
     state.pushSubscriptions ??= [];
     state.channelPrefs ??= [];
@@ -305,8 +321,10 @@ export class FileStore implements Store {
     const operation = this.pending.then(async () => {
       const next = structuredClone(this.state);
       const result = await change(next);
-      await this.persist(next);
-      this.state = next;
+      if (!isDeepStrictEqual(next, this.state)) {
+        await this.persist(next);
+        this.state = next;
+      }
       return result;
     });
     this.pending = operation.catch(() => {});
@@ -337,7 +355,7 @@ export class FileStore implements Store {
 
 const tables = {
   channels: { name: 'channels', keys: ['id'], order: 'created_at, id',
-    columns: 'id workspace_id owner_id slug name description created_at updated_at' },
+    columns: 'id workspace_id owner_id slug name description created_at updated_at personal_only' },
   targets: { name: 'targets', keys: ['id'], order: 'created_at, id',
     columns: 'id workspace_id name description adapter harness sandbox_id credential_profile max_depth enabled config created_at updated_at seed_overrides handle actor_kind owner_user_id invoke_policy' },
   threads: { name: 'threads', keys: ['id'], order: 'created_at, id',
@@ -345,7 +363,7 @@ const tables = {
   sessions: { name: 'thread_agent_sessions', keys: ['id'], order: 'generation',
     columns: 'id workspace_id thread_id target_id harness generation sandbox_id conversation_id covered_through_at covered_through_msg_id state created_at retired_at' },
   runs: { name: 'runs', keys: ['id'], order: 'created_at, id',
-    columns: 'id workspace_id owner_id channel_id parent_run_id depth idempotency_key new_conversation correlation_token target_id adapter harness status input output error remote_run remote_cursor dispatch_owner dispatch_lease_expires_at created_at updated_at completed_at thread_id trigger_message_id session_id input_through_at input_through_msg_id dispatch_packet control' },
+    columns: 'id workspace_id owner_id channel_id parent_run_id depth idempotency_key new_conversation correlation_token target_id adapter harness status input output error remote_run remote_cursor dispatch_owner dispatch_lease_expires_at created_at updated_at completed_at thread_id trigger_message_id session_id input_through_at input_through_msg_id dispatch_packet control purpose' },
   messages: { name: 'messages', keys: ['id'], order: 'created_at, id',
     columns: 'id channel_id run_id author_type author_name content ui_blocks created_at thread_id parent_message_id kind actor_type actor_id owner_user_id producing_session_id mentions dispatched_agents widget_meta call_meta' },
   events: { name: 'run_events', keys: ['id'], order: 'run_id, seq',
@@ -372,6 +390,14 @@ const tables = {
     columns: 'id workspace_id channel_id kind title state version created_by updated_by created_at updated_at' },
   voiceCalls: { name: 'voice_calls', keys: ['id'], order: 'started_at DESC, id',
     columns: 'id workspace_id channel_id thread_id message_id target_id started_by provider model status transcript started_at ended_at' },
+  commitments: { name: 'commitments', keys: ['id'], order: 'updated_at, id',
+    columns: 'id workspace_id owner_id thread_id target_id audience kind title instructions interval_seconds status next_due_at last_checked_at last_outcome lookup_failures request_key created_at updated_at' },
+  commitmentOccurrences: { name: 'commitment_occurrences', keys: ['id'], order: 'scheduled_for, id',
+    columns: 'id commitment_id scheduled_for request_key state watch_run_id message_id outcome created_at settled_at' },
+  brainDocs: { name: 'brain_docs', keys: ['workspace_id', 'owner_id', 'slug'], order: 'slug',
+    columns: 'workspace_id owner_id slug content version audience updated_by updated_at' },
+  workerTasks: { name: 'worker_tasks', keys: ['id'], order: 'created_at, id',
+    columns: 'id workspace_id owner_id thread_id parent_run_id worker_run_id wake_run_id request_key recipe brief outcome created_at returned_at' },
   channelAgents: { name: 'channel_agents', keys: ['channel_id', 'target_id'], order: 'channel_id, target_id',
     columns: 'channel_id target_id invoke_policy updated_by updated_at' },
 } satisfies Record<keyof State, { name: string; keys: string[]; order: string; columns: string }>;
@@ -417,6 +443,7 @@ export interface StoreWriter extends StoreReader {
   removeSurface(id: string): Promise<void>;
   removePushSubscription(id: string): Promise<void>;
   lockKey(key: string[]): Promise<void>;
+  lockDueCommitments(input: { now: string; limit: number }): Promise<Commitment[]>;
   appendEvents(events: RunEvent[]): Promise<void>;
   messageTime(thread: Thread): Promise<string>;
   emit(change: BoardChange): void;
@@ -458,7 +485,7 @@ function summarizeFileThread(thread: Thread, messages: Message[], runs: Run[], p
   return {
     rootSnippet: messages.find(message => message.id === thread.rootMessageId)?.content.slice(0, 180) ?? '',
     replyCount: messages.filter(message => message.id !== thread.rootMessageId).length,
-    activeRunCount: runs.filter(isActive).length,
+    activeRunCount: runs.filter(run => isActive(run) && !isBackgroundRun(run)).length,
     participantIds: [...new Set(messages.flatMap(message => [message.actorId, ...message.mentions])
       .filter(id => id !== undefined))].sort(),
     muteLevel: prefs?.muteLevel,
@@ -549,19 +576,49 @@ function fileAccess(state: State, changes: BoardChange[]): StoreWriter {
     async legacyConversation(run, sandboxId) {
       const [previous] = await find('runs', {
         ...scopeOf(run), channelId: run.channelId, targetId: run.targetId, adapter: run.adapter, harness: run.harness,
-        status: 'completed', triggerMessageId: null, sessionId: null,
+        status: 'completed', purpose: 'interactive', triggerMessageId: null, sessionId: null,
       }, { availableConversationIn: sandboxId, order: ['completedAt', 'updatedAt', 'id'], descending: true, limit: 1 });
       return previous;
     },
     find,
     async one(table, filters, options) { return (await find(table, filters, { ...options, limit: 1 }))[0]; },
     async lockKey() {},
+    async lockDueCommitments({ now: due, limit }) {
+      const open = new Set(state.commitmentOccurrences.filter(row => row.state === 'queued' || row.state === 'running')
+        .map(row => row.commitmentId));
+      return (await find('commitments', { status: 'active' }, { order: ['nextDueAt', 'id'] }))
+        .filter(row => row.nextDueAt && timestampKey(row.nextDueAt) <= timestampKey(due) && !open.has(row.id)).slice(0, limit);
+    },
     async save(table, row) {
+      if ('slug' in row && 'description' in row) row = { ...row, personalOnly: row.personalOnly ?? false };
+      if ('correlationToken' in row) row = { ...row, purpose: row.purpose ?? 'interactive' };
       if ('config' in row) row = { ...row, handle: allocateHandle(row, state.targets) };
       if ('generation' in row && row.conversationId !== undefined && state.sessions.some(other =>
         other.id !== row.id && other.workspaceId === row.workspaceId && other.sandboxId === row.sandboxId &&
         other.conversationId === row.conversationId)) {
         throw new Error('Boat conversation is already owned by another session.');
+      }
+      if (table === 'commitments' && 'requestKey' in row && 'audience' in row) {
+        if (state.commitments.some(other => other.id !== row.id && other.workspaceId === row.workspaceId &&
+            other.ownerId === row.ownerId && other.requestKey === row.requestKey)) {
+          throw new Error('Duplicate commitment requestKey.');
+        }
+      }
+      if (table === 'commitmentOccurrences' && 'commitmentId' in row && 'scheduledFor' in row) {
+        if (state.commitmentOccurrences.some(other => other.id !== row.id && other.commitmentId === row.commitmentId &&
+            (other.scheduledFor === row.scheduledFor ||
+              (row.requestKey !== undefined && other.requestKey === row.requestKey) ||
+              ((row.state === 'queued' || row.state === 'running') && (other.state === 'queued' || other.state === 'running'))))) {
+          throw new Error('Duplicate or overlapping commitment occurrence.');
+        }
+      }
+      if (table === 'workerTasks' && 'parentRunId' in row && 'workerRunId' in row) {
+        if (state.workerTasks.some(other => other.id !== row.id &&
+            ((other.parentRunId === row.parentRunId && other.requestKey === row.requestKey) ||
+              other.workerRunId === row.workerRunId ||
+              (row.wakeRunId !== undefined && other.wakeRunId === row.wakeRunId)))) {
+          throw new Error('Duplicate worker task association.');
+        }
       }
       const rows = rowsOf(state, table);
       const keys = tables[table].keys.map(fieldName);
@@ -617,7 +674,7 @@ function backfillFileThreads(state: State) {
 }
 
 function postgresAccess(client: PoolClient, changes: BoardChange[]): StoreWriter {
-  async function find<K extends Table>(table: K, filters?: Filters<K>, options?: FindOptions<K>): Promise<Row<K>[]> {
+  async function find<K extends Table>(table: K, filters?: Filters<K>, options?: FindOptions<K>, due?: string): Promise<Row<K>[]> {
     const { name, order, columns } = tables[table];
     const args: unknown[] = [];
     const bind = (value: unknown) => `$${args.push(value)}`;
@@ -626,6 +683,9 @@ function postgresAccess(client: PoolClient, changes: BoardChange[]): StoreWriter
       return value === null ? `${column} IS NULL` : Array.isArray(value)
         ? `${column} = ANY(${bind(value)})` : `${column} = ${bind(value)}`;
     });
+    if (due) where.push(`status = 'active' AND next_due_at <= ${bind(due)} AND NOT EXISTS (
+      SELECT 1 FROM commitment_occurrences WHERE commitment_id = commitments.id AND state IN ('queued', 'running')
+    )`);
     if (options?.availableConversationIn) where.push(`remote_run->>'sandboxId' = ${bind(options.availableConversationIn)}
       AND remote_run->>'conversationId' <> '' AND NOT EXISTS (
         SELECT 1 FROM thread_agent_sessions session
@@ -639,14 +699,14 @@ function postgresAccess(client: PoolClient, changes: BoardChange[]): StoreWriter
       if (cursor) where.push(`(created_at, id) ${operator} (${bind(cursor.createdAt)}::timestamptz, ${bind(cursor.id)})`);
     }
     const ordering = (options?.order?.map(columnName) ?? order.split(', '))
-      .map(column => `${name}.${column}${options?.descending ? ' DESC' : ''}`).join(', ');
+      .map(column => `${name}.${column}${options?.descending && !column.endsWith(' DESC') ? ' DESC' : ''}`).join(', ');
     const fields = columns.split(' ').map(column => {
-      const value = column.endsWith('_at')
+      const value = (column.endsWith('_at') || column === 'scheduled_for')
         ? `regexp_replace(to_char(${column} AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"'), '(\\.[0-9]{3})000Z$', '\\1Z')`
         : column;
       return `${value} AS "${fieldName(column)}"`;
     });
-    const lock = options?.lock === 'keyShare' ? ' FOR KEY SHARE' :
+    const lock = due ? ' FOR UPDATE SKIP LOCKED' : options?.lock === 'keyShare' ? ' FOR KEY SHARE' :
       options?.lock === 'noKeyUpdate' ? ' FOR NO KEY UPDATE' : options?.lock ? ' FOR UPDATE' : '';
     const sql = `SELECT ${fields.join(', ')} FROM ${name}
       ${where.length ? 'WHERE ' + where.join(' AND ') : ''}
@@ -665,6 +725,7 @@ function postgresAccess(client: PoolClient, changes: BoardChange[]): StoreWriter
 
   return {
     lockKey,
+    lockDueCommitments: ({ now, limit }) => find('commitments', undefined, { order: ['nextDueAt', 'id'], limit }, now),
     async widgetBlock(threadId, blockId) {
       const { rows } = await client.query<{ block: UiBlock }>(`
         SELECT blocks.block FROM messages
@@ -696,7 +757,7 @@ function postgresAccess(client: PoolClient, changes: BoardChange[]): StoreWriter
         SELECT t.id, coalesce(left(root.content, 180), '') AS "rootSnippet",
           messages."replyCount", messages."participantIds",
           (SELECT count(*)::int FROM runs WHERE thread_id = t.id
-            AND status IN ('queued', 'dispatching', 'running')) AS "activeRunCount",
+            AND purpose IN ('interactive', 'worker_return') AND status IN ('queued', 'dispatching', 'running')) AS "activeRunCount",
           pref.mute_level AS "muteLevel",
           to_char(pref.last_read_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"') AS "lastReadAt"
         FROM threads t
@@ -715,7 +776,7 @@ function postgresAccess(client: PoolClient, changes: BoardChange[]): StoreWriter
     async legacyConversation(run, sandboxId) {
       const [previous] = await find('runs', {
         ...scopeOf(run), channelId: run.channelId, targetId: run.targetId, adapter: run.adapter, harness: run.harness,
-        status: 'completed', triggerMessageId: null, sessionId: null,
+        status: 'completed', purpose: 'interactive', triggerMessageId: null, sessionId: null,
       }, { availableConversationIn: sandboxId, order: ['completedAt', 'updatedAt', 'id'], descending: true, limit: 1 });
       return previous;
     },
@@ -728,7 +789,7 @@ function postgresAccess(client: PoolClient, changes: BoardChange[]): StoreWriter
       }
       const { name, keys, columns } = tables[table];
       const fields = columns.split(' ');
-      const record = Object.fromEntries(fields.map(column => [column, Reflect.get(row, fieldName(column))]));
+      const record = Object.fromEntries(fields.map(column => [column, Reflect.get(row, fieldName(column)) ?? (column === 'personal_only' ? false : column === 'purpose' ? 'interactive' : undefined)]));
       const names = fields.join(', ');
       const updates = fields.filter(column => !keys.includes(column)).map(column => `${column} = EXCLUDED.${column}`).join(', ');
       await client.query(
@@ -757,7 +818,7 @@ function postgresAccess(client: PoolClient, changes: BoardChange[]): StoreWriter
 }
 
 const boardChangeTypes = ['thread.updated', 'message.created', 'message.updated', 'run.updated',
-  'channel.updated', 'agent.updated', 'notification.created', 'notification.updated', 'surface.updated'];
+  'channel.updated', 'agent.updated', 'notification.created', 'notification.updated', 'surface.updated', 'commitment.updated', 'brain.updated'];
 
 function isBoardChange(value: unknown): value is BoardChange {
   return typeof value === 'object' && value !== null &&

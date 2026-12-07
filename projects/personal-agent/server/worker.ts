@@ -1,5 +1,8 @@
-import type { Run } from '../shared/domain.js';
+import type { CommitmentService } from './commitments.js';
+import { isBackgroundRun, type Run } from '../shared/domain.js';
 import type { RunService } from './runs.js';
+
+const isLegacy = (run: Run) => !run.triggerMessageId && !isBackgroundRun(run) && run.purpose !== 'worker_return';
 
 export class Worker {
   private scanning?: Promise<Promise<void>[]>;
@@ -7,7 +10,7 @@ export class Worker {
   private legacy?: Promise<void>;
   private timer?: ReturnType<typeof setInterval>;
 
-  constructor(private readonly runs: RunService, private readonly interval = 100) {}
+  constructor(private readonly runs: RunService, private readonly interval = 100, private readonly commitments?: CommitmentService) {}
 
   async tick() {
     this.scanning ??= this.schedule().finally(() => { this.scanning = undefined; });
@@ -15,8 +18,9 @@ export class Worker {
   }
 
   private async schedule() {
+    await this.commitments?.processDue();
     const active = await this.runs.activeRuns();
-    const legacy = active.filter(run => !run.triggerMessageId);
+    const legacy = active.filter(isLegacy);
     if (legacy.length && !this.legacy) {
       this.legacy = (async () => {
         for (const run of legacy) await this.process(run);
@@ -24,7 +28,7 @@ export class Worker {
     }
     const jobs = this.legacy ? [this.legacy] : [];
     for (const run of active) {
-      if (!run.triggerMessageId) continue;
+      if (isLegacy(run)) continue;
       let job = this.processing.get(run.id);
       if (!job) {
         job = this.process(run).finally(() => { this.processing.delete(run.id); });

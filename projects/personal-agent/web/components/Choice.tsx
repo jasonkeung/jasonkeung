@@ -1,3 +1,4 @@
+import type { Audience } from '../../shared/domain.js';
 import type { ReactNode } from 'react';
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '@jasonkeung/design-system/select';
 
@@ -17,4 +18,15 @@ export function Choice({ label, value, options, onChange, disabled, valueContent
       </SelectContent>
     </Select>
   );
+}
+
+const audienceOptions = [
+  { value: 'owner_only', label: 'Owner only' }, { value: 'shared_safe', label: 'Shared safe' },
+];
+
+export function AudienceChoice({ label, value, onChange, disabled }: {
+  label: string; value: Audience; onChange: (audience: Audience) => void; disabled?: boolean;
+}) {
+  return <Choice label={label} value={value} options={audienceOptions} disabled={disabled}
+    onChange={next => { if (next === 'owner_only' || next === 'shared_safe') onChange(next); }} />;
 }

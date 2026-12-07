@@ -295,7 +295,7 @@ describe('personal agent API and worker', () => {
     }), 201);
     expect(channel).toEqual({
       id: expect.any(String), ownerId: 'local', workspaceId: 'default', slug: 'field-research',
-      name: 'Field Research', description: 'Collect findings.', createdAt: expect.any(String), updatedAt: expect.any(String),
+      name: 'Field Research', description: 'Collect findings.', personalOnly: false, createdAt: expect.any(String), updatedAt: expect.any(String),
     });
     const minimal = await read<Channel>(await request('/api/channels', 'POST', { name: 'Minimal' }), 201);
     expect(minimal).toMatchObject({ slug: 'minimal', description: '' });
@@ -445,7 +445,7 @@ describe('thread Board API', () => {
     read<Message>(await request(`/api/threads/${threadId}/messages`, 'POST', { content, runId }), 201);
 
   it('accepts fenced blocks and reopens threads with append-only widget interactions', async () => {
-    const { worker } = await start();
+    const { worker, store } = await start();
     const post = [
       'Review the plan.', '', '```board-ui',
       JSON.stringify([{ type: 'checklist', title: 'Steps', items: [{ label: 'Inspect', done: false }] },
@@ -480,9 +480,11 @@ describe('thread Board API', () => {
     await worker.tick();
     const [dispatch] = approval.dispatchedAgents;
     const run = await read<Run>(await request(`/api/runs/${dispatch.runId}`));
-    expect(run.dispatchPacket).toContain('[widget_event]');
-    expect(run.dispatchPacket).toContain('Current widget states:');
-    expect(run.dispatchPacket).toContain('board-html');
+    expect(run.dispatchPacket).toBeUndefined();
+    const stored = await store.query(reader => reader.one('runs', { id: run.id }));
+    expect(stored?.dispatchPacket).toContain('[widget_event]');
+    expect(stored?.dispatchPacket).toContain('Current widget states:');
+    expect(stored?.dispatchPacket).toContain('board-html');
     await interact('form', 'submit_form', { values: { priority: 'wrong' } }, 400);
     const form = await interact('form', 'submit_form', { values: { priority: 2 } });
     expect(form.dispatchedAgents).toMatchObject([{ runId: run.id, status: 'steered' }]);

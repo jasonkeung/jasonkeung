@@ -866,7 +866,7 @@ it.skipIf(!databaseUrl)('migrates a populated PG17 board through 008 and seriali
     stores.push(first);
     const second = await PostgresStore.open(isolated.href);
     stores.push(second);
-    expect((await pool.query('SELECT max(version) AS version FROM personal_agent_migrations')).rows[0]).toEqual({ version: 8 });
+    expect((await pool.query('SELECT max(version) AS version FROM personal_agent_migrations')).rows[0]).toEqual({ version: migrations.length });
     const left = new SurfaceService(first);
     const right = new SurfaceService(second);
     const board = await left.create(localOwner, 'inbox', { kind: 'whiteboard', title: 'Planning' });
