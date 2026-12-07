@@ -1,6 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import { mentionHandles, type BoardEvent, type ChannelPrefs, type Message, type MuteLevel, type Scope, type Thread, type ThreadPrefs, type ThreadSummary } from '../shared/domain.js';
-import { channelMembership } from './access.js';
+import { canAccessPersonalChannel, channelMembership, principal } from './access.js';
 import { notifyMessage } from './notifications.js';
 import { HttpError } from './http-error.js';
 import { now, scopeOf, timestampKey, type RowLock, type Store, type StoreReader, type StoreWriter } from './store.js';
@@ -12,6 +12,7 @@ type PrefsPatch = Pick<Partial<ChannelPrefs>, 'muteLevel' | 'lastReadAt'>;
 
 export async function requireChannel(reader: StoreReader, scope: Scope, id: string, lock: RowLock = false) {
   const channel = await reader.one('channels', { workspaceId: scope.workspaceId, id }, { lock });
+  if (channel && !await canAccessPersonalChannel(reader, scope, channel)) throw new HttpError(403, 'This channel is private to its owner.');
   if (!channel || !await channelMembership(reader, scope, id, lock ? 'keyShare' : false)) throw new HttpError(404, 'Channel not found.');
   return channel;
 }
@@ -43,15 +44,15 @@ export function messageFields(): Pick<Message, 'id' | 'mentions' | 'dispatchedAg
 }
 
 export async function appendMessage(writer: StoreWriter, thread: Thread, fields: Omit<Message, 'createdAt' | 'channelId' | 'threadId'>) {
-  const root = fields.id === thread.rootMessageId;
-  const timestamp = root ? thread.lastActivityAt : await writer.messageTime(thread);
+  const root = fields.id === thread.rootMessageId || !thread.rootMessageId;
+  const timestamp = root && thread.rootMessageId ? thread.lastActivityAt : await writer.messageTime(thread);
   const message: Message = {
     ...fields, channelId: thread.channelId, threadId: thread.id,
     parentMessageId: root ? undefined : thread.rootMessageId, createdAt: timestamp,
   };
   await writer.save('messages', message);
   await writer.save('threads', {
-    ...thread, lastActivityAt: timestamp, updatedAt: timestamp, resolvedAt: undefined, resolvedBy: undefined,
+    ...thread, rootMessageId: thread.rootMessageId ?? message.id, lastActivityAt: timestamp, updatedAt: timestamp, resolvedAt: undefined, resolvedBy: undefined,
   });
   const context = { ...scopeOf(thread), channelId: thread.channelId, threadId: thread.id };
   writer.emit({ ...context, type: 'message.created', entityId: message.id });
@@ -61,7 +62,7 @@ export async function appendMessage(writer: StoreWriter, thread: Thread, fields:
   if (handles.size) {
     const users = await writer.find('workspaceUsers', { workspaceId: thread.workspaceId, handle: [...handles], revokedAt: null });
     for (const user of users) {
-      if (await writer.one('channelMembers', { channelId: thread.channelId, userId: user.id })) {
+      if (await channelMembership(writer, { workspaceId: thread.workspaceId, ownerId: user.id }, thread.channelId)) {
         mentionedUsers.push(user.id);
         await markParticipating(writer, thread.id, user.id);
       }
@@ -91,8 +92,19 @@ export class Board {
 
   seesEvent(scope: Scope, event: BoardEvent) {
     if (scope.workspaceId !== event.workspaceId) return false;
-    if ((event.type.startsWith('notification.') || !event.channelId) && scope.ownerId !== event.ownerId) return false;
-    if (!event.channelId) return true;
+    if (event.type === 'brain.updated') {
+      const actor = principal(scope);
+      return actor.actorType === 'human' && actor.role === 'owner' && scope.ownerId === event.ownerId;
+    }
+    if (event.type === 'commitment.updated') return this.store.query(async reader => {
+      const commitment = await reader.one('commitments', { workspaceId: scope.workspaceId, id: event.entityId });
+      if (!commitment || !event.channelId || !await channelMembership(reader, scope, event.channelId)) return false;
+      return commitment.audience === 'shared_safe' || (commitment.ownerId === scope.ownerId && principal(scope).actorType === 'human');
+    });
+    if (event.type.startsWith('notification.')) {
+      return principal(scope).actorType === 'human' && scope.ownerId === event.ownerId;
+    }
+    if (!event.channelId) return scope.ownerId === event.ownerId;
     const channelId = event.channelId;
     return this.store.query(async reader => Boolean(await channelMembership(reader, scope, channelId)));
   }

@@ -1,3 +1,9 @@
+import {
+  brainSlugSchema, brainUpdateSchema, commitmentActionSchema, commitmentFiltersSchema, commitmentInputSchema, watchInputSchema, workerInputSchema,
+} from '../shared/domain.js';
+import { BrainConflict, type BrainService } from './brain.js';
+import type { CommitmentService } from './commitments.js';
+import type { WorkerTaskService } from './workers.js';
 import { randomUUID } from 'node:crypto';
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import { z } from 'zod';
@@ -76,6 +82,33 @@ function boardTools(workspace: Workspace, board: Board, runs: RunService, multip
   ];
 }
 
+function controlPlaneTools({ brain, commitments, workers }: {
+  brain: BrainService; commitments: CommitmentService; workers: WorkerTaskService;
+}) {
+  const createInput = watchInputSchema.extend({
+    kind: z.enum(['reminder', 'watch']), intervalSeconds: watchInputSchema.shape.intervalSeconds.optional(),
+  });
+  return [
+    tool('commitment_list', 'List commitments visible to this actor.', commitmentFiltersSchema,
+      (scope, filters) => commitments.list(scope, filters)),
+    tool('commitment_get', 'Get a commitment visible to this actor.', z.strictObject({ id: identifier }),
+      (scope, { id }) => commitments.get(scope, id)),
+    tool('commitment_create', 'Create a reminder or recurring watch.', createInput,
+      (scope, input) => commitments.create(scope, commitmentInputSchema.parse(input))),
+    tool('commitment_action', 'Check, pause, resume, complete, or cancel an owned commitment.',
+      commitmentActionSchema.extend({ id: identifier }), (scope, { id, ...input }) => commitments.act(scope, id, input)),
+    tool('brain_list', 'List Markdown Brain documents as the workspace owner.', z.strictObject({}), scope => brain.list(scope)),
+    tool('brain_get', 'Read a Markdown Brain document.', z.strictObject({ slug: brainSlugSchema }),
+      (scope, { slug }) => brain.get(scope, slug)),
+    tool('brain_update', 'Update a Markdown Brain document at its current version.', brainUpdateSchema.extend({ slug: brainSlugSchema }),
+      (scope, { slug, ...input }) => brain.update(scope, slug, input)),
+    tool('worker_delegate', 'Delegate a task from an active Main Agent thread run.', workerInputSchema,
+      (scope, input) => workers.delegate(scope, input)),
+    tool('worker_get_status', 'Read the status of an owned worker task.', z.strictObject({ id: identifier }),
+      (scope, { id }) => workers.getTask(scope, id)),
+  ];
+}
+
 const rpcError = (response: ServerResponse, id: string | number | null, code: number, message: string, status = 200) =>
   json(response, { jsonrpc: '2.0', id, error: { code, message } }, status);
 
@@ -87,8 +120,8 @@ function originFor(request: IncomingMessage, configured?: string) {
 }
 
 export function createMcp(auth: AuthProvider, workspace: Workspace, board: Board, runs: RunService, multiplayer: Multiplayer,
-  surfaces: SurfaceService, configuredOrigin?: string) {
-  const tools = boardTools(workspace, board, runs, multiplayer, surfaces);
+  surfaces: SurfaceService, controlPlane: Parameters<typeof controlPlaneTools>[0], configuredOrigin?: string) {
+  const tools = [...boardTools(workspace, board, runs, multiplayer, surfaces), ...controlPlaneTools(controlPlane)];
   const sessions = new Map<string, { binding: string; ownerKey: string; version: string; expires: number }>();
 
   return async (request: IncomingMessage, response: ServerResponse, path: string) => {
@@ -177,6 +210,9 @@ export function createMcp(auth: AuthProvider, workspace: Workspace, board: Board
       return result({ content: [{ type: 'text', text: JSON.stringify(value) }] });
     } catch (error) {
       if (error instanceof z.ZodError) return rpcError(response, id, -32602, error.issues.map(issue => issue.message).join(' '));
+      if (error instanceof BrainConflict) return result({
+        isError: true, content: [{ type: 'text', text: error.message }], structuredContent: { current: error.current },
+      });
       if (error instanceof HttpError) return result({ isError: true, content: [{ type: 'text', text: error.message }] });
       console.error('Personal Agent MCP tool failed', { tool: selected.definition.name, error: error instanceof Error ? error.name : 'Unknown' });
       return rpcError(response, id, -32603, 'Internal server error.');

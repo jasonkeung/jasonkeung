@@ -2,7 +2,13 @@ import { once } from 'node:events';
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import { setTimeout } from 'node:timers/promises';
 import { agentHarnesses, isActive, machineTypes, widgetActions, type AgentUpdate, type Data, type Scope } from '../shared/domain.js';
-import { HttpError, type RunService } from './runs.js';
+import {
+  brainSlugSchema, brainUpdateSchema, commitmentActionSchema, commitmentFiltersSchema, commitmentInputSchema, workerInputSchema,
+} from '../shared/domain.js';
+import type { BrainService } from './brain.js';
+import type { CommitmentService } from './commitments.js';
+import type { WorkerTaskService } from './workers.js';
+import { HttpError, publicRun, type RunService } from './runs.js';
 import { muteLevels, threadStatuses, type Board } from './board.js';
 import type { NotificationService } from './notifications.js';
 import { hostPortInput, type ComputerService } from './computer.js';
@@ -69,7 +75,7 @@ async function streamEvents(
         }
       }
       if (!isActive(snapshot.run)) {
-        response.write(`event: run-end\ndata: ${JSON.stringify(snapshot.run)}\n\n`);
+        response.write(`event: run-end\ndata: ${JSON.stringify(publicRun(snapshot.run))}\n\n`);
         break;
       }
       if (Date.now() - heartbeat >= 15000) {
@@ -139,7 +145,8 @@ function boardStream(request: IncomingMessage, response: ServerResponse, board: 
 }
 
 export function createApi(auth: AuthProvider, workspace: Workspace, runs: RunService, board: Board, notifications: NotificationService,
-  multiplayer: Multiplayer, surfaces: SurfaceService, computer: ComputerService, voice: VoiceService) {
+  multiplayer: Multiplayer, surfaces: SurfaceService, computer: ComputerService, voice: VoiceService,
+  { brain, commitments, workers }: { brain: BrainService; commitments: CommitmentService; workers: WorkerTaskService }) {
   const inviteAttempts = new Map<string, number>();
   let windowStart = Date.now();
   return async (request: IncomingMessage, response: ServerResponse, url: URL) => {
@@ -175,6 +182,32 @@ export function createApi(auth: AuthProvider, workspace: Workspace, runs: RunSer
     const subresource = parts.length === 3 && !!id;
 
     switch (resource) {
+      case 'brain':
+        if (collection && method === 'GET') return json(response, await brain.list(scope));
+        if (item && (method === 'GET' || method === 'PUT')) {
+          const slug = parseInput(brainSlugSchema, id);
+          if (method === 'GET') return json(response, await brain.get(scope, slug));
+          return json(response, await brain.update(scope, slug, parseInput(brainUpdateSchema, await body(request, 448))));
+        }
+        break;
+      case 'commitments':
+        if (collection && method === 'GET') return json(response, await commitments.list(scope, parseInput(commitmentFiltersSchema, {
+          threadId: url.searchParams.get('threadId') ?? undefined, status: url.searchParams.get('status') ?? undefined,
+        })));
+        if (collection && method === 'POST') {
+          return json(response, await commitments.create(scope, parseInput(commitmentInputSchema, await body(request, 128))), 201);
+        }
+        if (item && method === 'GET') return json(response, await commitments.get(scope, id));
+        if (subresource && action === 'actions' && method === 'POST') {
+          return json(response, await commitments.act(scope, id, parseInput(commitmentActionSchema, await body(request))));
+        }
+        break;
+      case 'workers':
+        if (item && id === 'delegate' && method === 'POST') {
+          return json(response, await workers.delegate(scope, parseInput(workerInputSchema, await body(request, 128))), 202);
+        }
+        if (subresource && id === 'tasks' && method === 'GET') return json(response, await workers.getTask(scope, action));
+        break;
       case 'events':
         if (collection && method === 'GET') return boardStream(request, response, board, scope, authenticate);
         break;
@@ -240,6 +273,7 @@ export function createApi(auth: AuthProvider, workspace: Workspace, runs: RunSer
         }
         break;
       case 'channels':
+        if (item && id === 'personal' && method === 'POST') return json(response, await workspace.ensurePersonalChannel(scope));
         if (collection && method === 'GET') return json(response, await workspace.channels(scope));
         if (collection && method === 'POST') {
           const data = await body(request);
@@ -258,7 +292,10 @@ export function createApi(auth: AuthProvider, workspace: Workspace, runs: RunSer
           if (method === 'PATCH') return json(response, await surfaces.update(scope, id, parts[3], parseInput(surfaceUpdate, await body(request, 192))));
           if (method === 'DELETE') return json(response, await surfaces.remove(scope, id, parts[3]));
         }
-        if (subresource && action === 'members' && method === 'GET') return json(response, await multiplayer.access(scope, id));
+        if (subresource && action === 'members') {
+          if (method === 'GET') return json(response, await multiplayer.access(scope, id));
+          if (method === 'POST' || method === 'PUT') await multiplayer.requireShareableChannel(scope, id);
+        }
         if (id && parts[3] && parts.length === 4 && method === 'DELETE') {
           if (action === 'members') return json(response, await multiplayer.removeMember(scope, id, parts[3]));
           if (action === 'invites') return json(response, await multiplayer.revokeInvite(scope, id, parts[3]));
@@ -306,6 +343,7 @@ export function createApi(auth: AuthProvider, workspace: Workspace, runs: RunSer
           response.setHeader('X-Agent-Mode', workspace.mode);
           response.setHeader('X-Workspace-User', scope.ownerId);
           response.setHeader('X-Workspace-Role', principal(scope).role);
+          response.setHeader('X-Workspace-Actor', principal(scope).actorType);
           return json(response, await workspace.agents(scope));
         }
         if (resource === 'targets') break;
@@ -350,33 +388,33 @@ export function createApi(auth: AuthProvider, workspace: Workspace, runs: RunSer
         break;
       case 'runs':
         if (collection && method === 'GET') {
-          return json(response, await runs.list(scope, {
+          return json(response, (await runs.list(scope, {
             channelId: url.searchParams.get('channelId') ?? undefined,
             threadId: url.searchParams.get('threadId') ?? undefined,
             parentRunId: url.searchParams.get('parentRunId') ?? undefined,
             status: url.searchParams.get('status') ?? undefined,
             active: url.searchParams.get('active') === '1',
-          }));
+          })).map(publicRun));
         }
         if (collection && method === 'POST') {
           const data = await body(request);
           if (data.newConversation !== undefined && typeof data.newConversation !== 'boolean') {
             throw new HttpError(400, 'newConversation must be a boolean.');
           }
-          return json(response, await runs.submitRun(scope, {
+          return json(response, publicRun(await runs.submitRun(scope, {
             newConversation: data.newConversation === true ? true : undefined,
             channelId: required(data, 'channelId', 100), input: required(data, 'input'),
             agentId: textField(data, 'agentId', { max: 100 }) ?? textField(data, 'targetId', { max: 100 }),
             parentRunId: textField(data, 'parentRunId', { max: 100 }),
             idempotencyKey: textField(data, 'idempotencyKey', { max: 200 }),
-          }), 202);
+          })), 202);
         }
-        if (item && method === 'GET') return json(response, await runs.get(scope, id));
+        if (item && method === 'GET') return json(response, publicRun(await runs.get(scope, id)));
         if (subresource && method === 'POST' && action === 'steer') {
-          return json(response, await runs.steerRun(scope, id, required(await body(request), 'message')));
+          return json(response, publicRun(await runs.steerRun(scope, id, required(await body(request), 'message'))));
         }
         if (subresource && method === 'POST' && action === 'cancel') {
-          return json(response, await runs.cancelRun(scope, id));
+          return json(response, publicRun(await runs.cancelRun(scope, id)));
         }
         if (subresource && method === 'GET' && action === 'events') {
           const streaming = url.searchParams.get('stream') === '1' || request.headers.accept?.includes('text/event-stream');

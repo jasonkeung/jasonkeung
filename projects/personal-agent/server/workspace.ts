@@ -4,7 +4,7 @@ import { allowedChannels, requireHuman } from './access.js';
 import type { HarnessAdapter } from './boat.js';
 import { HttpError } from './http-error.js';
 import { requireChannel } from './board.js';
-import { agentHandleLock, isSeedAgent, now, ownerMembership, scopeOf, timestampKey, visibleAgent, type Store, type StoreReader, type StoredAgent } from './store.js';
+import { agentHandleLock, isSeedAgent, now, ownerMembership, scopeOf, timestampKey, visibleAgent, type Store, type StoreReader, type StoreWriter, type StoredAgent } from './store.js';
 
 type ChannelFields = Pick<Channel, 'name' | 'description'>;
 
@@ -21,6 +21,23 @@ function publicAgent({ seedOverrides: _seedOverrides, ...agent }: StoredAgent): 
 
 const seedOrder = ['fake-local', 'main-personal-agent', 'main-dev'];
 
+export async function ensurePersonalChannel(writer: StoreWriter, scope: Scope) {
+  requireHuman(scope);
+  const owner = scopeOf(scope);
+  await writer.lockKey(['personal-channel', owner.workspaceId, owner.ownerId]);
+  const existing = await writer.one('channels', { ...owner, personalOnly: true });
+  if (existing) return existing;
+  const timestamp = now();
+  const channel: Channel = {
+    ...owner, id: randomUUID(), slug: 'personal', name: 'Personal', description: '',
+    personalOnly: true, createdAt: timestamp, updatedAt: timestamp,
+  };
+  await writer.save('channels', channel);
+  await writer.save('channelMembers', ownerMembership(channel));
+  writer.emit({ ...owner, type: 'channel.updated', entityId: channel.id, channelId: channel.id });
+  return channel;
+}
+
 export class Workspace {
   private readonly creating = new Set<string>();
 
@@ -34,15 +51,19 @@ export class Workspace {
     return this.store.query(async reader => reader.find('channels', { workspaceId: scope.workspaceId, id: await allowedChannels(reader, scope) }));
   }
 
+  ensurePersonalChannel(scope: Scope) {
+    return this.store.atomic(writer => ensurePersonalChannel(writer, scope));
+  }
+
   createChannel(scope: Scope, slug: string, fields: ChannelFields) {
     requireHuman(scope);
     return this.store.atomic(async writer => {
-      if (await writer.one('channels', { ...scopeOf(scope), slug })) {
+      if (await writer.one('channels', { ...scopeOf(scope), slug, personalOnly: false })) {
         throw new HttpError(409, 'Channel slug already exists.');
       }
       const timestamp = now();
       const channel: Channel = {
-        ...scopeOf(scope), ...fields, id: randomUUID(), slug, createdAt: timestamp, updatedAt: timestamp,
+        ...scopeOf(scope), ...fields, id: randomUUID(), slug, personalOnly: false, createdAt: timestamp, updatedAt: timestamp,
       };
       await writer.save('channels', channel);
       await writer.save('channelMembers', ownerMembership(channel));
@@ -143,6 +164,7 @@ export class Workspace {
       if (isSeedAgent(id)) {
         if (fields.name !== undefined) (agent.seedOverrides ??= {}).name = true;
         if (fields.description !== undefined) (agent.seedOverrides ??= {}).description = true;
+        if (fields.harness !== undefined) (agent.seedOverrides ??= {}).harness = true;
         if (fields.enabled !== undefined) (agent.seedOverrides ??= {}).enabled = fields.enabled;
       }
       const saved = await writer.save('targets', agent);

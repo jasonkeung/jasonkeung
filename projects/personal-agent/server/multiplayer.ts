@@ -1,5 +1,5 @@
 import { randomUUID } from 'node:crypto';
-import type { AgentToken, ChannelAccess, InboxItem, InvokePolicy, Scope } from '../shared/domain.js';
+import type { AgentToken, Channel, ChannelAccess, InboxItem, InvokePolicy, Scope } from '../shared/domain.js';
 import { allowedChannels, principal, requireHuman } from './access.js';
 import { secret, tokenHash } from './auth.js';
 import { requireChannel } from './board.js';
@@ -12,6 +12,8 @@ export const inboxStatuses = ['pending', 'acked', 'all'] as const;
 
 export async function canInvoke(reader: StoreReader, scope: Scope, channelId: string,
   agent: { id: string; invokePolicy?: InvokePolicy; ownerUserId?: string }) {
+  const channel = await reader.one('channels', { id: channelId, workspaceId: scope.workspaceId });
+  if (channel?.personalOnly) return agent.ownerUserId === channel.ownerId && scope.ownerId === channel.ownerId;
   const override = await reader.one('channelAgents', { channelId, targetId: agent.id });
   return (override?.invokePolicy ?? agent.invokePolicy) === 'channel_members' || agent.ownerUserId === scope.ownerId;
 }
@@ -30,14 +32,22 @@ async function ownedAgent(reader: StoreReader, scope: Scope, id: string) {
   return agent;
 }
 
+function requireShareable(channel: Channel) {
+  if (channel.personalOnly) throw new HttpError(403, 'Personal channels cannot be shared.');
+}
+
 export class Multiplayer {
   constructor(private readonly store: Store, private readonly mode: Workspace['mode']) {}
+
+  requireShareableChannel(scope: Scope, channelId: string) {
+    return this.store.query(async reader => requireShareable(await requireChannel(reader, scope, channelId)));
+  }
 
   access(scope: Scope, channelId: string) {
     return this.store.query(async reader => {
       const channel = await requireChannel(reader, scope, channelId);
       const actor = principal(scope);
-      const canManage = actor.actorType === 'human' && (actor.role === 'owner' || channel.ownerId === scope.ownerId);
+      const canManage = !channel.personalOnly && actor.actorType === 'human' && (actor.role === 'owner' || channel.ownerId === scope.ownerId);
       const memberships = await reader.find('channelMembers', { channelId });
       const overrides = await reader.find('channelAgents', { channelId });
       const targets = await reader.find('targets', { workspaceId: scope.workspaceId, actorKind: 'internal_agent' });
@@ -75,7 +85,8 @@ export class Multiplayer {
 
   createInvite(scope: Scope, channelId: string, maxUses: number, expiresInHours?: number) {
     return this.store.atomic(async writer => {
-      await managedChannel(writer, scope, channelId);
+      const channel = await managedChannel(writer, scope, channelId);
+      requireShareable(channel);
       const code = secret('pa_inv_');
       const invite = await writer.save('channelInvites', {
         id: randomUUID(), workspaceId: scope.workspaceId, channelId, codeHash: tokenHash(code), createdBy: scope.ownerId,
@@ -104,6 +115,9 @@ export class Multiplayer {
         throw new HttpError(404, 'This invite is invalid, expired, or used up.');
       }
       const { workspaceId, channelId } = invite;
+      if ((await writer.one('channels', { id: channelId, workspaceId }, { lock: 'keyShare' }))?.personalOnly) {
+        throw new HttpError(403, 'Personal channels cannot be joined.');
+      }
       if (existingScope) {
         const actor = requireHuman(existingScope);
         if (actor.workspaceId !== workspaceId) throw new HttpError(403, 'This invite belongs to a different workspace.');
@@ -159,7 +173,10 @@ export class Multiplayer {
   mintToken(scope: Scope, targetId: string, label: string, allowedChannelIds?: string[]) {
     return this.store.atomic(async writer => {
       await ownedAgent(writer, scope, targetId);
-      for (const channelId of allowedChannelIds ?? []) await requireChannel(writer, scope, channelId, 'keyShare');
+      for (const channelId of allowedChannelIds ?? []) {
+        const channel = await requireChannel(writer, scope, channelId, 'keyShare');
+        if (channel.personalOnly) throw new HttpError(403, 'Agent tokens cannot access Personal channels.');
+      }
       const token = secret('pa_agt_');
       const record: AgentToken = { id: randomUUID(), targetId, ownerUserId: scope.ownerId, workspaceId: scope.workspaceId,
         label, allowedChannelIds, createdAt: now() };

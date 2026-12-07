@@ -50,7 +50,7 @@ export function bearerAuth(token?: string, store?: Store): AuthProvider {
       return {
         workspaceId: record.workspaceId, ownerId: owner.id, actorType: agent.actorKind ?? 'internal_agent',
         actorId: agent.id, actorName: `${agent.name} (via ${owner.name})`, role: owner.role,
-        allowedChannelIds: record.allowedChannelIds,
+        allowedChannelIds: record.allowedChannelIds, viaAgentToken: true,
       } satisfies AuthPrincipal;
     },
   };

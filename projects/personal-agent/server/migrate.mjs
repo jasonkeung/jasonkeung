@@ -1,7 +1,7 @@
 import { readFile } from 'node:fs/promises';
 
 const directory = new URL(import.meta.url.includes('/dist/server/') ? '../../migrations/' : '../migrations/', import.meta.url);
-export const migrations = ['001_initial.sql', '002_new_conversation.sql', '003_agent_seed_overrides.sql', '004_dispatch_lease.sql', '005_threads_actors_sessions.sql', '006_widgets_and_notifications.sql', '007_mcp_inbox_multiplayer.sql', '008_surfaces_and_voice.sql'];
+export const migrations = ['001_initial.sql', '002_new_conversation.sql', '003_agent_seed_overrides.sql', '004_dispatch_lease.sql', '005_threads_actors_sessions.sql', '006_widgets_and_notifications.sql', '007_mcp_inbox_multiplayer.sql', '008_surfaces_and_voice.sql', '009_commitments_brain_workers.sql'];
 
 /** @param {import('pg').Client | import('pg').PoolClient} client */
 export async function migrate(client) {

@@ -1,18 +1,27 @@
-import { useState, type FormEvent } from 'react';
+import { lazy, Suspense, useState, type FormEvent } from 'react';
 import { Button } from '@jasonkeung/design-system/button';
+import { Dialog, DialogTrigger } from '@jasonkeung/design-system/dialog';
 import { Input } from '@jasonkeung/design-system/input';
 import { SegmentedControl, SegmentedControlItem } from '@jasonkeung/design-system/segmented-control';
-import { Box, Cable, ChevronRight, Hash, LogOut, Pencil, Plus } from 'lucide-react';
+import { BookOpen, Box, Cable, CalendarClock, ChevronRight, Hash, Lock, LogOut, Pencil, Plus } from 'lucide-react';
 import type { Agent, AgentCreation, AgentUpdate, Channel } from '../../shared/domain.js';
 import { errorMessage, type Client } from '../api.js';
 import { isTheme, type Theme } from '../theme.js';
 import { AgentForm } from './AgentForm.js';
+
+const CommitmentsDialog = lazy(() => import('./CommitmentsDialog.js'));
+const BrainDialog = lazy(() => import('./BrainDialog.js'));
 
 interface NavigationProps {
   channels: Channel[];
   client: Client;
   ownerId?: string;
   canProvision?: boolean;
+  canEditBrain?: boolean;
+  commitmentRevision: number;
+  brainRevision: number;
+  selectedThread?: string;
+  onJump: (channel: string, thread: string) => void;
   current: string;
   onChannel: (id: string) => void;
   agents: Agent[];
@@ -30,7 +39,11 @@ interface NavigationProps {
 export function Sidebar({
   channels, client, ownerId, canProvision, current, onChannel, agents, boatMode, onCreateAgent, onEditAgent,
   onCreate, onSignOut, theme, onThemeChange, mobile, hidden,
+  canEditBrain, commitmentRevision, brainRevision, selectedThread, onJump,
 }: NavigationProps) {
+  const [commitmentsOpen, setCommitmentsOpen] = useState(false);
+  const [brainOpen, setBrainOpen] = useState(false);
+  const [brainOpened, setBrainOpened] = useState(false);
   const [creating, setCreating] = useState(false);
   const [name, setName] = useState('');
   const [busy, setBusy] = useState(false);
@@ -76,17 +89,45 @@ export function Sidebar({
           </form>
         )}
         <ul>
-          {channels.map(channel => (
-            <li key={channel.id}>
-              <Button type="button" className="navigation-item" variant="ghost" aria-current={current === channel.id ? 'page' : undefined}
-                aria-label={channel.name} aria-description={mobile ? channel.description || undefined : undefined} onClick={() => onChannel(channel.id)}>
-                <Hash aria-hidden="true" />
-                <span>{channel.name}{mobile && channel.description && <small>{channel.description}</small>}</span>
-                {mobile && <ChevronRight className="row-end" aria-hidden="true" />}
-              </Button>
-            </li>
-          ))}
+          {channels.map(channel => {
+            const Icon = channel.personalOnly ? Lock : Hash;
+            const label = channel.personalOnly ? `${channel.name} (Private)` : channel.name;
+            return (
+              <li key={channel.id}>
+                <Button type="button" className="navigation-item" variant="ghost" aria-current={current === channel.id ? 'page' : undefined}
+                  aria-label={label} aria-description={mobile ? channel.description || undefined : undefined} onClick={() => onChannel(channel.id)}>
+                  <Icon aria-hidden="true" />
+                  <span>{channel.name}{channel.personalOnly && <small className="technical">Private</small>}
+                    {mobile && channel.description && <small>{channel.description}</small>}</span>
+                  {mobile && <ChevronRight className="row-end" aria-hidden="true" />}
+                </Button>
+              </li>
+            );
+          })}
         </ul>
+        <div className="grid gap-1">
+          <Dialog open={commitmentsOpen} onOpenChange={setCommitmentsOpen}>
+            <DialogTrigger render={<Button type="button" className="navigation-item" variant="ghost" />}>
+              <CalendarClock aria-hidden="true" /><span>Commitments</span>
+            </DialogTrigger>
+            {commitmentsOpen && <Suspense fallback={null}>
+              <CommitmentsDialog client={client} ownerId={ownerId} channelId={current} selectedThread={selectedThread}
+                revision={commitmentRevision} onJump={(channel, thread) => {
+                  setCommitmentsOpen(false);
+                  onJump(channel, thread);
+                }} />
+            </Suspense>}
+          </Dialog>
+          {canEditBrain && <Dialog open={brainOpen} onOpenChange={open => {
+            if (open) setBrainOpened(true);
+            setBrainOpen(open);
+          }}>
+            <DialogTrigger render={<Button type="button" className="navigation-item" variant="ghost" />}>
+              <BookOpen aria-hidden="true" /><span>Brain</span>
+            </DialogTrigger>
+            {brainOpened && <Suspense fallback={null}><BrainDialog client={client} revision={brainRevision} open={brainOpen} /></Suspense>}
+          </Dialog>}
+        </div>
         <div className="navigation-heading agent-heading">
           <h2>Agents</h2>
           <Button type="button" className="new-agent" variant="ghost" size={mobile ? 'sm' : 'icon'} aria-label="New agent"

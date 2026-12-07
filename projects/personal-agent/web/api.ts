@@ -1,7 +1,7 @@
 import type { Agent } from '../shared/domain.js';
 
 export class ApiError extends Error {
-  constructor(readonly status: number, message: string) {
+  constructor(readonly status: number, message: string, readonly current?: unknown) {
     super(message);
   }
 }
@@ -37,7 +37,7 @@ export function createClient(token: string) {
   async function check(response: Response) {
     if (!response.ok) {
       const body = await response.json().catch(() => undefined);
-      throw new ApiError(response.status, body?.error ?? `Request failed (${response.status}).`);
+      throw new ApiError(response.status, body?.error ?? `Request failed (${response.status}).`, body?.current);
     }
     return response;
   }
@@ -47,7 +47,8 @@ export function createClient(token: string) {
       const response = await check(await fetch('/api/agents', { headers: authorization, signal }));
       const agents: Agent[] = await response.json();
       return { agents, ownerId: response.headers.get('X-Workspace-User') ?? undefined,
-        canProvision: response.headers.get('X-Workspace-Role') !== 'member', boatMode: response.headers.get('X-Agent-Mode') === 'boat' };
+        canProvision: response.headers.get('X-Workspace-Role') !== 'member',
+        canEditBrain: response.headers.get('X-Workspace-Role') === 'owner' && response.headers.get('X-Workspace-Actor') === 'human', boatMode: response.headers.get('X-Agent-Mode') === 'boat' };
     },
     async request<T>(path: string, method = 'GET', body?: unknown, signal?: AbortSignal): Promise<T> {
       const response = await check(await fetch(`/api${path}`, {

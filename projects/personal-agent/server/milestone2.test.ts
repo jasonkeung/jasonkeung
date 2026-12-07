@@ -8,6 +8,7 @@ import * as webPush from 'web-push';
 import { expect, it, vi } from 'vitest';
 import { Board, appendMessage, createThread, messageFields } from './board.js';
 import { FakeHarnessAdapter } from './boat.js';
+import { migrations } from './migrate.mjs';
 import { NotificationService } from './notifications.js';
 import { RunService } from './runs.js';
 import { FileStore, localOwner, PostgresStore } from './store.js';
@@ -155,7 +156,7 @@ it.skipIf(!databaseUrl)('applies migration 006 twice and persists latest widget 
     const second = await PostgresStore.open(isolated.href, 'fake', {}, {});
     stores.push(second);
     await pool.query(await readFile(new URL('../migrations/006_widgets_and_notifications.sql', import.meta.url), 'utf8'));
-    expect((await pool.query('SELECT version FROM personal_agent_migrations ORDER BY version')).rows.at(-1)).toEqual({ version: 8 });
+    expect((await pool.query('SELECT version FROM personal_agent_migrations ORDER BY version')).rows.at(-1)).toEqual({ version: migrations.length });
     expect((await pool.query("SELECT indexname FROM pg_indexes WHERE schemaname = current_schema() AND indexname = 'messages_widget_latest'")).rowCount).toBe(1);
 
     const fake = new FakeHarnessAdapter();

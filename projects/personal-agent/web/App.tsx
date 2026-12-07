@@ -72,6 +72,7 @@ interface WorkspaceData {
   boatMode?: boolean;
   ownerId?: string;
   canProvision?: boolean;
+  canEditBrain?: boolean;
 }
 
 const tokenKey = 'personal-agent-token';
@@ -122,6 +123,8 @@ export function App() {
   const [voiceConfig, setVoiceConfig] = useState<VoiceConfig>();
   const [surfaceRevision, setSurfaceRevision] = useState(0);
   const [boardRevision, setBoardRevision] = useState(0);
+  const [commitmentRevision, setCommitmentRevision] = useState(0);
+  const [brainRevision, setBrainRevision] = useState(0);
   const [notificationRevision, setNotificationRevision] = useState(0);
   const workspace = useRef<HTMLDivElement>(null);
   const mobileHeading = useRef<HTMLHeadingElement>(null);
@@ -241,6 +244,8 @@ export function App() {
     let boardDirty = false;
     let surfacesDirty = false;
     let notificationsDirty = false;
+    let commitmentsDirty = false;
+    let brainDirty = false;
 
     function receive(type: string, id?: string) {
       if (signal.aborted) return;
@@ -248,13 +253,20 @@ export function App() {
       workspaceDirty ||= type === 'ready' || type === 'channel.updated' || type === 'agent.updated';
       notificationsDirty ||= type === 'ready' || type.startsWith('notification.');
       surfacesDirty ||= type === 'surface.updated' || type === 'ready';
-      boardDirty ||= type !== 'surface.updated' && !type.startsWith('notification.');
+      commitmentsDirty ||= type === 'commitment.updated' || type === 'ready';
+      brainDirty ||= type === 'brain.updated' || type === 'ready';
+      boardDirty ||= type !== 'commitment.updated' && type !== 'brain.updated' &&
+        type !== 'surface.updated' && !type.startsWith('notification.');
       batch ??= setTimeout(() => {
         if (workspaceDirty) refresh();
         workspaceDirty = false;
         if (surfacesDirty) setSurfaceRevision(value => value + 1);
         surfacesDirty = false;
         if (boardDirty) setBoardRevision(value => value + 1);
+        if (commitmentsDirty) setCommitmentRevision(value => value + 1);
+        if (brainDirty) setBrainRevision(value => value + 1);
+        commitmentsDirty = false;
+        brainDirty = false;
         if (notificationsDirty) setNotificationRevision(value => value + 1);
         boardDirty = false;
         notificationsDirty = false;
@@ -364,7 +376,9 @@ export function App() {
       {error && <div className="workspace-error" role="alert">{error} <Button size="sm" variant="outline" onClick={refresh}>Retry</Button></div>}
       <div className="workspace-grid">
         <Sidebar {...navigation} theme={theme} onThemeChange={changeTheme}
-          mobile={mobile} hidden={mobile ? !showChannels : !sidebar} />
+          mobile={mobile} hidden={mobile ? !showChannels : !sidebar} canEditBrain={data.canEditBrain}
+          selectedThread={destination.thread} commitmentRevision={commitmentRevision} brainRevision={brainRevision}
+          onJump={(channelId, threadId) => { navigate(channelId, threadId); refresh(); }} />
         {channel ? <Thread key={channel.id} channel={channel} agents={data.agents} client={client} boardRevision={boardRevision}
           ownerId={data.ownerId} workspaceOwner={data.canProvision} surfaceRevision={surfaceRevision}
           voiceEnabled={voiceConfig?.enabled === true} mobile={mobile} hidden={mobile && showChannels} onUnauthorized={relock} theme={theme}
