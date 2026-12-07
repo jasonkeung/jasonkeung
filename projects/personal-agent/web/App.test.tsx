@@ -647,148 +647,63 @@ it('starts calls from both composers and renders live captions, mute and text nu
   }
 });
 
-function mockControlPlane(role = 'owner') {
-  const timestamp = new Date().toISOString();
-  const channel = { id: 'inbox', slug: 'inbox', name: 'Inbox' };
-  const thread = { id: 'thread', title: 'Museum tickets', rootMessageId: 'root', lastActivityAt: timestamp,
-    rootSnippet: 'Museum plans', replyCount: 0, activeRunCount: 0, participantIds: [], unread: false };
-  const item: import('../shared/domain.js').CommitmentView = {
-    id: 'watch', ownerId: 'local', workspaceId: 'default', channelId: 'inbox', channelName: 'Inbox',
-    threadId: 'thread', threadTitle: 'Museum tickets', title: 'Museum tickets', targetId: 'main-personal-agent',
-    kind: 'watch', audience: 'shared_safe', instructions: 'Check the museum site', status: 'active', intervalSeconds: 600,
-    createdAt: timestamp, updatedAt: timestamp, nextDueAt: timestamp, requestKey: 'watch', lookupFailures: 0,
-  };
-  let items = [item];
-  let doc: import('../shared/domain.js').BrainDoc = {
-    workspaceId: 'default', ownerId: 'local', slug: 'MEMORY.md', audience: 'owner_only', version: 1,
-    content: 'Keep a concise travel list.', updatedAt: timestamp, updatedBy: 'local',
-  };
-  let conflict = true;
-  let stream: ReadableStreamDefaultController<Uint8Array> | undefined;
+
+function mockWatch() {
+  const createdAt = new Date().toISOString();
+  const thread = { id: 'thread', title: 'Museum tickets', rootMessageId: 'root', lastActivityAt: createdAt,
+    rootSnippet: 'Museum plans', replyCount: 1, activeRunCount: 0, participantIds: [], unread: false };
+  const root = { id: 'root', content: 'Museum plans', createdAt, authorType: 'user', authorName: 'You',
+    kind: 'message', uiBlocks: [], dispatchedAgents: [] };
+  let stopped = false;
+  const reply = () => ({
+    id: 'alert', content: 'Two tickets are available.', createdAt, authorType: 'agent', authorName: 'Main',
+    actorType: 'internal_agent', actorId: 'main-personal-agent', kind: 'agent_reply', dispatchedAgents: [],
+    uiBlocks: [{ type: 'stop_watching', label: 'Stop watching', state: { stopped } }],
+  });
   const fetcher = vi.fn(async (path: string, options?: RequestInit) => {
-    if (path === '/api/events') return new Response(new ReadableStream<Uint8Array>({
-      start(controller) {
-        stream = controller;
-        options?.signal?.addEventListener('abort', () => controller.error(new DOMException('Aborted', 'AbortError')), { once: true });
-      },
-    }), { headers: { 'Content-Type': 'text/event-stream; charset=utf-8' } });
-    if (path === '/api/channels') return Response.json([channel]);
-    if (path === '/api/agents') return Response.json([], { headers: {
-      'X-Workspace-User': role === 'owner' ? 'local' : 'member', 'X-Workspace-Role': role, 'X-Workspace-Actor': 'human',
-    } });
+    if (path === '/api/channels') return Response.json([
+      { id: 'inbox', slug: 'inbox', name: 'Inbox' },
+      { id: 'personal', slug: 'personal', name: 'Personal', personalOnly: true },
+    ]);
+    if (path === '/api/agents') return Response.json([{ id: 'main-personal-agent', name: 'Main', handle: 'main', harness: 'pi' }],
+      { headers: { 'X-Workspace-User': 'local', 'X-Workspace-Role': 'owner', 'X-Workspace-Actor': 'human' } });
     if (path === '/api/channels/inbox/threads?status=all') return Response.json([thread]);
     if (path === '/api/channels/inbox/prefs') return Response.json({ muteLevel: 'all' });
     if (path.startsWith('/api/threads/thread/messages')) return Response.json({
-      messages: [{ id: 'root', content: 'Museum plans', createdAt: timestamp, authorType: 'user', authorName: 'You',
-        kind: 'message', uiBlocks: [], dispatchedAgents: [] }], hasMore: false, widgetStates: [],
+      messages: path.includes('root=1') ? [root] : [root, reply()], hasMore: false, widgetStates: [],
     });
-    if (path === '/api/commitments/watch/actions') {
-      const { action } = JSON.parse(String(options?.body));
-      items = items.map(entry => entry.id === 'watch' ? { ...entry, status: action === 'pause' ? 'paused' : 'active' } : entry);
-      return Response.json(items[0]);
-    }
-    if (path === '/api/commitments' && options?.method === 'POST') {
-      const created = { ...item, ...JSON.parse(String(options.body)), id: 'new-reminder' };
-      items = [...items, created];
-      return Response.json(created, { status: 201 });
-    }
-    if (path === '/api/commitments') return Response.json(items);
-    if (path === '/api/brain') return Response.json([doc, { ...doc, slug: 'USER.md', content: 'User preferences' }]);
-    if (path === '/api/brain/MEMORY.md' && options?.method === 'PUT') {
-      const { expectedVersion, content, audience } = JSON.parse(String(options.body));
-      if (conflict) {
-        conflict = false;
-        doc = { ...doc, version: 2, content: 'Another tab edited this document.' };
-        return Response.json({ error: 'Document changed.', current: doc }, { status: 409 });
-      }
-      expect(expectedVersion).toBe(doc.version);
-      doc = { ...doc, content, audience, version: doc.version + 1 };
-      return Response.json(doc);
+    if (path === '/api/threads/thread/widgets/blk_alert_0/interact') {
+      expect(options?.method).toBe('POST');
+      expect(JSON.parse(String(options?.body))).toEqual({ action: 'stop_watching', patch: {} });
+      stopped = true;
+      return Response.json(reply());
     }
     return Response.json([]);
   });
   vi.stubGlobal('fetch', fetcher);
-  return {
-    fetcher,
-    emit(type: string) { stream?.enqueue(new TextEncoder().encode(`id: test:5\nevent: ${type}\ndata: {}\n\n`)); },
-    editRemotely() { doc = { ...doc, version: doc.version + 1, content: 'Updated on another device.' }; },
-  };
+  return fetcher;
 }
 
-it('creates and manages commitments, jumps to a thread and keeps quiet updates off the thread fetch path', async () => {
-  const { fetcher, emit } = mockControlPlane();
-  render(<><style>{'[popover][data-open] { display: block !important }'}</style><App /></>);
-  const threads = () => fetcher.mock.calls.filter(([path]) => path === '/api/channels/inbox/threads?status=all').length;
-  fireEvent.click(await screen.findByRole('button', { name: 'Commitments' }));
-  const dialog = within(await screen.findByRole('dialog', { name: 'Commitments' }));
-  expect(await dialog.findByRole('heading', { name: 'Museum tickets' })).toBeVisible();
-
-  const starting = threads();
-  const lists = fetcher.mock.calls.filter(([path]) => path === '/api/commitments').length;
-  await act(async () => emit('commitment.updated'));
-  await waitFor(() => expect(fetcher.mock.calls.filter(([path]) => path === '/api/commitments')).toHaveLength(lists + 1));
-  expect(threads()).toBe(starting);
-
-  fireEvent.click(dialog.getByRole('button', { name: 'Pause' }));
-  expect(await dialog.findByText('Paused')).toBeVisible();
-  fireEvent.click(dialog.getByRole('button', { name: 'Resume' }));
-  expect(await dialog.findByRole('button', { name: 'Check now' })).toBeVisible();
-  fireEvent.click(dialog.getByRole('button', { name: 'New commitment' }));
-  const form = within(dialog.getByRole('form', { name: 'New commitment' }));
-  fireEvent.change(form.getByLabelText('Title'), { target: { value: 'Renew pass' } });
-  fireEvent.change(form.getByLabelText('Instructions'), { target: { value: 'Renew it on Friday.' } });
-  fireEvent.change(form.getByLabelText(/Due date and time/), { target: { value: '2027-01-15T10:00' } });
-  fireEvent.click(form.getByRole('button', { name: 'Create commitment' }));
-  expect(await dialog.findByRole('heading', { name: 'Renew pass' })).toBeVisible();
-  const request = fetcher.mock.calls.find(([path, options]) => path === '/api/commitments' && options?.method === 'POST');
-  expect(JSON.parse(String(request?.[1]?.body))).toMatchObject({
-    title: 'Renew pass', kind: 'reminder', audience: 'owner_only', requestKey: expect.any(String),
-  });
-  fireEvent.click(dialog.getAllByRole('button', { name: 'Jump to thread' })[0]);
-  expect(await screen.findByRole('textbox', { name: 'Reply to this thread…' })).toBeVisible();
-  expect(screen.queryByRole('dialog', { name: 'Commitments' })).toBeNull();
-});
-
-it('keeps Brain drafts through a 409 and remote updates and confirms shared audience before saving', async () => {
-  const { fetcher, emit, editRemotely } = mockControlPlane();
-  render(<><style>{'[popover][data-open] { display: block !important }'}</style><App /></>);
-  fireEvent.click(await screen.findByRole('button', { name: 'Brain' }));
-  const dialog = within(await screen.findByRole('dialog', { name: 'Markdown Brain' }));
-  const markdown = await dialog.findByRole('textbox', { name: 'Markdown' });
-  expect(markdown).toHaveValue('Keep a concise travel list.');
-  fireEvent.change(markdown, { target: { value: 'My unsaved draft.' } });
-  fireEvent.click(dialog.getByRole('button', { name: 'Save' }));
-  expect(await dialog.findByText(/Version 2 is on the server/)).toBeVisible();
-  expect(dialog.getByText('Another tab edited this document.')).toBeVisible();
-  expect(markdown).toHaveValue('My unsaved draft.');
-  editRemotely();
-  await act(async () => emit('brain.updated'));
-  expect(await dialog.findByText(/Version 3 is on the server/)).toBeVisible();
-  expect(markdown).toHaveValue('My unsaved draft.');
-
-  fireEvent.click(dialog.getByRole('combobox', { name: 'Brain audience' }));
-  fireEvent.click(await screen.findByRole('option', { name: 'Shared safe' }));
-  expect(dialog.getByRole('group', { name: 'Confirm audience change' })).toBeVisible();
-  expect(dialog.getByRole('button', { name: 'Force save over newer version' })).toBeDisabled();
-  fireEvent.click(dialog.getByRole('button', { name: 'Confirm shared safe' }));
-  fireEvent.click(dialog.getByRole('button', { name: 'Force save over newer version' }));
-  expect(await dialog.findByText('v4')).toBeVisible();
-  expect(markdown).toHaveValue('My unsaved draft.');
-  const saves = fetcher.mock.calls.filter(([path, options]) => path === '/api/brain/MEMORY.md' && options?.method === 'PUT');
-  expect(saves.map(([, options]) => JSON.parse(String(options?.body))))
-    .toMatchObject([{ expectedVersion: 1, audience: 'owner_only' }, { expectedVersion: 3, audience: 'shared_safe' }]);
-  fireEvent.click(dialog.getByRole('tab', { name: 'USER.md' }));
-  expect(dialog.getByRole('textbox', { name: 'Markdown' })).toHaveValue('User preferences');
-});
-
-it('shows Commitments on mobile and hides Brain for a channel member', async () => {
-  vi.stubGlobal('matchMedia', (media: string) => ({
-    media, matches: media === '(width < 768px)', addEventListener: vi.fn(), removeEventListener: vi.fn(),
-  }));
-  mockControlPlane('member');
+it('keeps memory and subscriptions out of the sidebar and labels Personal as private', async () => {
+  mockWatch();
   render(<App />);
-  await screen.findByRole('heading', { name: 'Inbox', level: 1 });
-  fireEvent.click(screen.getByRole('button', { name: 'Back to channels' }));
-  expect(screen.getByRole('button', { name: 'Commitments' })).toBeVisible();
-  expect(screen.queryByRole('button', { name: 'Brain' })).toBeNull();
+  await screen.findByRole('button', { name: /Personal/ });
+  expect(screen.getByText('Private')).toBeVisible();
+  expect(screen.queryByRole('button', { name: /^(Brain|Commitments)$/ })).toBeNull();
+});
+
+it('renders a proactive Main reply and restores the stopped watch state after mounting again', async () => {
+  const fetcher = mockWatch();
+  const first = render(<App />);
+  fireEvent.click(await screen.findByRole('button', { name: /Museum tickets/ }));
+  expect(await screen.findByText('Two tickets are available.')).toBeVisible();
+  expect(screen.getAllByText('Main').length).toBeGreaterThan(1);
+  fireEvent.click(await screen.findByRole('button', { name: 'Stop watching' }));
+  expect(await screen.findByText('Watching stopped')).toBeVisible();
+  expect(screen.queryByRole('button', { name: 'Stop watching' })).toBeNull();
+  first.unmount();
+  render(<App />);
+  fireEvent.click(await screen.findByRole('button', { name: /Museum tickets/ }));
+  expect(await screen.findByText('Watching stopped')).toBeVisible();
+  expect(fetcher.mock.calls.filter(([path]) => path.endsWith('/interact'))).toHaveLength(1);
 });

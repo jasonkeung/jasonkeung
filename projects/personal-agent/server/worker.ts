@@ -1,4 +1,4 @@
-import type { CommitmentService } from './commitments.js';
+import type { EventHandler } from './handler.js';
 import { isBackgroundRun, type Run } from '../shared/domain.js';
 import type { RunService } from './runs.js';
 
@@ -10,7 +10,7 @@ export class Worker {
   private legacy?: Promise<void>;
   private timer?: ReturnType<typeof setInterval>;
 
-  constructor(private readonly runs: RunService, private readonly interval = 100, private readonly commitments?: CommitmentService) {}
+  constructor(private readonly runs: RunService, private readonly interval = 100, private readonly handler?: EventHandler) {}
 
   async tick() {
     this.scanning ??= this.schedule().finally(() => { this.scanning = undefined; });
@@ -18,7 +18,7 @@ export class Worker {
   }
 
   private async schedule() {
-    await this.commitments?.processDue();
+    await this.handler?.tick();
     const active = await this.runs.activeRuns();
     const legacy = active.filter(isLegacy);
     if (legacy.length && !this.legacy) {

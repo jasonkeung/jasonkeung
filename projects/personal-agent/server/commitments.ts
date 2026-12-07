@@ -12,6 +12,7 @@ import { canInvoke } from './multiplayer.js';
 import { notifyReminder } from './notifications.js';
 import { addEvent, makeRun, saveRun } from './run-records.js';
 import { now, scopeOf, type Store, type StoreReader, type StoreWriter } from './store.js';
+import { isExpired } from './subscriptions.js';
 import { ensurePersonalChannel } from './workspace.js';
 
 const openStates = ['queued', 'running'] satisfies CommitmentOccurrence['state'][];
@@ -25,10 +26,13 @@ async function view(reader: StoreReader, commitment: Commitment): Promise<Commit
   return { ...commitment, channelId: thread.channelId, channelName: channel?.name ?? '', threadTitle: thread.title };
 }
 
-async function emitUpdate(writer: StoreWriter, commitment: Commitment, channelId: string) {
+async function saveCommitment(writer: StoreWriter, commitment: Commitment) {
   await writer.save('commitments', commitment);
-  writer.emit({ ...scopeOf(commitment), type: 'commitment.updated', entityId: commitment.id,
-    threadId: commitment.threadId, channelId });
+  const migrated = await writer.one('subscriptions', { legacyCommitmentId: commitment.id }, { lock: true });
+  if (migrated?.status === 'active') await writer.save('subscriptions', {
+    ...migrated, status: commitment.status, nextDueAt: commitment.nextDueAt,
+    lastOutcome: commitment.lastOutcome, lookupFailures: commitment.lookupFailures, updatedAt: commitment.updatedAt,
+  });
 }
 
 function nextSlot(due: string, current: string, intervalSeconds: number) {
@@ -39,10 +43,14 @@ function nextSlot(due: string, current: string, intervalSeconds: number) {
 
 async function postOutcome(writer: StoreWriter, thread: Thread, commitment: Commitment, title: string, detail: string,
   tone: 'neutral' | 'warning' | 'success' = 'neutral') {
+  const main = await writer.one('targets', { id: mainAgentId });
   const message = await appendMessage(writer, thread, {
-    ...messageFields(), kind: 'system', actorType: 'system', actorId: 'system', authorType: 'system',
-    authorName: 'Commitments', content: detail, uiBlocks: [{ type: 'status_card', title, detail, tone }],
-  });
+    ...messageFields(), id: thread.rootMessageId && !await writer.one('messages', { id: thread.rootMessageId })
+      ? thread.rootMessageId : randomUUID(),
+    kind: 'agent_reply', actorType: 'internal_agent', actorId: mainAgentId, authorType: 'agent',
+    authorName: main?.name ?? 'Main', ownerUserId: commitment.ownerId, content: detail,
+    uiBlocks: [{ type: 'status_card', title, detail, tone }],
+  }, false);
   await notifyReminder(writer, thread, message, commitment.ownerId, title, commitment.kind === 'reminder' ? 'reminder' : 'thread_reply');
   return message.id;
 }
@@ -131,7 +139,7 @@ export class CommitmentService {
         ...input, ...owner, id: randomUUID(), threadId: thread.id, targetId, status: 'active',
         nextDueAt: new Date(input.nextDueAt).toISOString(), lookupFailures: 0, createdAt: timestamp, updatedAt: timestamp,
       };
-      await emitUpdate(writer, commitment, channel.id);
+      await saveCommitment(writer, commitment);
       return view(writer, commitment);
     });
   }
@@ -170,7 +178,7 @@ export class CommitmentService {
         nextDueAt: status === 'active' ? commitment.nextDueAt ?? timestamp : status === 'paused' ? commitment.nextDueAt : undefined,
         lookupFailures: action === 'resume' ? 0 : commitment.lookupFailures,
       } satisfies Commitment;
-      await emitUpdate(writer, next, thread.channelId);
+      await saveCommitment(writer, next);
       return view(writer, next);
     });
   }
@@ -189,7 +197,7 @@ export class CommitmentService {
           : undefined;
         if (!ownerMember || (commitment.kind === 'watch' &&
             (!agent || agent.adapter === 'external' || !agent.enabled || !await canInvoke(writer, commitment, thread.channelId, agent)))) {
-          await emitUpdate(writer, { ...commitment, status: 'cancelled', nextDueAt: undefined, updatedAt: current }, thread.channelId);
+          await saveCommitment(writer, { ...commitment, status: 'cancelled', nextDueAt: undefined, updatedAt: current });
           continue;
         }
         const prior = await writer.one('commitmentOccurrences', { commitmentId: commitment.id, scheduledFor });
@@ -198,14 +206,14 @@ export class CommitmentService {
         };
         if (commitment.kind === 'watch') {
           if (!prior) await enqueueWatch(writer, commitment, thread.channelId, occurrence);
-          await emitUpdate(writer, { ...commitment, nextDueAt: nextSlot(scheduledFor, current, commitment.intervalSeconds),
-            updatedAt: current }, thread.channelId);
+          await saveCommitment(writer, { ...commitment, nextDueAt: nextSlot(scheduledFor, current, commitment.intervalSeconds),
+            updatedAt: current });
         } else {
           if (!prior) {
             const messageId = await postOutcome(writer, thread, commitment, commitment.title, commitment.instructions);
             await writer.save('commitmentOccurrences', { ...occurrence, state: 'settled', messageId, settledAt: current });
           }
-          await emitUpdate(writer, { ...commitment, status: 'done', nextDueAt: undefined, updatedAt: current }, thread.channelId);
+          await saveCommitment(writer, { ...commitment, status: 'done', nextDueAt: undefined, updatedAt: current });
         }
       }
     });
@@ -215,17 +223,18 @@ export class CommitmentService {
     const snapshot = await writer.one('commitmentOccurrences', { watchRunId: run.id, state: openStates });
     if (!snapshot) return;
     const commitment = await writer.one('commitments', { id: snapshot.commitmentId }, { lock: true });
+    const migrated = commitment ? await writer.one('subscriptions', { legacyCommitmentId: commitment.id }, { lock: true }) : undefined;
     const occurrence = await writer.one('commitmentOccurrences', { id: snapshot.id, watchRunId: run.id, state: openStates }, { lock: true });
     if (!commitment || !occurrence) return;
     const timestamp = now();
-    if (commitment.status !== 'active') {
+    if (commitment.status !== 'active' || (migrated && (migrated.status !== 'active' || isExpired(migrated, timestamp)))) {
       await writer.save('commitmentOccurrences', { ...occurrence, state: 'suppressed', settledAt: timestamp });
       return;
     }
     const thread = await loadThread(writer, run, commitment.threadId);
     if (!await channelMembership(writer, commitment, thread.channelId, 'keyShare')) {
       await writer.save('commitmentOccurrences', { ...occurrence, state: 'suppressed', settledAt: timestamp });
-      await emitUpdate(writer, { ...commitment, status: 'cancelled', nextDueAt: undefined, updatedAt: timestamp }, thread.channelId);
+      await saveCommitment(writer, { ...commitment, status: 'cancelled', nextDueAt: undefined, updatedAt: timestamp });
       return;
     }
     const next: Commitment = {
@@ -248,7 +257,13 @@ export class CommitmentService {
     }
     if (next.status !== 'active') delete next.nextDueAt;
     await writer.save('commitmentOccurrences', { ...occurrence, state: 'settled', outcome, messageId, settledAt: timestamp });
-    await emitUpdate(writer, next, thread.channelId);
+    await saveCommitment(writer, next);
+    if (migrated) {
+      await writer.save('subscriptions', {
+        ...migrated, status: next.status, nextDueAt: next.status === 'active' ? migrated.nextDueAt : undefined,
+        lookupFailures: next.lookupFailures, lastMatchedAt: timestamp, lastOutcome: outcome, updatedAt: timestamp,
+      });
+    }
   }
 
   static forPrompt(reader: StoreReader, scope: Scope, threadId: string, audience: Commitment['audience']) {

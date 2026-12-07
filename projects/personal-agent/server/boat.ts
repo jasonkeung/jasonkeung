@@ -116,10 +116,15 @@ export class FakeHarnessAdapter implements HarnessAdapter {
     if (/^\{"purpose":"worker_return",/m.test(prompt.input)) {
       return { state: 'completed', output: 'The internal worker finished its check.' };
     }
-    if (/^\{"purpose":"(?:watch|worker)",/m.test(prompt.input)) {
+    if (/^\{"purpose":"wake_main",/m.test(prompt.input)) {
+      return { state: 'completed', output: 'Proactive check complete.' };
+    }
+    if (prompt.input.startsWith('Return exactly one fenced pa-outcome') || /^\{"purpose":"(?:watch|worker|subscription_worker)",/m.test(prompt.input)) {
       return { state: 'completed', output: '```pa-outcome\n{"kind":"no_change"}\n```' };
     }
-    const input = prompt.input.split('\n\nControl-Plane Brief\n')[0];
+    const input = prompt.input.startsWith('Control-Plane Brief\n')
+      ? 'Request received.'
+      : prompt.input.split('\n\nControl-Plane Brief\n')[0];
     const steering = prompt.steering.length ? `\n\n**Steering received**\n${prompt.steering.join('\n')}` : '';
     return {
       state: 'completed',

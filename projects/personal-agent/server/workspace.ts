@@ -3,7 +3,7 @@ import type { Agent, AgentCreation, AgentUpdate, Channel, Run, Scope } from '../
 import { allowedChannels, requireHuman } from './access.js';
 import type { HarnessAdapter } from './boat.js';
 import { HttpError } from './http-error.js';
-import { requireChannel } from './board.js';
+import { attributeLegacyMessages, requireChannel } from './board.js';
 import { agentHandleLock, isSeedAgent, now, ownerMembership, scopeOf, timestampKey, visibleAgent, type Store, type StoreReader, type StoreWriter, type StoredAgent } from './store.js';
 
 type ChannelFields = Pick<Channel, 'name' | 'description'>;
@@ -75,7 +75,7 @@ export class Workspace {
   messages(scope: Scope, id: string) {
     return this.store.query(async reader => {
       await requireChannel(reader, scope, id);
-      const messages = await reader.find('messages', { channelId: id });
+      const messages = await attributeLegacyMessages(reader, await reader.find('messages', { channelId: id }));
       return messages.sort((a, b) => timestampKey(a.createdAt).localeCompare(timestampKey(b.createdAt)) ||
         Number(a.authorType === 'agent') - Number(b.authorType === 'agent'));
     });
