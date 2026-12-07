@@ -28,18 +28,27 @@ export class BrainService {
     return this.store.atomic(writer => BrainService.updateForWriter(writer, scope, 'owner_only', slug, input));
   }
 
+  static async listForPrompt(reader: StoreReader, scope: Scope, audience: Audience): Promise<BrainDoc[]> {
+    const owner = scopeOf(scope);
+    const stored = await reader.find('brainDocs', owner);
+    const bySlug = new Map(stored.map(doc => [doc.slug, doc]));
+    const docs: BrainDoc[] = [];
+    const timestamp = now();
+    for (const slug of brainSlugSchema.options) {
+      const existing = bySlug.get(slug);
+      if (existing) {
+        if (audience === 'owner_only' || existing.audience === 'shared_safe') docs.push(existing);
+      } else {
+        docs.push({ ...owner, slug, content: '', version: 1, audience, updatedBy: owner.ownerId, updatedAt: timestamp });
+      }
+    }
+    return docs;
+  }
+
   static async listForWriter(writer: StoreWriter, scope: Scope, audience: Audience) {
     const owner = scopeOf(scope);
     await writer.lockKey(['brain', owner.workspaceId, owner.ownerId]);
-    const existing = await this.docsForPrompt(writer, owner, audience);
-    if (audience === 'shared_safe') return existing;
-    const docs: BrainDoc[] = [];
-    for (const slug of brainSlugSchema.options) {
-      docs.push(existing.find(doc => doc.slug === slug) ?? {
-        ...owner, slug, content: '', version: 1, audience: 'owner_only', updatedBy: owner.ownerId, updatedAt: now(),
-      });
-    }
-    return docs;
+    return this.listForPrompt(writer, owner, audience);
   }
 
   static async getForWriter(writer: StoreWriter, scope: Scope, audience: Audience, slug: BrainSlug) {
@@ -50,11 +59,14 @@ export class BrainService {
 
   static async updateForWriter(writer: StoreWriter, scope: Scope, access: Audience, slug: BrainSlug,
     { expectedVersion, content, audience }: z.infer<typeof brainUpdateSchema>) {
-    if (access === 'shared_safe' && audience !== 'shared_safe') throw new HttpError(403, 'This turn can only update shared memory.');
     const current = await this.getForWriter(writer, scope, access, slug);
+    const nextAudience = audience ?? current.audience;
+    if (access === 'shared_safe' && nextAudience !== 'shared_safe') {
+      throw new HttpError(403, 'This turn can only update shared memory.');
+    }
     if (current.version !== expectedVersion) throw new BrainConflict(current);
     return writer.save('brainDocs', {
-      ...current, content, audience, version: current.version + 1, updatedAt: now(), updatedBy: scope.ownerId,
+      ...current, content, audience: nextAudience, version: current.version + 1, updatedAt: now(), updatedBy: scope.ownerId,
     });
   }
 

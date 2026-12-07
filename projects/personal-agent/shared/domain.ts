@@ -452,7 +452,7 @@ export type CommitmentView = Commitment & { channelId: string; channelName: stri
 export const brainSlugSchema = z.enum(['MEMORY.md', 'USER.md', 'WORKERS.md']);
 export type BrainSlug = z.infer<typeof brainSlugSchema>;
 export const brainUpdateSchema = z.strictObject({
-  content: z.string().max(64_000), audience: audienceSchema, expectedVersion: z.number().int().positive(),
+  content: z.string().max(64_000), audience: audienceSchema.optional(), expectedVersion: z.number().int().positive(),
 });
 export const brainDocSchema = z.strictObject({
   ...ownerFields, slug: brainSlugSchema, content: brainUpdateSchema.shape.content, audience: audienceSchema,
