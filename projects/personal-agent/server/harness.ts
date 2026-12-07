@@ -19,7 +19,7 @@ export function buildControlPlaneBrief({ purpose, audience, destination, docs = 
   allowCommands?: boolean;
 }) {
   const brain = docs.filter(doc => audience === 'owner_only' || doc.audience === 'shared_safe')
-    .map(({ slug, version, content }) => ({ slug, version, content }));
+    .map(({ slug, version, audience: docAudience, content }) => ({ slug, version, audience: docAudience, content }));
   const active = commitments.filter(commitment => commitment.status === 'active' &&
     commitment.threadId === destination.threadId && (audience === 'owner_only' || commitment.audience === 'shared_safe'))
     .slice(0, 10).map(({ id, kind, title, instructions, nextDueAt }) => ({ id, kind, title, instructions, nextDueAt }));
@@ -30,9 +30,10 @@ export function buildControlPlaneBrief({ purpose, audience, destination, docs = 
     `Markdown brain: ${JSON.stringify(brain)}`,
     `Active commitments: ${JSON.stringify(active)}`,
     ...(allowCommands ? [
-      'Use private commands through a single fenced pa-cmd JSON block occupying the entire reply. Wait for the pa-receipt in this conversation before continuing. Use a fresh opId per operation and at most four commands per turn.',
-      'Command envelope: {"v":1,"opId":"unique-id","op":"memory.list","args":{}}.',
-      'memory.list takes {}; memory.read takes {slug}; memory.update takes {slug,expectedVersion,content,audience}. To forget a detail, remove it from the document with a versioned update.',
+      'Use private commands through a single fenced pa-cmd JSON block occupying the entire reply (no surrounding prose). Wait for the pa-receipt in this conversation before continuing. Use a fresh opId per operation and at most four commands per turn.',
+      'Persist and recall memories ONLY via pa-cmd (memory.update / memory.read)—do NOT write MEMORY.md, USER.md, or WORKERS.md to local disk.',
+      'Command envelope: {"v":1,"opId":"unique-id","op":"memory.update","args":{"slug":"MEMORY.md","expectedVersion":1,"content":"..."}}.',
+      'memory.list takes {}; memory.read takes {slug}; memory.update takes {slug,expectedVersion,content,audience?}. Use the current version shown in Markdown brain (or call memory.list first). To forget a detail, remove it from the document with a versioned update.',
       'subscriptions.list takes {status?}; subscriptions.cancel takes {id} or {groupId}; subscriptions.update takes {id,status?,action?,nextDueAt?,intervalSeconds?,expiresAt?}. events.emit takes {topic,payload} and requires an authorized topic.',
       'subscriptions.create takes {subscription:{audience,destinationThreadId?,expiresAt?,topicPattern?,scheduleKind?,nextDueAt?,intervalSeconds?,action}} or {group:{audience,destinationThreadId?,expiresAt?,subscriptions:[...]}}. Omit topicPattern for a schedule.',
       'Create a linked watch as a group: the first subscription runs a worker on a schedule (action kind run_worker with recipe, instructions and emitTopics); the second matches the exact emitted topic and wakes Main (action kind wake_main with instructions). A reminder uses a once schedule and action kind direct with title and message.',
@@ -98,7 +99,7 @@ export const commandArgs = {
 
 function commandShape<T extends keyof typeof commandArgs>(op: T) {
   return z.strictObject({
-    v: z.literal(1), opId: z.string().regex(/^[A-Za-z0-9._-]{1,128}$/), op: z.literal(op), args: commandArgs[op],
+    v: z.literal(1).optional().default(1), opId: z.string().regex(/^[A-Za-z0-9._-]{1,128}$/), op: z.literal(op), args: commandArgs[op],
   });
 }
 
@@ -117,6 +118,33 @@ function parseSingleFence<T>(text: string, tag: string, schema: z.ZodType<T>) {
 }
 
 export const parseAgentCommand = (text: string) => parseSingleFence(text, 'pa-cmd', commandSchema);
+
+export type AgentCommandParse =
+  | { ok: true; command: AgentCommand }
+  | { ok: false; opId: string; error: string };
+
+export function parseAgentCommandForTurn(text: string): AgentCommandParse | undefined {
+  const headers = [...text.matchAll(/^ {0,3}```pa-cmd(?=[\s`]|$)/gm)];
+  if (!headers.length) return;
+  if (headers.length > 1) return { ok: false, opId: 'invalid', error: 'Return only one pa-cmd block per turn.' };
+  const block = /^ {0,3}```pa-cmd[ \t]*\r?\n([\s\S]*?)^ {0,3}```[ \t]*(?=\r?$)/m.exec(text);
+  if (!block) return { ok: false, opId: 'invalid', error: 'Malformed pa-cmd fence.' };
+  let value: unknown;
+  try {
+    value = JSON.parse(block[1]);
+  } catch {
+    return { ok: false, opId: 'invalid', error: 'Invalid JSON inside pa-cmd block.' };
+  }
+  const opId = value && typeof value === 'object' && 'opId' in value && typeof value.opId === 'string' && /^[A-Za-z0-9._-]{1,128}$/.test(value.opId)
+    ? value.opId : 'invalid';
+  if (value === null || typeof value !== 'object' || Array.isArray(value) || !validWidgetData({ value }, 448_000)) {
+    return { ok: false, opId, error: 'Invalid pa-cmd JSON object.' };
+  }
+  const parsed = commandSchema.safeParse(value);
+  if (parsed.success) return { ok: true, command: parsed.data };
+  const detail = parsed.error.issues.map(issue => `${issue.path.join('.') || 'command'}: ${issue.message}`).join('; ').slice(0, 500);
+  return { ok: false, opId, error: detail || 'Invalid pa-cmd arguments.' };
+}
 export const parseSubscriptionOutcome = (text: string) => parseSingleFence(text, 'pa-outcome', subscriptionOutcomeSchema);
 export const formatReceipt = (receipt: CommandReceipt) => ['```pa-receipt', JSON.stringify(receipt), '```'].join('\n');
 export const subscriptionWorkerInstructions = outcomeInstructions(

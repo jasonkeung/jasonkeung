@@ -695,3 +695,33 @@ it('hardens steering isolation, Personal backfill delivery, default wake fake, o
     { content: 'Still delivers after upgrade.', authorName: 'Main' },
   ]);
 }, 15_000);
+
+it('saves and recalls memory in inbox without audience field, tolerates brief preamble, and self-corrects invalid pa-cmd', async () => {
+  const seenPrompts: string[] = [];
+  let step = 0;
+  const responses = [
+    'Sure, saving that.\n```pa-cmd\n{"opId":"bad-1","op":"memory.update","args":{"slug":"MEMORY.md"}}\n```',
+    'Let me fix that.\n```pa-cmd\n{"opId":"save-1","op":"memory.update","args":{"slug":"MEMORY.md","expectedVersion":1,"content":"Prefers aisle seats."}}\n```',
+    'Saved! I will remember you prefer aisle seats.',
+    'You prefer aisle seats.',
+  ];
+  const app = await fixture('FileStore', prompt => {
+    seenPrompts.push(prompt);
+    return completed(need(responses[step++]));
+  });
+
+  const first = await app.root('@main Remember I prefer aisle seats.');
+  await app.ticks(10);
+  expect(seenPrompts[0]).toContain('"slug":"MEMORY.md","version":1,"audience":"shared_safe"');
+  expect(seenPrompts[1]).toContain('"status":400');
+  expect(seenPrompts[2]).toContain('"ok":true');
+  expect((await app.messages(need(first.threadId))).at(-1)?.content).toBe('Saved! I will remember you prefer aisle seats.');
+  expect(await app.store.query(reader => reader.one('brainDocs', { slug: 'MEMORY.md' }))).toMatchObject({
+    content: 'Prefers aisle seats.', version: 2, audience: 'shared_safe',
+  });
+
+  const second = await app.root('@main What are my flight preferences?');
+  await app.ticks(4);
+  expect(seenPrompts[3]).toContain('Prefers aisle seats.');
+  expect((await app.messages(need(second.threadId))).at(-1)?.content).toBe('You prefer aisle seats.');
+}, 15_000);
