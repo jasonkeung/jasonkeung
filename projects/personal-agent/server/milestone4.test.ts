@@ -5,7 +5,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import WebSocket, { WebSocketServer } from 'ws';
 import { afterEach, expect, it, vi } from 'vitest';
-import type { Agent, ChannelSurface, Message, Notification, ThreadMessagePage, VoiceCall, VoiceSession } from '../shared/domain.js';
+import type { Agent, ChannelSurface, Message, Notification, Run, ThreadMessagePage, VoiceCall, VoiceSession } from '../shared/domain.js';
 import { createApp } from './main.js';
 import { FakeHarnessAdapter } from './boat.js';
 
@@ -225,7 +225,7 @@ function rejected(url: string, options?: WebSocket.ClientOptions) {
   });
 }
 
-it('proxies Gemini Live, persists a recap, and authorizes root and reply calls with single-use tickets', async () => {
+it('syncs Gemini Live with thread replies, task results, and warm-run transcript history', async () => {
   const upstream = new WebSocketServer({ host: '127.0.0.1', port: 0 });
   const providerHost = await listen(upstream);
   disposals.push(() => new Promise((resolve, reject) => {
@@ -243,10 +243,17 @@ it('proxies Gemini Live, persists a recap, and authorizes root and reply calls w
     });
   });
   let time = Date.now();
-  const { host, request, invite, worker } = await setup({ fake: new FakeHarnessAdapter(30_000),
+  let taskShouldFail = true;
+  const fake = new FakeHarnessAdapter(1000, () => time, () => taskShouldFail
+    ? { state: 'failed', error: 'The notes could not be opened.' }
+    : { state: 'completed', output: 'The preview is ready.', uiBlocks: [{ type: 'checklist', title: 'Preview checks', items: [] }] });
+  const submit = vi.spyOn(fake, 'submit');
+  const steer = vi.spyOn(fake, 'steer');
+  const { host, request, invite, worker, store } = await setup({ fake,
     env: { GEMINI_API_KEY: 'gemini-server-only', GEMINI_LIVE_MODEL: 'mock-model' },
     voice: { upstreamUrl: `ws://${providerHost}/mock`, clock: () => time },
   });
+  await worker.stop();
   const member = await invite();
   const path = '/voice/sessions';
   const start = { channelId: 'inbox', agentId };
@@ -274,12 +281,25 @@ it('proxies Gemini Live, persists a recap, and authorizes root and reply calls w
   await vi.waitFor(() => expect(providerFrames).toContainEqual({ setup: expect.objectContaining({
     model: 'models/mock-model', generationConfig: { responseModalities: ['AUDIO'] },
     inputAudioTranscription: {}, outputAudioTranscription: {},
-    systemInstruction: { parts: [{ text: expect.stringContaining('Main') }] },
-    tools: [{ functionDeclarations: expect.arrayContaining(['post_thread_reply', 'add_whiteboard_note', 'delegate_to_agent']
-      .map(name => expect.objectContaining({ name, parameters: expect.objectContaining({ type: 'OBJECT' }) }))) }],
+    systemInstruction: { parts: [{ text: expect.stringMatching(/You are Main .*one unified assistant[\s\S]*Always speak in first person[\s\S]*Never mention a background agent/) }] },
+    tools: [{ functionDeclarations: [
+      expect.objectContaining({ name: 'post_thread_reply' }),
+      expect.objectContaining({ name: 'add_whiteboard_note' }),
+      expect.objectContaining({ name: 'run_task', parameters: {
+        type: 'OBJECT', properties: { instruction: { type: 'STRING', description: 'Clear, self-contained task instruction to execute.' } },
+        required: ['instruction'],
+      } }),
+    ] }],
   }) }));
+  const threadPath = `/threads/${opened.threadId}`;
+  const firstText = 'Joining the thread while the call connects';
+  await read(await request(threadPath + '/messages', 'POST', { content: firstText }, member.token), 201);
+  expect(providerFrames).not.toContainEqual({ realtimeInput: { text: expect.stringContaining(firstText) } });
   provider.send(JSON.stringify({ setupComplete: {} }));
-  await vi.waitFor(() => expect(clientFrames).toContainEqual({ type: 'ready' }));
+  await vi.waitFor(() => {
+    expect(clientFrames).toContainEqual({ type: 'ready' });
+    expect(providerFrames).toContainEqual({ realtimeInput: { text: expect.stringMatching(new RegExp(`^\\[THREAD UPDATE\\].*Alex.*${firstText}`)) } });
+  });
   client.send(JSON.stringify({ type: 'audio', data: 'AAA=' }));
   client.send(JSON.stringify({ type: 'text', text: 'Keep this decision' }));
   await vi.waitFor(() => expect(providerFrames).toEqual(expect.arrayContaining([
@@ -295,22 +315,78 @@ it('proxies Gemini Live, persists a recap, and authorizes root and reply calls w
   provider.send(JSON.stringify({ toolCall: { functionCalls: [
     { id: 'reply', name: 'post_thread_reply', args: { content: 'Decision posted' } },
     { id: 'note', name: 'add_whiteboard_note', args: { title: 'Decision', text: 'Keep the preview', color: 'moss' } },
-    { id: 'delegate', name: 'delegate_to_agent', args: { instruction: 'Review the notes' } },
+    { id: 'cached', name: 'delegate_to_agent', args: { instruction: 'Open the notes' } },
   ] } }));
   await vi.waitFor(() => expect(providerFrames).toContainEqual({ toolResponse: { functionResponses: [
     { id: 'reply', name: 'post_thread_reply', response: { result: { messageId: expect.any(String) } } },
     { id: 'note', name: 'add_whiteboard_note', response: { result: { surfaceId: expect.any(String) } } },
-    { id: 'delegate', name: 'delegate_to_agent', response: { result: { runId: expect.any(String), status: 'received' } } },
+    { id: 'cached', name: 'delegate_to_agent', response: { result: { runId: expect.any(String), status: 'received' } } },
   ] } }));
   expect(clientFrames).toEqual(expect.arrayContaining([
-    { type: 'audio', data: 'AAA=' }, { type: 'interrupted' }, { type: 'tool', name: 'delegate_to_agent', status: 'completed' },
+    { type: 'audio', data: 'AAA=' }, { type: 'interrupted' }, { type: 'tool', name: 'run_task', status: 'running' },
     { type: 'transcript', line: expect.objectContaining({ text: 'On it.', speaker: 'agent' }) },
   ]));
   expect(await read(await request(surfaces))).toMatchObject([{ kind: 'whiteboard', state: { items: [
     { kind: 'note', title: 'Decision', text: 'Keep the preview' },
   ] } }]);
 
+  const taskStatus = (status: string) => ({ type: 'tool', name: 'run_task', status });
+  expect(clientFrames).not.toContainEqual(taskStatus('completed'));
+  await vi.waitFor(async () => expect(await store.query(reader => reader.one('runs', {
+    threadId: opened.threadId, status: 'running',
+  }))).toBeDefined());
+  time += 1000;
+  await worker.tick();
+  await vi.waitFor(() => {
+    expect(clientFrames).toContainEqual({ ...taskStatus('failed'), detail: 'The notes could not be opened.' });
+    expect(providerFrames).toContainEqual({ realtimeInput: { text: expect.stringContaining(
+      '[INTERNAL UPDATE] Your task could not complete (failed: The notes could not be opened.)',
+    ) } });
+  });
+
+  taskShouldFail = false;
+  provider.send(JSON.stringify({ serverContent: { inputTranscription: { text: 'Use the preview settings we just discussed.' } } }));
+  provider.send(JSON.stringify({ toolCall: { functionCalls: [
+    { id: 'task', name: 'run_task', args: { instruction: 'Check the preview' } },
+  ] } }));
+  await vi.waitFor(async () => {
+    expect(submit).toHaveBeenLastCalledWith(expect.anything(), expect.objectContaining({
+      prompt: expect.stringMatching(/continuing your own live voice conversation[\s\S]*"speaker":"caller","text":"Use the preview settings we just discussed\."/),
+    }));
+    expect(await store.query(reader => reader.one('runs', { threadId: opened.threadId, status: 'running' }))).toBeDefined();
+  });
+  expect(clientFrames).not.toContainEqual(taskStatus('completed'));
+  provider.send(JSON.stringify({ serverContent: { inputTranscription: { text: 'Check the mobile layout too.' }, turnComplete: true } }));
+  provider.send(JSON.stringify({ toolCall: { functionCalls: [
+    { id: 'steer', name: 'run_task', args: { instruction: 'Include the mobile layout' } },
+  ] } }));
+  await vi.waitFor(() => {
+    expect(steer).toHaveBeenCalledWith(expect.anything(), expect.stringContaining('Check the mobile layout too.'));
+    expect(providerFrames).toContainEqual({ toolResponse: { functionResponses: [
+      { id: 'steer', name: 'run_task', response: { result: { runId: expect.any(String), status: 'steered' } } },
+    ] } });
+  });
+  const midCallReply = 'I can confirm the mobile layout';
+  await read(await request(threadPath + '/messages', 'POST', { content: midCallReply }, member.token), 201);
+  await vi.waitFor(() => expect(providerFrames).toContainEqual({
+    realtimeInput: { text: expect.stringMatching(new RegExp(`^\\[THREAD UPDATE\\].*Alex.*${midCallReply}`)) },
+  }));
+  time += 1000;
+  await worker.tick();
+  await vi.waitFor(() => {
+    expect(providerFrames).toContainEqual({ realtimeInput: { text: expect.stringMatching(
+      /^\[INTERNAL UPDATE\].*\nThe preview is ready\.\nInteractive cards posted: Preview checks/,
+    ) } });
+    expect(clientFrames.filter(frame => JSON.stringify(frame) === JSON.stringify(taskStatus('completed')))).toHaveLength(1);
+  });
+  provider.send(JSON.stringify({ serverContent: { inputTranscription: { text: 'One last detail: ship it on Tuesday.' }, turnComplete: true } }));
   const closed = once(client, 'close');
+  await vi.waitFor(() => expect(clientFrames).toContainEqual({ type: 'transcript', line: expect.objectContaining({
+    text: expect.stringContaining('ship it on Tuesday'),
+  }) }));
+  const updates = providerFrames.map(frame => JSON.stringify(frame)).filter(frame => frame.includes('[INTERNAL UPDATE]') || frame.includes('[THREAD UPDATE]'));
+  expect(updates.filter(frame => frame.includes('The preview is ready.'))).toHaveLength(1);
+  expect(updates.join('\n')).not.toMatch(/Decision posted|Working on:|Your task finished:/);
   client.send(JSON.stringify({ type: 'end' }));
   await closed;
   expect(providerFrames).toContainEqual({ realtimeInput: { audioStreamEnd: true } });
@@ -324,10 +400,21 @@ it('proxies Gemini Live, persists a recap, and authorizes root and reply calls w
     expect.objectContaining({ id: opened.messageId, kind: 'call', callMeta: { status: 'ended', transcript: ended.transcript,
       agentName: 'Main', startedAt: ended.startedAt, endedAt: ended.endedAt } }),
     expect.objectContaining({ kind: 'agent_reply', actorId: agentId, content: 'Decision posted' }),
-    expect.objectContaining({ kind: 'system', dispatchedAgents: [expect.objectContaining({ agentId })] }),
+    expect.objectContaining({ kind: 'system', authorName: 'Main', content: 'Working on: Check the preview',
+      dispatchedAgents: [expect.objectContaining({ agentId })] }),
+    expect.objectContaining({ kind: 'agent_reply', actorId: agentId, content: 'The preview is ready.' }),
   ]));
 
-  const threadPath = `/threads/${opened.threadId}`;
+  const followup = await read<Message>(await request(threadPath + '/messages', 'POST', { content: `@${agentId} what did we decide?` }), 201);
+  const followupId = followup.dispatchedAgents[0]?.runId;
+  await vi.waitFor(async () => {
+    const run = await store.query(reader => reader.one('runs', { id: followupId, threadId: opened.threadId }));
+    expect(run?.dispatchPacket).toContain('unseen thread history');
+    expect(run?.dispatchPacket).toContain('Earlier voice conversation');
+    expect(run?.dispatchPacket).toContain('ship it on Tuesday');
+    expect(run?.dispatchPacket).toContain('Goodbye');
+  });
+  expect(await read<Run>(await request(`/runs/${followupId}`))).not.toHaveProperty('voiceContext');
   await read(await request(threadPath + '/messages', 'POST', { content: 'I was here' }, member.token), 201);
   await read(await request(threadPath + '/resolve', 'POST'));
   await read(await request(`/channels/inbox/agents/${agentId}/policy`, 'PUT', { invokePolicy: 'channel_members' }));

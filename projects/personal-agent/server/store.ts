@@ -401,7 +401,7 @@ const tables = {
   sessions: { name: 'thread_agent_sessions', keys: ['id'], order: 'generation',
     columns: 'id workspace_id thread_id target_id harness generation sandbox_id conversation_id covered_through_at covered_through_msg_id state created_at retired_at' },
   runs: { name: 'runs', keys: ['id'], order: 'created_at, id',
-    columns: 'id workspace_id owner_id channel_id parent_run_id depth idempotency_key new_conversation correlation_token target_id adapter harness status input output error remote_run remote_cursor dispatch_owner dispatch_lease_expires_at created_at updated_at completed_at thread_id trigger_message_id session_id input_through_at input_through_msg_id dispatch_packet control purpose causation_event_id chain_depth command_round private_turn run_grant' },
+    columns: 'id workspace_id owner_id channel_id parent_run_id depth idempotency_key new_conversation correlation_token target_id adapter harness status input output error remote_run remote_cursor dispatch_owner dispatch_lease_expires_at created_at updated_at completed_at thread_id trigger_message_id session_id input_through_at input_through_msg_id dispatch_packet voice_context control purpose causation_event_id chain_depth command_round private_turn run_grant' },
   messages: { name: 'messages', keys: ['id'], order: 'created_at, id',
     columns: 'id channel_id run_id author_type author_name content ui_blocks created_at thread_id parent_message_id kind actor_type actor_id owner_user_id producing_session_id mentions dispatched_agents widget_meta call_meta' },
   events: { name: 'run_events', keys: ['id'], order: 'run_id, seq',

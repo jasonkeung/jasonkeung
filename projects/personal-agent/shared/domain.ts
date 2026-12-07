@@ -283,6 +283,7 @@ export interface Run extends Ownership {
   inputThroughAt?: string;
   inputThroughMsgId?: string;
   dispatchPacket?: string;
+  voiceContext?: string;
   causationEventId?: string;
   chainDepth?: number;
   commandRound?: number;

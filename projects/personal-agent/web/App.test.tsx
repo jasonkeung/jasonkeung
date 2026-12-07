@@ -682,6 +682,15 @@ it('starts calls from both composers and renders live captions, mute and text nu
     });
     expect(bar.getByText('Listening')).toBeVisible();
     expect(bar.getByText('Main: Ready to talk.')).toBeVisible();
+    await act(async () => {
+      sockets[0].receive({ type: 'tool', name: 'run_task', status: 'running' });
+      sockets[0].receive({ type: 'tool', name: 'post_thread_reply', status: 'completed' });
+      sockets[0].receive({ type: 'tool', name: 'run_task', status: 'completed', pending: true });
+    });
+    expect(bar.getByText('Working on task')).toBeVisible();
+    await act(async () => sockets[0].receive({ type: 'tool', name: 'run_task', status: 'completed' }));
+    expect(bar.getByText('Task completed')).toBeVisible();
+    expect(bar.queryByText('Working on task')).not.toBeInTheDocument();
     fireEvent.click(bar.getByRole('button', { name: 'Mute mic' }));
     expect(track.enabled).toBe(false);
     fireEvent.change(bar.getByRole('textbox', { name: 'Text nudge' }), { target: { value: 'Check the preview' } });
