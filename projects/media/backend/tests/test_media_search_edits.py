@@ -8,7 +8,16 @@ from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
 from media import auth as media_auth
-from media.captions import format_srt, format_vtt, rebase_utterances_for_clips
+from media.captions import (
+    format_srt,
+    format_vtt,
+    has_oversized_cue,
+    join_tokens,
+    rebase_utterances_for_clips,
+    split_long_cues,
+    split_utterance_into_cues,
+    weighted_length,
+)
 from media.providers import (
     DecisionReranker,
     EmbeddingProvider,
@@ -17,7 +26,7 @@ from media.providers import (
     ProviderNotConfiguredError,
     TranslationProvider,
 )
-from media.router import _needs_translation, router
+from media.router import _cached_track_stale, _extract_caption_cue_texts, _needs_translation, router
 from media.storage import BlobStore, derivative_key, edit_output_key, keyframe_key
 from supabase_auth import AuthVerificationError
 from tests.fake_pg import FakePostgres
@@ -209,6 +218,108 @@ def test_format_vtt_srt_timestamps_speakers_and_empty():
     assert format_srt([]) == ""
 
 
+def test_join_tokens_and_weighted_length():
+    assert join_tokens(["hello", ",", "world", "!"]) == "hello, world!"
+    assert join_tokens(["(", "Hôm", "nay", ")", "今", "日", "好", "熱"]) == "(Hôm nay) 今日好熱"
+    assert join_tokens(["today", "「", "很", "熱", "」"]) == "today 「很熱」"
+    assert weighted_length("Aé 中あカ한，Ｚ") == 15
+
+
+def test_split_timed_english_cues_at_pauses_and_duration():
+    tokens = "Several people watched the waves break. Others crossed the long trail above the shoreline.".split()
+    words = [
+        {
+            "text": token,
+            "start_ms": index * 900 + (600 if index >= 6 else 0),
+            "end_ms": index * 900 + (600 if index >= 6 else 0) + 800,
+        }
+        for index, token in enumerate(tokens)
+    ]
+    row = utterance(ASSET_A, 0, words[-1]["end_ms"], " ".join(tokens), speaker="Alice", words=words[::-1])
+
+    cues = split_utterance_into_cues(row)
+
+    assert " ".join(cue["text"] for cue in cues) == row["text"]
+    assert all(weighted_length(cue["text"]) <= 42 for cue in cues)
+    assert all(0 < cue["end_ms"] - cue["start_ms"] <= 4500 for cue in cues)
+    assert any(cue["end_ms"] == words[5]["end_ms"] for cue in cues)
+    assert any(cue["start_ms"] == words[6]["start_ms"] for cue in cues)
+    assert all((cue["speaker"], cue["language"]) == ("Alice", "en") for cue in cues)
+
+
+def test_split_timed_pause_at_exact_threshold_and_preserve_very_short_text():
+    row = {
+        "start_ms": 100,
+        "end_ms": 2000,
+        "text": "The tide is out for now.",
+        "words": [
+            {"w": "The tide is out", "start_ms": 0, "end_ms": 500},
+            {"w": "for now", "start_ms": 1200, "end_ms": 2300},
+        ],
+    }
+    assert split_utterance_into_cues(row) == [
+        {"start_ms": 100, "end_ms": 2000, "text": row["text"]},
+    ]
+    assert split_utterance_into_cues({**row, "text": "The tide is out, for now."}) == [
+        {"start_ms": 100, "end_ms": 500, "text": "The tide is out"},
+        {"start_ms": 1200, "end_ms": 2000, "text": "for now"},
+    ]
+
+
+def test_split_timed_cantonese_cues_join_and_convert_word_tokens():
+    text = "今日我哋講廣東話，好多人喺度聽。"
+    tokens = "今日我哋讲广东话，好多人喺度听。"
+    row = utterance(
+        ASSET_A, 100, 8000, text, language="zh-Hant",
+        words=[
+            {"w": token, "start_ms": index * 500, "end_ms": (index + 1) * 500}
+            for index, token in enumerate(tokens)
+        ],
+    )
+
+    cues = split_utterance_into_cues(row)
+
+    assert len(cues) > 1
+    assert "".join(cue["text"] for cue in cues) == text
+    assert cues[0]["start_ms"] == 100
+    assert all(0 < cue["end_ms"] - cue["start_ms"] <= 4500 for cue in cues)
+
+
+@pytest.mark.parametrize(
+    ("text", "separator"),
+    [
+        ("The afternoon light covered the quiet harbour. Several boats were already returning from the sea.", " "),
+        ("今日天氣好好，我哋一齊去海邊散步。行到碼頭嗰陣見到幾艘漁船準備返嚟。", ""),
+    ],
+)
+def test_split_long_cues_preserves_text_and_distributes_time_proportionally(text, separator):
+    source = {"start_ms": 100, "end_ms": 6100, "text": text, "speaker": "Alice"}
+    cues = split_long_cues([source])
+
+    assert len(cues) > 1
+    assert separator.join(cue["text"] for cue in cues) == text
+    assert cues[0]["start_ms"] == 100
+    assert cues[-1]["end_ms"] == 6100
+    assert all(left["end_ms"] == right["start_ms"] for left, right in zip(cues, cues[1:]))
+    weights = [weighted_length(cue["text"]) for cue in cues]
+    for cue, weight in zip(cues, weights, strict=True):
+        assert 0 < weight <= 48
+        assert cue["end_ms"] - cue["start_ms"] == pytest.approx(6000 * weight / sum(weights), abs=1)
+        assert cue["speaker"] == "Alice"
+
+    tiny = split_long_cues([{**source, "end_ms": 102}])
+    assert len(tiny) == 2
+    assert [cue["end_ms"] - cue["start_ms"] for cue in tiny] == [1, 1]
+
+
+def test_unbreakable_caption_does_not_trigger_cache_repair():
+    url = "https://example.test/" + "x" * 100
+    cue = {"start_ms": 0, "end_ms": 2000, "text": url}
+    assert split_long_cues([cue]) == [cue]
+    assert not has_oversized_cue([url])
+    assert has_oversized_cue(["好熱" * 25])
+
+
 def test_rebase_utterances_slices_clamps_and_rebases_two_clips():
     clips = [
         {"asset_id": "a", "start_ms": 1000, "end_ms": 4000},
@@ -250,6 +361,27 @@ def test_rebase_word_level_trims_to_clip_boundaries():
     }
     assert rebase_utterances_for_clips(clips, utterances_by_asset) == [
         {"start_ms": 500, "end_ms": 3000, "text": "two three", "speaker": "A"}
+    ]
+
+
+def test_rebase_joins_cjk_and_splits_on_the_stitched_timeline():
+    clips = [
+        {"asset_id": ASSET_B, "start_ms": 200, "end_ms": 1200},
+        {"asset_id": ASSET_A, "start_ms": 100, "end_ms": 5200},
+    ]
+    text = "今日好熱我哋去食飯"
+    words = [
+        {"w": token, "start_ms": index * 600, "end_ms": (index + 1) * 600}
+        for index, token in enumerate(text)
+    ]
+    by_asset = {ASSET_A: [utterance(ASSET_A, 0, 5400, text, language="zh-Hant", words=words)]}
+
+    assert rebase_utterances_for_clips(clips, by_asset) == [
+        {"start_ms": 1000, "end_ms": 6100, "text": text, "language": "zh-Hant"},
+    ]
+    assert rebase_utterances_for_clips(clips, by_asset, split=True) == [
+        {"start_ms": 1000, "end_ms": 5100, "text": "今日好熱我哋去", "language": "zh-Hant"},
+        {"start_ms": 5100, "end_ms": 6100, "text": "食飯", "language": "zh-Hant"},
     ]
 
 
@@ -667,6 +799,64 @@ def test_asset_captions_original_formats_and_cache(setup):
     assert len(tables["media_caption_tracks"]) == height
 
 
+@pytest.mark.parametrize(
+    ("speakers", "expected"),
+    [
+        (("SPEAKER_00", "SPEAKER_00"), ["first words", "second sentence"]),
+        (("SPEAKER_00", "SPEAKER_01"), ["SPEAKER_00: first words", "SPEAKER_01: second sentence"]),
+        (("Alice", "Bob"), ["Alice: first words", "Bob: second sentence"]),
+        (("Alice", "Alice"), ["Alice: first words", "Alice: second sentence"]),
+    ],
+)
+def test_asset_and_edit_caption_speaker_labels(setup, speakers, expected):
+    client, _, tables, _, _ = setup
+    for row, speaker in zip(tables["media_utterances"][:2], speakers, strict=True):
+        row.update(speaker=None, diarization_label=speaker)
+    edit = create_edit(
+        client, new_token(client, "edits:write")["token"],
+        clips=[{"asset_id": ASSET_A, "start_ms": 0, "end_ms": 4000}],
+    ).json()
+    read = new_token(client, "catalog:read")["token"]
+    for path in (f"assets/{ASSET_A}/captions", f"edits/{edit['id']}/captions"):
+        response = client.get(path, headers=bearer(read))
+        assert response.status_code == 200, response.text
+        assert [block.splitlines()[-1] for block in response.json()["content"].split("\n\n")[1:]] == expected
+
+
+@pytest.mark.parametrize("translate", [False, True])
+def test_oversized_cached_track_repairs_and_only_translates_when_needed(setup, translate):
+    client, _, tables, _, app = setup
+    long_text = "Along the rocky coastline, the afternoon wind blew across the harbour as the fishing boats returned."
+    source = "今日我哋返到碼頭。" if translate else long_text
+    tables["media_utterances"][:] = [
+        utterance(ASSET_A, 0, 4000, source, language="zh-Hant" if translate else "en"),
+    ]
+    oversized = format_vtt([{"start_ms": 0, "end_ms": 4000, "text": long_text}])
+    assert _cached_track_stale(oversized, "en")
+    tables["media_caption_tracks"].append({
+        "id": "stale-track", "owner_id": OWNER, "asset_id": ASSET_A,
+        "language": "en", "format": "vtt", "include_background": False, "content": oversized,
+    })
+    provider = create_autospec(TranslationProvider, instance=True)
+    provider.translate_cues.side_effect = lambda cues, language: [{**cues[0], "text": long_text}]
+    app.state.media_translation_provider = provider
+    read = new_token(client, "catalog:read")["token"]
+    path = f"assets/{ASSET_A}/captions"
+    response = client.get(path, params={"language": "en"}, headers=bearer(read))
+
+    assert response.status_code == 200, response.text
+    content = response.json()["content"]
+    texts = _extract_caption_cue_texts(content)
+    assert len(texts) > 1
+    assert " ".join(texts) == long_text
+    assert all(weighted_length(text) <= 48 for text in texts)
+    assert not _cached_track_stale(content, "en")
+    assert tables["media_caption_tracks"][0]["id"] == "stale-track"
+    assert tables["media_caption_tracks"][0]["content"] == content
+    assert client.get(path, params={"language": "en"}, headers=bearer(read)).json() == response.json()
+    assert provider.translate_cues.call_count == int(translate)
+
+
 def test_asset_captions_translated_and_cached(setup):
     client, _, tables, _, app = setup
     fake = FakeTranslationProvider()
@@ -763,8 +953,6 @@ def test_caption_content_checks_even_when_language_tag_matches(source, text, tar
 
 
 def test_cached_track_stale_ignores_speaker_names_and_catches_all_languages():
-    from media.router import _cached_track_stale
-
     assert not _cached_track_stale("WEBVTT\n\n00:00:00.000 --> 00:00:02.000\n陳先生: Hello there", "en")
     assert _cached_track_stale("WEBVTT\n\n00:00:00.000 --> 00:00:02.000\n陳先生: 你好", "en")
     assert _cached_track_stale("WEBVTT\n\n00:00:00.000 --> 00:00:02.000\nAlice: 广东话", "zh-Hant")

@@ -3,7 +3,7 @@ import { ChevronLeft, ChevronRight, Download, Film, Images, X } from 'lucide-rea
 import { Button } from '@jasonkeung/design-system/button';
 import { assetPath, mediaRequest, presignedUrl } from './api';
 import { captureDay, displayDate, readableMetadata } from './format';
-import { useCaptions } from './captions';
+import { useCaptions, useSyncVideoTrack } from './captions';
 import CaptionsBar from './CaptionsBar';
 import TranscriptPanel from './TranscriptPanel';
 import { Dialog, DialogClose, DialogContent, DialogTitle } from '@jasonkeung/design-system/dialog';
@@ -16,12 +16,14 @@ function AssetPreview({ token, asset, video, initialTimeMs, seekKey }) {
   const [lookupError, setLookupError] = useState(false);
   const [captionsOn, setCaptionsOn] = useState(false);
   const videoRef = useRef(null);
+  const trackRef = useRef(null);
   const captions = useCaptions(token, `${assetPath(asset.id)}/captions`, video && captionsOn);
   const kind = video ? 'proxy' : 'thumbnail';
   const hasPreview = preview !== null;
   const derivative = preview?.derivatives?.[kind];
   const signedPreview = presignedUrl(derivative?.url);
   const src = original || signedPreview;
+  const syncTrack = useSyncVideoTrack(videoRef, trackRef, video && captionsOn, captions.trackUrl, src);
   const loadFailed = Boolean(src && failed === src);
   const processing = ['pending', 'processing'].includes(derivative?.status ?? 'pending');
   const PreviewIcon = video ? Film : Images;
@@ -75,7 +77,10 @@ function AssetPreview({ token, asset, video, initialTimeMs, seekKey }) {
             onError={() => setFailed(src)}
             onLoadedMetadata={(event) => { if (initialTimeMs != null) event.currentTarget.currentTime = initialTimeMs / 1000; }}
             className="aspect-video max-h-[55dvh] w-full">
-            {captions.trackUrl && <track kind="subtitles" src={captions.trackUrl} srcLang={captions.trackLang} label={captions.trackLabel} default />}
+            {captions.trackUrl && (
+              <track key={captions.trackUrl} ref={trackRef} kind="subtitles" src={captions.trackUrl}
+                srcLang={captions.trackLang} label={captions.trackLabel} default onLoad={syncTrack} />
+            )}
           </video>
         ) : (
           <img src={src} alt={asset.filename} referrerPolicy="no-referrer" onError={() => setFailed(src)} className="aspect-video max-h-[55dvh] w-full object-contain" />

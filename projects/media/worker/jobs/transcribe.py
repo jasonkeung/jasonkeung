@@ -72,7 +72,9 @@ def _utterance(
             word_start = max(start, word_start)
             word_end = min(end, word_end)
             if word_end > word_start:
-                clean_words.append({"w": token, "start_ms": word_start, "end_ms": word_end})
+                clean_words.append({
+                    "w": to_traditional_chinese(token), "start_ms": word_start, "end_ms": word_end
+                })
     return {
         "start_ms": start,
         "end_ms": end,

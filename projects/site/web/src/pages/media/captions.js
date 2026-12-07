@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import { mediaRequest } from './api';
 
 export const captionLanguages = [
@@ -38,11 +38,15 @@ export function useCaptions(token, captionsPath, enabled) {
       .then(({ content, language: resolved }) => {
         if (controller.signal.aborted) return;
         if (urlRef.current) URL.revokeObjectURL(urlRef.current);
-        const url = URL.createObjectURL(new Blob([content], { type: 'text/vtt' }));
+        const hasCues = typeof content === 'string' && content.includes('-->');
+        const url = hasCues
+          ? URL.createObjectURL(new Blob([content], { type: 'text/vtt;charset=utf-8' }))
+          : null;
         urlRef.current = url;
         setTrackUrl(url);
         setTrackLang(resolved || language);
-        setStatus(null);
+        setStatus(hasCues ? null : 'empty');
+        setError(null);
       })
       .catch((failure) => {
         if (controller.signal.aborted) return;
@@ -58,4 +62,41 @@ export function useCaptions(token, captionsPath, enabled) {
   const trackLabel = captionLanguages.find(({ code }) => code === trackLang)?.label;
   const activeTrackUrl = enabled && trackLang === language ? trackUrl : null;
   return { language, setLanguage, trackUrl: activeTrackUrl, trackLang, trackLabel, status, error };
+}
+
+export function useSyncVideoTrack(videoRef, trackRef, enabled, trackUrl, mediaSrc) {
+  const syncTrack = useCallback(() => {
+    const tracks = Array.from(videoRef.current?.textTracks ?? []);
+    const element = trackRef.current;
+    const active = enabled && trackUrl && element && (
+      element.track
+      ?? tracks.find((track) => track.label === element.label && track.language === element.srclang)
+      ?? tracks.find((track) => track.label === element.label || track.language === element.srclang)
+      ?? tracks.at(-1)
+    );
+    for (const track of tracks) {
+      track.mode = track === active ? 'showing' : 'disabled';
+    }
+    if (active && !tracks.includes(active)) active.mode = 'showing';
+  }, [enabled, trackUrl, trackRef, videoRef]);
+
+  useEffect(() => {
+    const video = videoRef.current;
+    const tracks = video?.textTracks;
+    const element = trackRef.current;
+    const activeTrack = element?.track;
+    syncTrack();
+    video?.addEventListener('loadedmetadata', syncTrack);
+    tracks?.addEventListener?.('addtrack', syncTrack);
+    // React does not attach a listener for the non-bubbling load event on <track>.
+    element?.addEventListener('load', syncTrack);
+    return () => {
+      video?.removeEventListener('loadedmetadata', syncTrack);
+      tracks?.removeEventListener?.('addtrack', syncTrack);
+      element?.removeEventListener('load', syncTrack);
+      if (activeTrack) activeTrack.mode = 'disabled';
+    };
+  }, [mediaSrc, syncTrack, trackRef, videoRef]);
+
+  return syncTrack;
 }

@@ -32,7 +32,14 @@ from .auth import (
     require_scope,
     token_hash,
 )
-from .captions import format_srt, format_vtt, rebase_utterances_for_clips
+from .captions import (
+    format_srt,
+    format_vtt,
+    has_oversized_cue,
+    rebase_utterances_for_clips,
+    split_long_cues,
+    split_utterance_into_cues,
+)
 from .catalog import AssetRegistration, AssetStatus, MediaType, media_format
 from .config import configured_blob_store
 from .indexing import invalidate_captions, refresh_transcript_index
@@ -642,20 +649,20 @@ def _source_language(utterances: list[dict]) -> str:
     return "en"
 
 
+def _strip_single_unnamed_speaker(cues: list[dict]) -> list[dict]:
+    speakers = {cue["speaker"] for cue in cues if cue.get("speaker")}
+    if len(speakers) == 1 and re.fullmatch(r"SPEAKER_\d+", next(iter(speakers))):
+        return [{key: value for key, value in cue.items() if key != "speaker"} for cue in cues]
+    return cues
+
+
 def _cues_from_utterances(utterances: list[dict]) -> list[dict]:
     cues = []
     for utterance in utterances:
-        cue = {
-            "start_ms": utterance["start_ms"],
-            "end_ms": utterance["end_ms"],
-            "text": utterance["text"],
-            "language": utterance.get("language"),
-        }
         speaker = utterance.get("speaker") or utterance.get("diarization_label")
-        if speaker:
-            cue["speaker"] = speaker
-        cues.append(cue)
-    return cues
+        source = {**utterance, "speaker": speaker} if speaker else utterance
+        cues.extend(split_utterance_into_cues(source))
+    return _strip_single_unnamed_speaker(cues)
 
 
 def _caption_track(
@@ -932,7 +939,7 @@ def _needs_translation(utterances: list[dict], cues: list[dict], target_language
     return False
 
 
-def _cached_track_stale(content: str, target_language: str) -> bool:
+def _cached_track_has_language_leak(content: str, target_language: str) -> bool:
     cue_texts = _extract_caption_cue_texts(content)
     if target_language == "en":
         return any(
@@ -944,6 +951,14 @@ def _cached_track_stale(content: str, target_language: str) -> bool:
     if target_language == "vi":
         return any(HAN_RE.search(text) or _VIET_ENGLISH_HINT.search(text) for text in cue_texts)
     return False
+
+
+def _cached_track_needs_resplit(content: str) -> bool:
+    return has_oversized_cue(_extract_caption_cue_texts(content))
+
+
+def _cached_track_stale(content: str, target_language: str) -> bool:
+    return _cached_track_has_language_leak(content, target_language) or _cached_track_needs_resplit(content)
 
 
 def _render_caption_track(
@@ -978,10 +993,14 @@ def _render_caption_track(
         else:
             source_cues = cues
             should_cache = True
-            if stale_cache or _needs_translation(utterances, cues, resolved_language):
+            language_stale = cached is not None and _cached_track_has_language_leak(
+                cached["content"], resolved_language
+            )
+            if language_stale or _needs_translation(utterances, cues, resolved_language):
                 cues = _translated_cues(_translation_provider(request), cues, resolved_language)
                 if current_cues is not None and current_cues() != source_cues:
                     should_cache = False
+            cues = split_long_cues(cues)
             content = format_vtt(cues) if format == "vtt" else format_srt(cues)
             if should_cache:
                 db.execute(
@@ -1267,7 +1286,9 @@ def get_edit_captions(
             for asset_id in dict.fromkeys(clip["asset_id"] for clip in clips)
         }
         _attach_speakers(db, principal, [row for rows in by_asset.values() for row in rows])
-        return rebase_utterances_for_clips(clips, by_asset, exclude_background=not include_background)
+        return _strip_single_unnamed_speaker(
+            rebase_utterances_for_clips(clips, by_asset, exclude_background=not include_background, split=True)
+        )
 
     cues = _load_edit_cues()
     return _render_caption_track(

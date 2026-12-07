@@ -347,12 +347,17 @@ class TranscribeTest(TestCase):
             "results": {
                 "channels": [{"detected_language": "yue"}],
                 "utterances": [
-                    {"start": 0, "end": 1, "transcript": "你好"},
+                    {
+                        "start": 0, "end": 1, "transcript": "广东话",
+                        "words": [{"word": "广东话", "start": 0, "end": 1}],
+                    },
                     {"start": 1, "end": 2, "transcript": "Hello", "language": "en-US"},
                 ],
             },
         })
         self.assertEqual([row["language"] for row in rows], ["zh-Hant", "en"])
+        self.assertEqual(rows[0]["text"], "廣東話")
+        self.assertEqual(rows[0]["words"], [{"w": "廣東話", "start_ms": 0, "end_ms": 1000}])
 
     def test_overlap_and_long_utterance_split(self):
         rows = [{"start_ms": i * 5000, "end_ms": (i + 1) * 5000, "text": str(i)} for i in range(8)]
