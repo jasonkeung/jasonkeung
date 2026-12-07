@@ -58,3 +58,14 @@ Our Remotion + Three.js/Canvas + procedural audio stack supports **four distinct
   - **Keep-Pitch-OFF speed lift:** To match the punchy, frantic TikTok AI narrator cadence (popularized by *"In this town" / "Huss Huss Huss"* edits), speed up a clean neural male voice (e.g., Edge `en-US-AndrewNeural`, ElevenLabs *Adam*, or Fish Audio) by **`1.25×–1.35×` with pitch unlocked** (`asetrate=48000*1.30,aresample=48000` in FFmpeg) and scale word timestamps by `1 / factor` so captions stay locked.
   - **Tight runtime:** Target **25–35 s** (~100–120 words pre-speedup) over a subtle, low-volume ambient synth pulse bed.
 - **Slideshow variant:** For ultra-fast breaking news without a live demo, export the same Volume-inspired editorial card system as **5–10 static `9:16` PNG slides** (Hook → Plain-English Why → Key Stat/Diagram → Hardware & Cost → How to Try It).
+
+---
+
+## Optional Escalation Ladder: Blender Bones & Neural Video Polish
+
+Keep the factory **`$0` and deterministic by default**. Escalate to heavier 3D or generative video only on hero/hook beats once script, pacing, and blocking are proven:
+
+1. **Tier 1 — Default (`$0`, deterministic):** Pure 2D SVG/Canvas or Three.js in Remotion. Stay here for CS/math explainers, physics/meme loops, live tech demos, charts, and stylized sims where code already looks crisp.
+2. **Tier 2 — Complex Shapes & Rigs (Blender `bpy`):** Use headless Blender when Three.js primitives aren't enough—either export `.glb` assets back into Three.js (`$0`), or render flat-shaded 3D blocking ("bones") with exact camera paths and timing.
+3. **Tier 3 — Selective Neural Polish (OpenRouter `/api/v1/videos`):** Upgrade specific hero shots or organic 3D cutaways (e.g., Format 2 anatomy/mechanical scenes or Format 1 hooks) using `OPENROUTER_API_KEY`—no extra vendor keys needed—then composite the resulting MP4 back under Remotion (`<OffthreadVideo>` + `OverlayHUD` + `−14 LUFS` audio) so captions, numbers, and charts stay razor-sharp. See `projects/tiny-world/RENDER_WORKFLOW.md` for the exact 4-step recipe and verified costs.
+- **Upstream Hook & Format Briefing:** When picking hooks and deciding which new Remotion templates to build (e.g., `Before & After` or `Ranking` slideshows), ground openings on live outlier data (such as `docs/resources/tiktok-viral-hooks-dec-2026.md` or Volume's MCP library) and translate talking-head patterns into our faceless visual grammar rather than copying talking-head layouts literally.

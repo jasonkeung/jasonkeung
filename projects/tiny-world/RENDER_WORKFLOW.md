@@ -41,3 +41,46 @@ Use `angle` or `vulkan` on a compatible GPU host, or `metal` for ANGLE/Metal on
 macOS. Linux runs set `TMPDIR=/tmp` for Chromium's socket paths and clean
 their own temporary bundle and browser files. Use `--keep-tmp` to retain the
 run directory for debugging, including the props JSON and individual stills.
+
+## Optional neural polish pass (OpenRouter `/api/v1/videos`)
+
+Use this only as a selective polish pass after `--mode vo` and 3D blocking are
+approved. Everything runs through the existing `OPENROUTER_API_KEY` (loaded from
+the environment or `~/.config/tiny-world/.env`), with Remotion staying on top
+for captions, charts, HUD overlays, and `−14 LUFS` audio mastering.
+
+### Verified workflow (`3D bones → neural render → Remotion composite`)
+
+1. **Export clean 3D bones (no HUD):** Render the target shot with
+   `renderLayer: { kind: 'bones' }` (available on `CoffeeStreet`) at `540×960`
+   (`--scale 0.5`) to get HUD-less keyframes (`first_frame` / `last_frame`) or a
+   rough blocking clip. Keep `--concurrency 2` under `--gl swangle` on CPU boxes
+   to avoid software-WebGL OOMs.
+2. **Restyle `first_frame` before animating (I2V):** Passing a raw low-poly 3D
+   still directly into `frame_images` forces the video model to start on flat 3D
+   pixels and morph into the stylized look mid-clip. Run a cheap image-to-image
+   restyle (`~$0.02`) on `bones-first.png` first so Frame 0 already matches the
+   target look.
+3. **Generate via OpenRouter `POST /api/v1/videos`:** Submit the async job, poll
+   `GET /api/v1/videos/{id}`, and download `/content` (cache clips under `out/`
+   so reruns do not re-bill).
+   - **Image-to-video (`frame_images`):** Accepts inline `data:image/png;base64,...`
+     URIs. Verified benchmark: `alibaba/wan-3.0` (`720×1280`, 5s, native audio)
+     completed in ~103s for **`$0.30` (`$0.06/s`)**; `bytedance/seedance-2.5-flash`
+     and `alibaba/wan-3.0-prime` are alternatives for tighter reference locking.
+   - **Video-to-video (`input_references[].video_url`):** Models such as
+     `black-forest-labs/flux-video-edit` (`$0.03/s`) and `alibaba/wan-3.0`
+     require a **public/presigned HTTPS URL** for video inputs (base64 video
+     data URIs are rejected with `400` or fail mid-job).
+4. **Composite back into Remotion:** Pass
+   `renderLayer: { kind: 'composite', videoSrc, startFrame, videoVolume }` to
+   render `<OffthreadVideo>` underneath `OverlayHUD` + voiceover + SFX, then
+   apply the standard two-pass `−14 LUFS` loudness normalization. Because
+   compositing skips `<ThreeCanvas>`, `1080×1920` renders significantly faster
+   than software WebGL (~48s for a 5s clip at `--concurrency 2`).
+
+Reference runner for Coffee Street Shot 0:
+
+```bash
+node projects/tiny-world/experiment-openrouter-video.mjs <bones|generate|composite|compare|all>
+```
