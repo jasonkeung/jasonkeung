@@ -152,6 +152,9 @@ class FakeQueue:
     def assets_missing_transcript_index(self, owner_id, *, require_embeddings):
         return []
 
+    def assets_missing_word_timestamps(self, owner_id):
+        return []
+
     def library_stats(self, owner_id):
         return {"assets_by_type": {"video": len(self.assets)}}
 
