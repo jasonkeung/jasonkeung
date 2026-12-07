@@ -444,12 +444,12 @@ class MediaQueue:
             row = conn.execute(
                 f"""
                 UPDATE media_jobs
-                SET status = CASE WHEN {refreshed} THEN 'queued' ELSE %s END,
-                    error = CASE WHEN {refreshed} THEN NULL ELSE %s END,
-                    available_at = CASE WHEN {refreshed} THEN now() ELSE COALESCE(%s, available_at) END,
-                    worker_id = CASE WHEN {refreshed} THEN NULL ELSE %s END,
-                    claimed_at = CASE WHEN {refreshed} THEN NULL ELSE %s END,
-                    finished_at = CASE WHEN {refreshed} THEN NULL ELSE %s END,
+                SET status = CASE WHEN {refreshed} THEN 'queued' ELSE %s::text END,
+                    error = CASE WHEN {refreshed} THEN NULL ELSE %s::text END,
+                    available_at = CASE WHEN {refreshed} THEN now() ELSE COALESCE(%s::timestamptz, available_at) END,
+                    worker_id = CASE WHEN {refreshed} THEN NULL ELSE %s::text END,
+                    claimed_at = CASE WHEN {refreshed} THEN NULL ELSE %s::timestamptz END,
+                    finished_at = CASE WHEN {refreshed} THEN NULL ELSE %s::timestamptz END,
                     attempts = CASE WHEN {refreshed} THEN 0 ELSE attempts END,
                     payload = CASE WHEN {refreshed} THEN payload - 'refresh_requested' ELSE payload END
                 WHERE id = %s
