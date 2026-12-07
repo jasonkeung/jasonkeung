@@ -6,7 +6,7 @@ import type { VoiceSession } from '../../shared/domain.js';
 import { errorMessage, type Client } from '../api.js';
 
 type CallState = { session: VoiceSession; agentName: string; phase: 'Connecting' | 'Listening' | 'Speaking';
-  captions: string[]; muted: boolean; tool?: string; ending?: boolean };
+  captions: string[]; muted: boolean; tool?: string; taskRunning?: boolean; ending?: boolean };
 type Media = {
   context: AudioContext;
   stream?: MediaStream;
@@ -55,7 +55,7 @@ function play(media: Media, data: string, finished: () => void) {
 }
 
 const toolLabels: Record<string, string> = {
-  post_thread_reply: 'Post thread reply', add_whiteboard_note: 'Add whiteboard note', delegate_to_agent: 'Delegate to agent',
+  run_task: 'Working on task', post_thread_reply: 'Post to thread', add_whiteboard_note: 'Update whiteboard',
 };
 
 export function useVoiceCall(client: Client, channelId: string, onChange: () => void) {
@@ -144,7 +144,14 @@ export function useVoiceCall(client: Client, channelId: string, onChange: () => 
           const label = toolLabels[frame.name] ?? 'Tool';
           const status = frame.status;
           const detail = 'detail' in frame && typeof frame.detail === 'string' ? ` (${frame.detail})` : '';
-          setCall(previous => previous && { ...previous, tool: `${label} · ${status}${detail}` });
+          if (frame.name === 'run_task') {
+            const taskRunning = status === 'running' || ('pending' in frame && frame.pending === true);
+            setCall(previous => previous && { ...previous, taskRunning,
+              tool: taskRunning ? label : `${status === 'completed' ? 'Task completed' : 'Task failed'}${detail}` });
+          } else {
+            setCall(previous => previous && !previous.taskRunning
+              ? { ...previous, tool: `${label} · ${status}${detail}` } : previous);
+          }
         } else if (frame.type === 'ended' && 'status' in frame && frame.status === 'failed') {
           setError('Voice connection ended unexpectedly.');
         }
