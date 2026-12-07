@@ -1,4 +1,5 @@
 import json
+from threading import Event, get_ident
 from unittest.mock import create_autospec
 from uuid import UUID, uuid4
 
@@ -440,21 +441,42 @@ def test_translation_provider_unconfigured_raises(monkeypatch):
     monkeypatch.delenv("OPENROUTER_API_KEY", raising=False)
     monkeypatch.delenv("MEDIA_EMBEDDING_API_KEY", raising=False)
     with pytest.raises(ProviderNotConfiguredError):
-        TranslationProvider.from_env().translate_cues([], "es")
+        TranslationProvider.from_env().translate_cues([{"text": "hi"}], "es")
+
+
+def test_translation_provider_empty_cues_skip_request():
+    def handler(request):
+        pytest.fail("Empty cues should skip the translation request")
+
+    with httpx.Client(transport=httpx.MockTransport(handler)) as http:
+        assert TranslationProvider(api_key=None, client=http).translate_cues([], "es") == []
+
+
+@pytest.mark.parametrize("option", ["batch_size", "max_workers"])
+def test_translation_provider_requires_positive_batch_options(option):
+    with pytest.raises(ValueError, match=option):
+        TranslationProvider(api_key="k", **{option: 0})
+
+
+def translation_response(translations):
+    return httpx.Response(
+        200,
+        json={"choices": [{"message": {"content": json.dumps({"translations": translations})}}]},
+    )
 
 
 def test_translation_provider_preserves_index_and_timings():
+    calling_thread = get_ident()
+
     def handler(request):
+        assert get_ident() == calling_thread
         assert "/chat/completions" in request.url.path
         body = json.loads(request.content)
         cues = json.loads(body["messages"][1]["content"])["cues"]
         translations = [
             {"index": cue["index"], "text": f"es:{cue['text']}"} for cue in cues
         ]
-        return httpx.Response(
-            200,
-            json={"choices": [{"message": {"content": json.dumps({"translations": translations})}}]},
-        )
+        return translation_response(translations)
 
     with httpx.Client(transport=httpx.MockTransport(handler)) as http:
         provider = TranslationProvider(api_key="k", client=http)
@@ -465,18 +487,118 @@ def test_translation_provider_preserves_index_and_timings():
 
 
 @pytest.mark.parametrize(
-    ("language", "instruction"),
-    [("en", "natural English only"), ("zh-Hant", "natural Traditional Chinese"), ("vi", "natural Vietnamese")],
+    ("language", "instruction", "translation", "expected"),
+    [
+        ("en", "natural English only", "Hello", "Hello"),
+        ("zh-Hant", "natural Traditional Chinese", "广东话", "廣東話"),
+        ("vi", "natural Vietnamese", "Xin chào", "Xin chào"),
+    ],
 )
-def test_translation_provider_uses_target_instructions_and_timeout(language, instruction):
+def test_translation_provider_uses_target_instructions_and_timeout(language, instruction, translation, expected):
     def handler(request):
         body = json.loads(request.content)
         assert instruction in body["messages"][0]["content"]
-        assert request.extensions["timeout"]["read"] == 30.0
-        return httpx.Response(200, json={"choices": [{"message": {"content": '{"translations":[]}'}}]})
+        assert request.extensions["timeout"]["read"] == 45.0
+        return translation_response([{"index": 0, "text": translation}])
 
     with httpx.Client(transport=httpx.MockTransport(handler)) as http:
-        assert TranslationProvider(api_key="k", client=http).translate_cues([], language) == []
+        provider = TranslationProvider(api_key="k", client=http)
+        assert provider.translate_cues([{"text": "hi"}], language) == [{"text": expected}]
+
+
+def test_translation_provider_batches_compact_payloads_and_preserves_order():
+    cues = [
+        {"text": str(index), "start_ms": index * 100, "end_ms": (index + 1) * 100, "speaker": f"S{index % 2}"}
+        for index in range(95)
+    ]
+    batches = []
+    last_batch_started = Event()
+
+    def handler(request):
+        messages = json.loads(request.content)["messages"]
+        batch = json.loads(messages[1]["content"])["cues"]
+        start = int(batch[0]["text"])
+        batches.append((start, len(batch)))
+        assert batch == [{"index": index, "text": str(start + index)} for index in range(len(batch))]
+        if start == 80:
+            last_batch_started.set()
+        if start == 0:
+            assert last_batch_started.wait(timeout=5), "Batches must run concurrently"
+        return translation_response([
+            {"index": cue["index"], "text": f"es:{cue['text']}"} for cue in reversed(batch)
+        ])
+
+    with httpx.Client(transport=httpx.MockTransport(handler)) as http:
+        result = TranslationProvider(api_key="k", client=http, batch_size=40).translate_cues(cues, "es")
+
+    assert sorted(batches) == [(0, 40), (40, 40), (80, 15)]
+    assert result == [{**cue, "text": f"es:{cue['text']}"} for cue in cues]
+
+
+@pytest.mark.parametrize("retry_succeeds", [True, False])
+def test_translation_provider_retries_only_missing_cues(retry_succeeds):
+    cues = [{"text": str(index)} for index in range(8)]
+    retries = []
+
+    def handler(request):
+        messages = json.loads(request.content)["messages"]
+        batch = json.loads(messages[1]["content"])["cues"]
+        if "STRICT REQUIREMENT" in messages[0]["content"]:
+            retries.append(batch)
+            if not retry_succeeds:
+                return translation_response([])
+        else:
+            batch = [cue for cue in batch if cue["text"] != "7"]
+        return translation_response([
+            {"index": cue["index"], "text": f"es:{cue['text']}"} for cue in batch
+        ])
+
+    with httpx.Client(transport=httpx.MockTransport(handler)) as http:
+        provider = TranslationProvider(api_key="k", client=http, batch_size=4)
+        if retry_succeeds:
+            assert provider.translate_cues(cues, "es") == [{"text": f"es:{cue['text']}"} for cue in cues]
+        else:
+            with pytest.raises(RuntimeError, match=r"Translation provider dropped a cue \(missing index 7\)"):
+                provider.translate_cues(cues, "es")
+
+    assert retries == [[{"index": 3, "text": "7"}]]
+
+
+@pytest.mark.parametrize("retry_succeeds", [True, False])
+def test_translation_provider_retries_only_leaking_cues(retry_succeeds):
+    cues = [{"text": "你好"}, {"text": "再見"}]
+    retries = []
+
+    def handler(request):
+        messages = json.loads(request.content)["messages"]
+        batch = json.loads(messages[1]["content"])["cues"]
+        if "STRICT REQUIREMENT" in messages[0]["content"]:
+            retries.append(batch)
+            return translation_response([{"index": 1, "text": "Goodbye" if retry_succeeds else "再見"}])
+        assert batch == [{"index": 0, "text": "你好"}, {"index": 1, "text": "再見"}]
+        return translation_response([{"index": 0, "text": "Hello"}, {"index": 1, "text": "再見"}])
+
+    with httpx.Client(transport=httpx.MockTransport(handler)) as http:
+        provider = TranslationProvider(api_key="k", client=http)
+        if retry_succeeds:
+            assert provider.translate_cues(cues, "en") == [{"text": "Hello"}, {"text": "Goodbye"}]
+        else:
+            with pytest.raises(RuntimeError, match="Translation output still contained untranslated characters for en"):
+                provider.translate_cues(cues, "en")
+
+    assert retries == [[{"index": 1, "text": "再見"}]]
+
+
+def test_translation_provider_accepts_string_indices_and_skips_malformed_entries():
+    def handler(request):
+        assert "STRICT REQUIREMENT" not in json.loads(request.content)["messages"][0]["content"]
+        return translation_response([
+            {"index": "0", "text": "Hello"}, None, "ignored", {"index": "invalid", "text": "ignored"},
+        ])
+
+    with httpx.Client(transport=httpx.MockTransport(handler)) as http:
+        provider = TranslationProvider(api_key="k", client=http)
+        assert provider.translate_cues([{"text": "你好"}], "en") == [{"text": "Hello"}]
 
 
 def test_translation_provider_key_precedence_and_openrouter_defaults(monkeypatch):

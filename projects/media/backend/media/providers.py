@@ -3,6 +3,7 @@
 import json
 import math
 import os
+from concurrent.futures import ThreadPoolExecutor
 from typing import Any
 
 import httpx
@@ -203,7 +204,7 @@ class DecisionReranker:
 
 
 class TranslationProvider:
-    """OpenAI-compatible caption translation via a single JSON chat call."""
+    """OpenAI-compatible caption translation in bounded batches."""
 
     def __init__(
         self,
@@ -212,10 +213,18 @@ class TranslationProvider:
         base_url: str = DEFAULT_TRANSLATION_BASE_URL,
         model: str = DEFAULT_TRANSLATION_MODEL,
         client: httpx.Client | None = None,
+        batch_size: int = 40,
+        max_workers: int = 4,
     ):
+        if batch_size < 1:
+            raise ValueError("batch_size must be at least 1")
+        if max_workers < 1:
+            raise ValueError("max_workers must be at least 1")
         self.api_key = api_key
         self.base_url = base_url.rstrip("/")
         self.model = model
+        self.batch_size = batch_size
+        self.max_workers = max_workers
         self._client = client
 
     @property
@@ -229,15 +238,17 @@ class TranslationProvider:
         return bool(self.api_key)
 
     @staticmethod
-    def _has_untranslated_leak(cues: list[dict], target_language: str) -> bool:
+    def _has_untranslated_leak(text: str, target_language: str) -> bool:
         if target_language == "en":
-            return any(HAN_RE.search(cue["text"]) or VIETNAMESE_RE.search(cue["text"]) for cue in cues)
+            return bool(HAN_RE.search(text) or VIETNAMESE_RE.search(text))
         if target_language == "vi":
-            return any(HAN_RE.search(cue["text"]) for cue in cues)
+            return bool(HAN_RE.search(text))
         return False
 
-    def _request_translations(self, cues: list[dict], indexed: list[dict], target_language: str, system_prompt: str) -> list[dict]:
-        response = self.client.post(
+    def _request_translations(
+        self, client: httpx.Client, texts: dict[int, str], target_language: str, system_prompt: str
+    ) -> dict[int, str]:
+        response = client.post(
             f"{self.base_url}/chat/completions",
             headers={"Authorization": f"Bearer {self.api_key}"},
             json={
@@ -250,14 +261,14 @@ class TranslationProvider:
                         "content": json.dumps(
                             {
                                 "target_language": target_language,
-                                "cues": indexed,
+                                "cues": [{"index": index, "text": text} for index, text in texts.items()],
                             },
                             ensure_ascii=False,
                         ),
                     },
                 ],
             },
-            timeout=30.0,
+            timeout=45.0,
         )
         response.raise_for_status()
         data = response.json()
@@ -268,29 +279,24 @@ class TranslationProvider:
         except (KeyError, ValueError, TypeError) as exc:
             raise RuntimeError("Translation provider returned malformed JSON") from exc
 
-        by_index = {item["index"]: item for item in translations}
-        translated: list[dict] = []
-        for index, cue in enumerate(cues):
-            item = by_index.get(index)
-            if item is None:
-                raise RuntimeError(
-                    "Translation provider dropped a cue "
-                    f"(missing index {index})"
-                )
-            text = str(item["text"])
-            if target_language == "zh-Hant":
-                text = to_traditional_chinese(text)
-            copy = dict(cue)
-            copy["text"] = text
-            translated.append(copy)
-        return translated
+        if not isinstance(translations, list):
+            raise RuntimeError("Translation provider returned malformed JSON")
+        by_index: dict[int, str] = {}
+        for item in translations:
+            if not isinstance(item, dict) or type(item.get("index")) not in (int, str):
+                continue
+            try:
+                index = int(item["index"])
+            except ValueError:
+                continue
+            if index in texts and "text" in item:
+                by_index[index] = str(item["text"])
+        return by_index
 
     def translate_cues(self, cues: list[dict], target_language: str) -> list[dict]:
-        """Translate a full cue list in one call, preserving index and timing.
-
-        Each cue keeps its ``start_ms``/``end_ms``/``speaker``; only ``text``
-        is replaced with the translation for ``target_language``.
-        """
+        """Translate cue text while preserving cue order and metadata."""
+        if not cues:
+            return []
         if not self.configured:
             raise ProviderNotConfiguredError(
                 "Translation is not configured; set MEDIA_TRANSLATE_API_KEY "
@@ -299,34 +305,49 @@ class TranslationProvider:
         instructions = _TRANSLATION_INSTRUCTIONS.get(
             target_language, f"Translate all cues into {target_language} only."
         )
-        indexed = [
-            {
-                "index": index,
-                "start_ms": cue["start_ms"],
-                "end_ms": cue["end_ms"],
-                "speaker": cue.get("speaker"),
-                "text": cue["text"],
-            }
-            for index, cue in enumerate(cues)
-        ]
         base_prompt = (
             f"You translate subtitle cues. {instructions} Return only a JSON "
             'object with a "translations" array of '
             '{"index": <int>, "text": "<translation>"} '
             "preserving the exact order and indices of the input cues."
         )
-        translated = self._request_translations(cues, indexed, target_language, base_prompt)
-        if self._has_untranslated_leak(translated, target_language):
-            strict_prompt = (
-                f"{base_prompt} STRICT REQUIREMENT: Your output MUST NOT leave any untranslated "
-                f"foreign-script words or characters. Translate EVERY cue completely into {target_language}."
-            )
-            translated = self._request_translations(cues, indexed, target_language, strict_prompt)
-            if self._has_untranslated_leak(translated, target_language):
-                raise RuntimeError(
-                    f"Translation output still contained untranslated characters for {target_language}"
-                )
-        return translated
+        strict_prompt = (
+            f"{base_prompt} STRICT REQUIREMENT: Your output MUST NOT leave any untranslated "
+            f"foreign-script words or characters. Translate EVERY cue completely into {target_language}."
+        )
+        client = self.client
+
+        def translate_batch(start: int) -> list[dict]:
+            batch = cues[start : start + self.batch_size]
+            texts = {index: cue["text"] for index, cue in enumerate(batch)}
+            translations = self._request_translations(client, texts, target_language, base_prompt)
+            retry_texts = {
+                index: text
+                for index, text in texts.items()
+                if index not in translations or self._has_untranslated_leak(translations[index], target_language)
+            }
+            if retry_texts:
+                translations.update(self._request_translations(client, retry_texts, target_language, strict_prompt))
+
+            translated = []
+            for index, cue in enumerate(batch):
+                if index not in translations:
+                    raise RuntimeError(f"Translation provider dropped a cue (missing index {start + index})")
+                text = translations[index]
+                if self._has_untranslated_leak(text, target_language):
+                    raise RuntimeError(
+                        f"Translation output still contained untranslated characters for {target_language}"
+                    )
+                if target_language == "zh-Hant":
+                    text = to_traditional_chinese(text)
+                translated.append({**cue, "text": text})
+            return translated
+
+        batch_starts = range(0, len(cues), self.batch_size)
+        if len(batch_starts) == 1:
+            return translate_batch(0)
+        with ThreadPoolExecutor(max_workers=min(self.max_workers, len(batch_starts))) as executor:
+            return [cue for batch in executor.map(translate_batch, batch_starts) for cue in batch]
 
     @classmethod
     def from_env(cls, client: httpx.Client | None = None) -> "TranslationProvider":
