@@ -116,7 +116,7 @@ it('starts or continues a conversation with model defaults and a correlated prom
   expect(calls[2].body).toEqual({ provider: 'codex', new: true, prompt: '[pa-run:lookup-token]\n\nSummarize the tests.' });
 });
 
-it('polls prompt status and progress and builds the completed tool checklist', async () => {
+it('returns completed text and reports tools in transcript events', async () => {
   let status = 'running';
   let timeline = [
     event('response', 'previous', { content: 'Old reply' }),
@@ -149,10 +149,7 @@ it('polls prompt status and progress and builds the completed tool checklist', a
     event('response', null, { content: 'Unrelated reply' }),
   ];
   status = 'finished';
-  expect(await adapter.status(handle)).toEqual({
-    state: 'completed', output: 'Tests passed.',
-    uiBlocks: [{ type: 'checklist', title: 'Tools used', items: [{ label: 'Bash', done: true }, { label: 'Read', done: false }] }],
-  });
+  expect(await adapter.status(handle)).toEqual({ state: 'completed', output: 'Tests passed.' });
   const next = await adapter.events(handle, first.nextCursor);
   expect(next.events.map(item => item.payload.message)).toEqual(['Tools: Bash, Read', 'Tests passed.']);
   expect(await adapter.events(handle, next.nextCursor)).toEqual({ events: [], nextCursor: 5 });
@@ -175,10 +172,10 @@ it('keeps a textless follow-up from reusing an earlier prompt response', async (
   const adapter = new BoatHarnessAdapter(env);
 
   await expect(adapter.status({ ...handle, promptId: 'prompt-1' })).resolves.toEqual({
-    state: 'completed', output: 'answer to first prompt', uiBlocks: [],
+    state: 'completed', output: 'answer to first prompt',
   });
   await expect(adapter.status(handle)).resolves.toEqual({
-    state: 'completed', output: undefined, uiBlocks: [],
+    state: 'completed', output: undefined,
   });
 });
 

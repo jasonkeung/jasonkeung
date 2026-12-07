@@ -7,8 +7,10 @@ import { Input } from '@jasonkeung/design-system/input';
 import { ChevronLeft, Hash, PanelLeft, Sparkles } from 'lucide-react';
 import type { Agent, AgentCreation, AgentUpdate, Channel, VoiceConfig } from '../shared/domain.js';
 import { ApiError, createClient, errorMessage } from './api.js';
+import { ResizeHandle } from './components/ResizeHandle.js';
 import { Sidebar } from './components/Sidebar.js';
 import { Thread } from './components/Thread.js';
+import { usePanelLayout } from './panelWidths.js';
 import { useTheme } from './theme.js';
 
 const NotificationsMenu = lazy(() => import('./components/NotificationsMenu.js').then(module => ({ default: module.NotificationsMenu })));
@@ -196,6 +198,7 @@ export function App() {
   const [boardRevision, setBoardRevision] = useState(0);
   const [notificationRevision, setNotificationRevision] = useState(0);
   const workspace = useRef<HTMLDivElement>(null);
+  const { style, resizePanel, setBoardLayout } = usePanelLayout(workspace, sidebar);
   const mobileHeading = useRef<HTMLHeadingElement>(null);
   const previousView = useRef(showChannels);
   const previousSessionUserId = useRef<string | undefined>(undefined);
@@ -442,7 +445,7 @@ export function App() {
     <NotificationsMenu client={client} revision={notificationRevision} navigate={navigate} />
   </Suspense>;
   return (
-    <div className="workspace" ref={workspace} data-sidebar={sidebar}>
+    <div className="workspace" ref={workspace} data-sidebar={sidebar} style={style}>
       {mobile ? <header className="mobile-bar" data-view={showChannels ? 'home' : 'thread'}>
         {showChannels ? (
           <div className="mobile-home-title">
@@ -475,9 +478,11 @@ export function App() {
       <div className="workspace-grid">
         <Sidebar {...navigation} theme={theme} onThemeChange={changeTheme}
           mobile={mobile} hidden={mobile ? !showChannels : !sidebar} />
+        {!mobile && sidebar && <ResizeHandle label="Resize sidebar" controls="workspace-sidebar" size={resizePanel('sidebar')} />}
         {channel ? <Thread key={channel.id} channel={channel} agents={data.agents} client={client} boardRevision={boardRevision}
           ownerId={data.ownerId} workspaceOwner={data.canProvision} surfaceRevision={surfaceRevision}
           voiceEnabled={voiceConfig?.enabled === true} mobile={mobile} hidden={mobile && showChannels} onUnauthorized={relock} theme={theme}
+          threadListResize={resizePanel('threadList')} sidePanelResize={resizePanel('sidePanel')} onLayoutChange={setBoardLayout}
           requestedThread={channel.id === destination.channel ? destination : undefined} />
           : (!mobile || !showChannels) && <main className="workspace-placeholder" role="status">{error ? 'Workspace unavailable' : data.boatMode === undefined ? 'Opening workspace…' : 'No channels available.'}</main>}
       </div>

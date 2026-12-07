@@ -6,7 +6,7 @@ import { Checkbox } from '@jasonkeung/design-system/checkbox';
 import { Input } from '@jasonkeung/design-system/input';
 import { Textarea } from '@jasonkeung/design-system/textarea';
 import { FileText, Maximize2 } from 'lucide-react';
-import { checklistItemId, widgetBlockId, type Data, type Message, type UiBlock, type WidgetInteractionInput, type WidgetStateSnapshot } from '../../shared/domain.js';
+import { checklistItemId, type Data, type UiBlock, type WidgetInteractionInput, type WidgetStateSnapshot } from '../../shared/domain.js';
 import { errorMessage } from '../api.js';
 import type { Theme } from '../theme.js';
 import { Choice } from './Choice.js';
@@ -162,11 +162,9 @@ export function WidgetCard({ block, id, snapshot, userId, theme, onInteract, onE
   </Card>;
 }
 
-export function UiBlocks({ message, snapshots, ...props }: Omit<BlockProps, 'block' | 'id' | 'snapshot'> & {
-  message: Message; snapshots: Map<string, WidgetStateSnapshot>;
+export function UiBlocks({ blocks, snapshots, ...props }: Omit<BlockProps, 'block' | 'id' | 'snapshot'> & {
+  blocks: Pick<BlockProps, 'block' | 'id'>[]; snapshots: Map<string, WidgetStateSnapshot>;
 }) {
-  return message.uiBlocks.map((block, index) => {
-    const id = widgetBlockId(message.id, block, index);
-    return <WidgetCard key={id} id={id} block={block} snapshot={snapshots.get(id)} {...props} />;
-  });
+  return blocks.map(({ block, id }) =>
+    <WidgetCard key={id} id={id} block={block} snapshot={snapshots.get(id)} {...props} />);
 }

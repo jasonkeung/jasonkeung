@@ -168,7 +168,7 @@ interface BoatEvent {
     error?: unknown;
     is_streaming?: boolean;
     is_reverted?: boolean;
-    tools?: { use?: { id?: string; name?: string }; result?: { is_error?: boolean } }[];
+    toolNames?: string[];
   };
 }
 
@@ -251,14 +251,9 @@ function decodeEvent(raw: unknown): BoatEvent {
       error: data.error,
       is_streaming: booleanValue(data.is_streaming),
       is_reverted: booleanValue(data.is_reverted),
-      tools: tools.map(tool => {
-        const entry = record(tool);
-        const use = record(entry?.use);
-        const result = record(entry?.result);
-        return {
-          use: use && { id: stringValue(use.id), name: stringValue(use.name) },
-          result: result && { is_error: booleanValue(result.is_error) },
-        };
+      toolNames: tools.flatMap(tool => {
+        const name = stringValue(record(record(tool)?.use)?.name);
+        return name ? [name] : [];
       }),
     },
   };
@@ -287,22 +282,6 @@ function turnEvents(events: BoatEvent[], promptId: string) {
     if (event.type === 'prompt') inTurn = matches;
     return !event.data?.is_reverted && (matches || (inTurn && !event.taskId));
   });
-}
-
-function toolChecklist(events: BoatEvent[]): UiBlock[] {
-  const calls = new Map<string, { label: string; done: boolean }>();
-  for (const event of events) {
-    for (const { use, result } of event.data?.tools ?? []) {
-      if (!use?.name) continue;
-      const id = use.id ?? use.name;
-      if (result || !calls.has(id)) calls.set(id, { label: use.name, done: Boolean(result && !result.is_error) });
-    }
-  }
-  const results = new Map<string, boolean>();
-  for (const { label, done } of calls.values()) results.set(label, (results.get(label) ?? true) && done);
-  return results.size ? [{
-    type: 'checklist', title: 'Tools used', items: Array.from(results, ([label, done]) => ({ label, done })),
-  }] : [];
 }
 
 export class BoatHarnessAdapter implements HarnessAdapter {
@@ -486,7 +465,7 @@ export class BoatHarnessAdapter implements HarnessAdapter {
     });
     const output = finalText(matches).join('\n\n') || finalText(responses).join('\n\n') ||
       nonEmpty(matches.findLast(event => nonEmpty(event.data?.content))?.data?.content);
-    return { state: 'completed', output, uiBlocks: toolChecklist(responses) };
+    return { state: 'completed', output };
   }
 
   async events(remoteRun: RemoteRunHandle, cursor = 0) {
@@ -494,7 +473,7 @@ export class BoatHarnessAdapter implements HarnessAdapter {
     const matching = turnEvents(events, remoteRun.promptId);
     return {
       events: matching.slice(cursor).map((event): AdapterEvent => {
-        const tools = event.data?.tools?.flatMap(tool => tool.use?.name ? [tool.use.name] : []);
+        const tools = event.data?.toolNames;
         const preview = nonEmpty(event.data?.content)?.replace(/\s+/g, ' ');
         const message = tools?.length ? `Tools: ${[...new Set(tools)].join(', ')}` :
           preview ? preview.slice(0, 160) :

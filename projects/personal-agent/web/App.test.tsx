@@ -250,10 +250,10 @@ function mockBoard(initialNotifications: { id: string; title: string; body: stri
       }
       stream?.enqueue(new TextEncoder().encode(`id: test:${last}\nevent: message.created\ndata: {}\n\n`));
     },
-    finish() {
+    finish(replyBlocks?: UiBlock[]) {
       const agentReply = {
         ...messages[0], id: 'answer', authorType: 'agent', authorName: 'Main', runId: run.id,
-        content: '**Sources compared**', dispatchedAgents: [],
+        content: '**Sources compared**', uiBlocks: replyBlocks ?? messages[0].uiBlocks, dispatchedAgents: [],
       };
       messages.push(agentReply);
       run.status = 'completed';
@@ -292,7 +292,7 @@ it('starts a thread using keyboard autocomplete, steers in place, and opens the 
 
   fireEvent.change(screen.getByRole('textbox', { name: 'Reply to this thread…' }), { target: { value: '@main Include the appendix' } });
   expect(screen.getByText('Steer @main')).toBeVisible();
-  fireEvent.click(screen.getByRole('button', { name: 'Reply' }));
+  await act(async () => { fireEvent.click(screen.getByRole('button', { name: 'Reply' })); });
   await waitFor(() => expect(fetcher.mock.calls).toContainEqual(['/api/threads/thread/messages', expect.objectContaining({
     method: 'POST', body: JSON.stringify({ content: '@main Include the appendix' }),
   })]));
@@ -329,6 +329,132 @@ it('groups consecutive messages within five minutes and starts a fresh header af
   expect((await stream.findByText('Reply 3')).closest('li')).toHaveTextContent('You');
 });
 
+const panelWidthsKey = 'personal-agent-panel-widths-v1';
+
+function setDesktopWidth(width: number) {
+  vi.stubGlobal('innerWidth', width);
+  vi.stubGlobal('matchMedia', (media: string) => ({
+    media, matches: media === '(min-width: 1280px)' && window.innerWidth >= 1280,
+    addEventListener: vi.fn(), removeEventListener: vi.fn(),
+  }));
+}
+
+it.each([
+  { name: 'sidebar', panel: 'sidebar', property: 'sidebar-width', min: 180, max: 360, initial: 216, direction: 1 },
+  { name: 'thread list', panel: 'threadList', property: 'thread-list-width', min: 220, max: 480, initial: 300, direction: 1 },
+  { name: 'side panel', panel: 'sidePanel', property: 'side-panel-width', min: 280, max: 640, initial: 400, direction: -1 },
+])('resizes and remembers the $name using the keyboard and pointer', async ({ name, panel, property, min, max, initial, direction }) => {
+  setDesktopWidth(1920);
+  mockBoard([], [], true).showThread();
+  localStorage.setItem(panelWidthsKey, '{corrupt');
+  const label = `Resize ${name}`;
+  async function openThreadAndDock() {
+    fireEvent.click(await screen.findByRole('button', { name: /Compare the sources/ }));
+    fireEvent.click(screen.getByRole('button', { name: 'Side panel' }));
+    await screen.findByRole('complementary', { name: 'Channel surfaces' });
+    return screen.getByRole('separator', { name: label });
+  }
+
+  const { unmount } = render(<App />);
+  const handle = await openThreadAndDock();
+  const workspace = handle.closest('.workspace');
+  if (!(workspace instanceof HTMLElement)) throw new Error('Missing workspace');
+  expect(handle).toHaveAttribute('aria-orientation', 'vertical');
+  expect(handle).toHaveAttribute('aria-valuemin', String(min));
+  expect(handle).toHaveAttribute('aria-valuemax', String(max));
+  expect(handle).toHaveAttribute('aria-valuenow', String(initial));
+  expect(document.getElementById(handle.getAttribute('aria-controls') ?? '')).toBeInTheDocument();
+
+  fireEvent.keyDown(handle, { key: 'ArrowRight' });
+  expect(handle).toHaveAttribute('aria-valuenow', String(initial + 16 * direction));
+  fireEvent.keyDown(handle, { key: 'ArrowLeft', shiftKey: true });
+  expect(handle).toHaveAttribute('aria-valuenow', String(initial - 32 * direction));
+  fireEvent.keyDown(handle, { key: 'End' });
+  expect(handle).toHaveAttribute('aria-valuenow', String(max));
+  fireEvent.keyDown(handle, { key: direction === 1 ? 'ArrowRight' : 'ArrowLeft' });
+  expect(handle).toHaveAttribute('aria-valuenow', String(max));
+  fireEvent.keyDown(handle, { key: 'Home' });
+  expect(handle).toHaveAttribute('aria-valuenow', String(min));
+
+  const setPointerCapture = vi.fn();
+  Object.assign(handle, { setPointerCapture });
+  fireEvent.pointerDown(handle, { pointerId: 7, button: 0, clientX: 500 });
+  expect(setPointerCapture).toHaveBeenCalledWith(7);
+  expect(document.documentElement).toHaveAttribute('data-resizing', 'true');
+  fireEvent.pointerMove(handle, { pointerId: 7, clientX: 500 + 2000 * direction });
+  expect(workspace.style.getPropertyValue(`--preview-${property}`)).toBe(`${max}px`);
+  expect(workspace.style.getPropertyValue(`--${property}`)).toBe(`${min}px`);
+  expect(JSON.parse(localStorage.getItem(panelWidthsKey) ?? '{}')).toEqual({ [panel]: min });
+  fireEvent.pointerUp(handle, { pointerId: 7 });
+  expect(document.documentElement).not.toHaveAttribute('data-resizing');
+  expect(workspace.style.getPropertyValue(`--preview-${property}`)).toBe('');
+  expect(workspace.style.getPropertyValue(`--${property}`)).toBe(`${max}px`);
+
+  fireEvent.pointerDown(handle, { pointerId: 8, button: 0, clientX: 500 });
+  fireEvent.pointerMove(handle, { pointerId: 8, clientX: 500 - 2000 * direction });
+  fireEvent.pointerCancel(handle, { pointerId: 8 });
+  expect(handle).toHaveAttribute('aria-valuenow', String(max));
+  expect(document.documentElement).not.toHaveAttribute('data-resizing');
+  expect(JSON.parse(localStorage.getItem(panelWidthsKey) ?? '{}')).toEqual({ [panel]: max });
+
+  fireEvent.keyDown(handle, { key: 'End' });
+  fireEvent.pointerDown(handle, { pointerId: 9, button: 0, clientX: 500 });
+  fireEvent.pointerMove(handle, { pointerId: 9, clientX: 500 - 50 * direction });
+  unmount();
+  expect(document.documentElement).not.toHaveAttribute('data-resizing');
+  expect(JSON.parse(localStorage.getItem(panelWidthsKey) ?? '{}')).toEqual({ [panel]: max });
+
+  render(<App />);
+  const restored = await openThreadAndDock();
+  expect(restored).toHaveAttribute('aria-valuenow', String(max));
+  fireEvent.doubleClick(restored);
+  expect(restored).toHaveAttribute('aria-valuenow', String(initial));
+  expect(localStorage.getItem(panelWidthsKey)).toBeNull();
+});
+
+it('clamps a docked layout as the viewport shrinks and restores the preferred widths as it grows', async () => {
+  setDesktopWidth(1920);
+  const preferred = { sidebar: 360, threadList: 480, sidePanel: 640 };
+  localStorage.setItem(panelWidthsKey, JSON.stringify(preferred));
+  mockBoard([], [], true).showThread();
+  render(<App />);
+  fireEvent.click(await screen.findByRole('button', { name: /Compare the sources/ }));
+  fireEvent.click(screen.getByRole('button', { name: 'Side panel' }));
+  const dock = await screen.findByRole('separator', { name: 'Resize side panel' });
+  const list = screen.getByRole('separator', { name: 'Resize thread list' });
+
+  vi.stubGlobal('innerWidth', 1280);
+  fireEvent(window, new Event('resize'));
+  expect(list).toHaveAttribute('aria-valuemax', '320');
+  expect(list).toHaveAttribute('aria-valuenow', '320');
+  expect(dock).toHaveAttribute('aria-valuemax', '280');
+  expect(dock).toHaveAttribute('aria-valuenow', '280');
+  expect(JSON.parse(localStorage.getItem(panelWidthsKey) ?? '{}')).toEqual(preferred);
+
+  vi.stubGlobal('innerWidth', 1920);
+  fireEvent(window, new Event('resize'));
+  expect(list).toHaveAttribute('aria-valuenow', '480');
+  expect(dock).toHaveAttribute('aria-valuenow', '640');
+});
+
+it('leaves room for the channel and the conversation at the smallest desktop width', async () => {
+  setDesktopWidth(768);
+  mockBoard().showThread();
+  render(<App />);
+  const row = await screen.findByRole('button', { name: /Compare the sources/ });
+  const sidebar = screen.getByRole('separator', { name: 'Resize sidebar' });
+  fireEvent.keyDown(sidebar, { key: 'End' });
+  expect(sidebar).toHaveAttribute('aria-valuenow', '348');
+  fireEvent.click(row);
+  expect(sidebar).toHaveAttribute('aria-valuenow', '228');
+  const list = screen.getByRole('separator', { name: 'Resize thread list' });
+  expect(list).toHaveAttribute('aria-valuenow', '220');
+  expect(list).toHaveAttribute('aria-valuemax', '220');
+  await screen.findByText('Received by @main');
+  fireEvent.click(screen.getByRole('button', { name: 'Back to threads' }));
+  expect(sidebar).toHaveAttribute('aria-valuenow', '348');
+});
+
 it.each(['channel', 'thread'])('shows a single side panel close control in the docked %s view', async view => {
   vi.stubGlobal('matchMedia', (media: string) => ({
     media, matches: media === '(min-width: 1280px)', addEventListener: vi.fn(), removeEventListener: vi.fn(),
@@ -339,6 +465,7 @@ it.each(['channel', 'thread'])('shows a single side panel close control in the d
   fireEvent.click(await screen.findByRole('button', { name: 'Side panel' }));
   const panel = await screen.findByRole('complementary', { name: 'Channel surfaces' });
   expect(screen.queryByRole('button', { name: 'Side panel' })).not.toBeInTheDocument();
+  expect(within(panel).getByRole('separator', { name: 'Resize side panel' })).toBeVisible();
   const buttons = within(panel).getAllByRole('button', { name: /^Close/ });
   expect(buttons).toHaveLength(1);
   fireEvent.click(buttons[0]);
@@ -350,11 +477,13 @@ it('switches between a channel, its thread, and the resolved filter on mobile', 
   vi.stubGlobal('matchMedia', (media: string) => ({
     media, matches: media === '(width < 768px)', addEventListener: vi.fn(), removeEventListener: vi.fn(),
   }));
+  vi.stubGlobal('innerWidth', 767);
   mockBoard().showThread();
   render(<App />);
   const list = await screen.findByRole('list', { name: 'Channel threads' });
   fireEvent.click(await within(list).findByRole('button', { name: /Compare the sources/ }));
   expect(await screen.findByRole('list', { name: 'Thread messages' })).toBeVisible();
+  expect(screen.queryByRole('separator', { name: /^Resize/ })).not.toBeInTheDocument();
   expect(list).not.toBeVisible();
   fireEvent.click(screen.getByRole('button', { name: 'Resolve' }));
   expect(await screen.findByRole('button', { name: 'Reopen' })).toBeVisible();
@@ -425,6 +554,43 @@ it('marks all notifications read and updates the bell count', async () => {
   fireEvent.click(within(panel).getByRole('button', { name: 'Mark all read' }));
   await waitFor(() => expect(within(panel).queryByText('Unread')).not.toBeInTheDocument());
   expect(board.fetcher).toHaveBeenCalledWith('/api/notifications/read-all', expect.objectContaining({ method: 'POST' }));
+});
+
+it('hides legacy tool cards, keeps authored checklists with the same title, and preserves original block indices', async () => {
+  const { fetcher, showThread, finish } = mockBoard();
+  showThread();
+  finish([
+    { type: 'checklist', title: 'Tools used', items: [{ label: 'Bash', done: true }] },
+    { type: 'checklist', title: 'Trip checklist', items: [{ id: 'pack', label: 'Pack luggage', done: false }] },
+    { id: 'authored-tools', type: 'checklist', title: 'Tools used', items: [{ id: 'hammer', label: 'Hammer', done: false }] },
+  ]);
+  const interaction = '/api/threads/thread/widgets/blk_answer_1/interact';
+  const fetchWithWidget = vi.fn(async (path: string, options?: RequestInit) => path === interaction
+    ? Response.json({ createdAt: new Date().toISOString(), widgetMeta: { version: 1, state: { done: { pack: true } } } })
+    : fetcher(path, options));
+  vi.stubGlobal('fetch', fetchWithWidget);
+  render(<App />);
+  fireEvent.click(await screen.findByRole('button', { name: /Compare the sources/ }));
+  const checklist = await screen.findByRole('checkbox', { name: 'Pack luggage' });
+  expect(screen.getByText('Trip checklist')).toBeVisible();
+  expect(screen.getByRole('checkbox', { name: 'Hammer' })).toBeVisible();
+  expect(screen.queryByRole('checkbox', { name: 'Bash' })).not.toBeInTheDocument();
+  fireEvent.click(checklist);
+  await waitFor(() => expect(checklist).toBeChecked());
+  expect(fetchWithWidget).toHaveBeenCalledWith(interaction, expect.objectContaining({
+    method: 'POST', body: JSON.stringify({ action: 'toggle_checklist', patch: { itemId: 'pack', done: true } }),
+  }));
+});
+
+it('skips the widget placeholder when a message contains only legacy tool cards', async () => {
+  const board = mockBoard();
+  board.showThread();
+  board.finish([{ type: 'checklist', title: 'Tools used', items: [{ label: 'Read', done: true }] }]);
+  render(<App />);
+  fireEvent.click(await screen.findByRole('button', { name: /Compare the sources/ }));
+  const reply = await screen.findByText('Sources compared');
+  expect(reply.closest('article')?.querySelector('.response-card, [role="status"]')).toBeNull();
+  expect(screen.queryByText('Tools used')).not.toBeInTheDocument();
 });
 
 it('groups widget activity and expands HTML into the side panel', async () => {

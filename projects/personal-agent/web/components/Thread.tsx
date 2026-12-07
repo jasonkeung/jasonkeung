@@ -1,10 +1,10 @@
-import { lazy, Suspense, useCallback, useEffect, useRef, useState, type ReactNode } from 'react';
+import { lazy, Suspense, useCallback, useEffect, useLayoutEffect, useRef, useState, type ReactNode } from 'react';
 import { Badge } from '@jasonkeung/design-system/badge';
 import { Button } from '@jasonkeung/design-system/button';
 import { SegmentedControl, SegmentedControlItem } from '@jasonkeung/design-system/segmented-control';
 import { Activity, Check, ChevronLeft, FileText, PanelRight, Phone, RotateCcw, X } from 'lucide-react';
 import {
-  isActive, type Agent, type Channel, type ChannelAccess, type ChannelPrefs, type Message, type MuteLevel,
+  isActive, widgetBlockId, type Agent, type Channel, type ChannelAccess, type ChannelPrefs, type Message, type MuteLevel,
   type Run, type ThreadMessagePage, type ThreadSummary, type WidgetStateSnapshot,
 } from '../../shared/domain.js';
 import { ApiError, errorMessage, type Client } from '../api.js';
@@ -15,6 +15,8 @@ import type { ExpandWidget, WidgetInteraction } from './UiBlocks.js';
 import type { HtmlBlock } from './HtmlWidget.js';
 import type { PanelSelection } from './SidePanel.js';
 import { VoiceCallBar, useVoiceCall } from './VoiceCallBar.js';
+import type { PanelResize } from '../panelWidths.js';
+import { ResizeHandle } from './ResizeHandle.js';
 import type { Theme } from '../theme.js';
 
 const SidePanel = lazy(() => import('./SidePanel.js').then(module => ({ default: module.SidePanel })));
@@ -105,12 +107,18 @@ function ActivityStrip({ events }: { events: Message[] }) {
   </li>;
 }
 
-function MessageItem({ message, continuation, onTranscript, ...widgets }: Parameters<typeof UiBlocks>[0] & {
+function MessageItem({ message, continuation, onTranscript, ...widgets }: Omit<Parameters<typeof UiBlocks>[0], 'blocks'> & {
+  message: Message;
   continuation: boolean;
   onTranscript: (id: string, button: HTMLElement) => void;
 }) {
   const runId = message.authorType === 'agent' ? message.runId : undefined;
   const created = new Date(message.createdAt);
+  const blocks = message.uiBlocks.flatMap((block, index) => {
+    const legacyToolChecklist = Boolean(runId) && block.type === 'checklist' && block.title === 'Tools used'
+      && !block.id && block.items.every(item => !item.id);
+    return legacyToolChecklist ? [] : [{ block, id: widgetBlockId(message.id, block, index) }];
+  });
   return <li className="message" data-continuation={continuation}>
     {continuation
       ? <time className="message-time-gutter" dateTime={message.createdAt}>{gutterClock.format(created)}</time>
@@ -126,8 +134,8 @@ function MessageItem({ message, continuation, onTranscript, ...widgets }: Parame
         {message.kind === 'call' && message.callMeta ? <CallCard message={message} /> : message.content && <div className="markdown">
           <Suspense fallback={<p>{message.content}</p>}><MessageMarkdown content={message.content} /></Suspense>
         </div>}
-        {message.uiBlocks.length > 0 && <Suspense fallback={<p role="status">Loading widgets…</p>}>
-          <UiBlocks message={message} {...widgets} />
+        {blocks.length > 0 && <Suspense fallback={<p role="status">Loading widgets…</p>}>
+          <UiBlocks blocks={blocks} {...widgets} />
         </Suspense>}
         <DispatchNotes message={message} />
       </div>
@@ -339,8 +347,10 @@ function ThreadDetail({ thread, agents, client, revision, refresh, goBack, mobil
   </div>;
 }
 
-export function Thread({ channel, agents, client, boardRevision, surfaceRevision, ownerId, workspaceOwner, voiceEnabled, mobile, hidden, onUnauthorized, requestedThread, theme }: {
+export function Thread({ channel, agents, client, boardRevision, surfaceRevision, ownerId, workspaceOwner, voiceEnabled, mobile, hidden, onUnauthorized, requestedThread, theme,
+  threadListResize, sidePanelResize, onLayoutChange }: {
   channel: Channel; agents: Agent[]; client: Client; boardRevision: number; surfaceRevision: number; ownerId?: string; workspaceOwner?: boolean; voiceEnabled: boolean; mobile: boolean; hidden: boolean; onUnauthorized: () => void; requestedThread?: { thread?: string }; theme: Theme;
+  threadListResize: PanelResize; sidePanelResize: PanelResize; onLayoutChange: (layout: { selected: boolean; docked: boolean }) => void;
 }) {
   const [snapshot, setSnapshot] = useState<{ threads: ThreadSummary[]; prefs: ChannelPrefs }>();
   const [filter, setFilter] = useState<'open' | 'resolved'>('open');
@@ -412,12 +422,13 @@ export function Thread({ channel, agents, client, boardRevision, surfaceRevision
 
   function showPanel(widget?: PanelSelection['widget']) {
     if (!panel || hidden) return null;
+    const resizeHandle = docked && !mobile && <ResizeHandle label="Resize side panel" controls="surface-dock" edge="start" size={sidePanelResize} />;
     return <Suspense fallback={<p role="status">Opening side panel…</p>}><SidePanel channelId={channel.id} client={client} selection={{ ...panel, widget: panel.expanded ? widget : undefined }}
       select={next => setPanel(previous => ({ ...next, focusToken: previous?.focusToken }))} close={() => {
         setPanel(undefined);
         requestAnimationFrame(() => (trigger.current?.isConnected ? trigger.current : panelToggleRef.current)?.focus());
       }} revision={panel.tab === 'transcript' ? boardRevision + revision + surfaceRevision : surfaceRevision}
-      agents={agents} ownerId={ownerId} workspaceOwner={workspaceOwner} theme={theme} docked={docked} focusToken={panel.focusToken} /></Suspense>;
+      agents={agents} ownerId={ownerId} workspaceOwner={workspaceOwner} theme={theme} docked={docked} focusToken={panel.focusToken} resizeHandle={resizeHandle} /></Suspense>;
   }
 
   const callable = agents.filter(agent => agent.enabled && agent.actorKind === 'internal_agent' &&
@@ -450,6 +461,13 @@ export function Thread({ channel, agents, client, boardRevision, surfaceRevision
   }
 
   const thread = snapshot?.threads.find(item => item.id === selected);
+  const threadOpen = !mobile && Boolean(thread);
+  const dockOpen = !mobile && Boolean(panel && docked);
+  useLayoutEffect(() => {
+    onLayoutChange({ selected: threadOpen, docked: dockOpen });
+    return () => onLayoutChange({ selected: false, docked: false });
+  }, [dockOpen, onLayoutChange, threadOpen]);
+
   const list = snapshot?.threads.filter(item => Boolean(item.resolvedAt) === (filter === 'resolved')) ?? [];
 
   async function setChannelMute(muteLevel: MuteLevel) {
@@ -464,8 +482,8 @@ export function Thread({ channel, agents, client, boardRevision, surfaceRevision
     }
   }
 
-  return <main className="board" id="channel-board" hidden={hidden} data-selected={Boolean(thread)} data-surface-open={Boolean(panel && docked)}>
-    <section className="board-list" hidden={mobile && Boolean(thread)}>
+  return <main className="board" id="channel-board" hidden={hidden} data-selected={Boolean(thread)} data-surface-open={dockOpen}>
+    <section id="board-list" className="board-list" hidden={mobile && Boolean(thread)}>
       <header className="board-toolbar">
         <h2 tabIndex={-1} ref={heading}>Threads</h2>
         <div className="board-controls">
@@ -518,6 +536,7 @@ export function Thread({ channel, agents, client, boardRevision, surfaceRevision
         refresh();
       }} />
     </section>
+    {threadOpen && <ResizeHandle label="Resize thread list" controls="board-list" size={threadListResize} />}
     {!thread && showPanel()}
     {thread && <ThreadDetail key={thread.id} thread={thread} agents={agents} client={client} theme={theme} mobile={mobile}
       panelToggle={panelToggle} openPanel={openPanel} showPanel={showPanel} onTranscript={(id, button) => {
