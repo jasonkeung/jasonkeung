@@ -36,6 +36,14 @@ from .captions import format_srt, format_vtt, rebase_utterances_for_clips
 from .catalog import AssetRegistration, AssetStatus, MediaType, media_format
 from .config import configured_blob_store
 from .indexing import invalidate_captions, refresh_transcript_index
+from .languages import (
+    HAN_RE,
+    LATIN_WORD_RE,
+    NON_ASCII_LATIN_RE,
+    VIETNAMESE_RE,
+    has_simplified_chinese,
+    normalize_language,
+)
 from .providers import (
     DecisionReranker,
     EmbeddingProvider,
@@ -641,6 +649,7 @@ def _cues_from_utterances(utterances: list[dict]) -> list[dict]:
             "start_ms": utterance["start_ms"],
             "end_ms": utterance["end_ms"],
             "text": utterance["text"],
+            "language": utterance.get("language"),
         }
         speaker = utterance.get("speaker") or utterance.get("diarization_label")
         if speaker:
@@ -680,7 +689,7 @@ def _caption_track(
 
 
 def _translated_cues(
-    request: Request, provider: TranslationProvider, cues: list[dict], language: str
+    provider: TranslationProvider, cues: list[dict], language: str
 ) -> list[dict]:
     try:
         return provider.translate_cues(cues, language)
@@ -691,34 +700,48 @@ def _translated_cues(
 def _attach_moment_proxy_urls(
     request: Request, principal: Principal, db, results: list[dict]
 ) -> list[dict]:
-    if not results:
-        return results
-    asset_ids = list({str(row["asset_id"]) for row in results if row.get("asset_id")})
-    by_asset: dict[str, str] = {}
-    if asset_ids:
+    by_asset_kind = {}
+    can_sign = principal.permits("media:presign")
+    asset_ids = list({str(row["asset_id"]) for row in results})
+    if can_sign and asset_ids:
         derivatives = db.execute(
             """
-            SELECT asset_id, status, storage_key
+            SELECT asset_id, kind, storage_key
             FROM media_derivatives
             WHERE owner_id = %s
               AND asset_id = ANY(%s::uuid[])
-              AND kind = 'proxy'
+              AND kind IN ('proxy', 'thumbnail')
               AND status = 'ready'
             """,
             (str(principal.owner_id), asset_ids),
         ).fetchall()
-        by_asset = {str(row["asset_id"]): row["storage_key"] for row in derivatives}
-    sign = principal.permits("media:presign")
+        by_asset_kind = {
+            (str(row["asset_id"]), row["kind"]): row["storage_key"] for row in derivatives
+        }
+    signed_urls = {}
     store = None
     for row in results:
-        asset_id = row.get("asset_id")
-        key = by_asset.get(str(asset_id)) if asset_id else None
-        url = None
-        if sign and key:
-            if store is None:
-                store = _store(request)
-            url = store.presign_get(key, expires_in=GET_TTL)
-        row["proxy_url"] = url
+        asset_id = str(row["asset_id"])
+        frame_key = (row.get("metadata") or {}).get("frame_key")
+        frame_prefix = f"derivatives/{asset_id}/keyframes/"
+        valid_frame = (
+            can_sign
+            and isinstance(frame_key, str)
+            and frame_key.startswith(frame_prefix)
+            and frame_key[len(frame_prefix):] not in {"", ".", ".."}
+            and "/" not in frame_key[len(frame_prefix):]
+        )
+        keys = {
+            "proxy": by_asset_kind.get((asset_id, "proxy")),
+            "thumbnail": by_asset_kind.get((asset_id, "thumbnail")),
+            "frame": frame_key if valid_frame else None,
+        }
+        for kind, key in keys.items():
+            if key and key not in signed_urls:
+                if store is None:
+                    store = _store(request)
+                signed_urls[key] = store.presign_get(key, expires_in=GET_TTL)
+            row[f"{kind}_url"] = signed_urls.get(key)
     return results
 
 
@@ -866,6 +889,63 @@ def get_asset_transcript(
     return {"asset_id": str(asset_id), "utterances": utterances}
 
 
+_SPEAKER_PREFIX = re.compile(r"^[^:\n]{1,60}:\s+")
+_CUE_TIME_LINE = re.compile(r"^\d{2}:\d{2}:\d{2}[.,]\d{3}\s+-->\s+")
+_VIET_ENGLISH_HINT = re.compile(
+    r"(?:'(?:s|t|re|ve|ll|m|d)\b|\b(?:the|and|let's|lets|go|going|this|that|with|from|for|you|are|was|were|have|what|when|where|okay|yeah|right|just)\b)",
+    re.IGNORECASE,
+)
+
+
+def _extract_caption_cue_texts(content: str) -> list[str]:
+    texts: list[str] = []
+    for raw_line in content.splitlines():
+        line = raw_line.strip()
+        if not line or line == "WEBVTT" or line.isdigit() or _CUE_TIME_LINE.match(line):
+            continue
+        texts.append(_SPEAKER_PREFIX.sub("", line))
+    return texts
+
+
+def _needs_translation(utterances: list[dict], cues: list[dict], target_language: str) -> bool:
+    if any(normalize_language(row.get("language")) != target_language for row in utterances):
+        return True
+    if target_language == "en":
+        return any(
+            HAN_RE.search(cue["text"])
+            or VIETNAMESE_RE.search(cue["text"])
+            or NON_ASCII_LATIN_RE.search(cue["text"])
+            for cue in cues
+        )
+    if target_language == "zh-Hant":
+        return any(
+            has_simplified_chinese(cue["text"])
+            or LATIN_WORD_RE.search(cue["text"])
+            or not HAN_RE.search(cue["text"])
+            for cue in cues
+        )
+    if target_language == "vi":
+        return any(
+            HAN_RE.search(cue["text"]) or _VIET_ENGLISH_HINT.search(cue["text"])
+            for cue in cues
+        )
+    return False
+
+
+def _cached_track_stale(content: str, target_language: str) -> bool:
+    cue_texts = _extract_caption_cue_texts(content)
+    if target_language == "en":
+        return any(
+            HAN_RE.search(text) or VIETNAMESE_RE.search(text) or NON_ASCII_LATIN_RE.search(text)
+            for text in cue_texts
+        )
+    if target_language == "zh-Hant":
+        return any(has_simplified_chinese(text) or LATIN_WORD_RE.search(text) for text in cue_texts)
+    if target_language == "vi":
+        return any(HAN_RE.search(text) or _VIET_ENGLISH_HINT.search(text) for text in cue_texts)
+    return False
+
+
 def _render_caption_track(
     request,
     db,
@@ -874,13 +954,13 @@ def _render_caption_track(
     target,
     target_id,
     language,
-    source_language,
+    utterances,
     format,
     include_background,
     cues,
     current_cues=None,
 ):
-    resolved_language = language or source_language
+    resolved_language = normalize_language(language or _source_language(utterances))
     content = format_vtt([]) if format == "vtt" else format_srt([])
     if cues:
         cached = _caption_track(
@@ -892,13 +972,14 @@ def _render_caption_track(
             format=format,
             include_background=include_background,
         )
-        if cached is not None:
+        stale_cache = cached is not None and _cached_track_stale(cached["content"], resolved_language)
+        if cached is not None and not stale_cache:
             content = cached["content"]
         else:
             source_cues = cues
             should_cache = True
-            if resolved_language != source_language:
-                cues = _translated_cues(request, _translation_provider(request), cues, resolved_language)
+            if stale_cache or _needs_translation(utterances, cues, resolved_language):
+                cues = _translated_cues(_translation_provider(request), cues, resolved_language)
                 if current_cues is not None and current_cues() != source_cues:
                     should_cache = False
             content = format_vtt(cues) if format == "vtt" else format_srt(cues)
@@ -907,12 +988,13 @@ def _render_caption_track(
                     SQL(
                         """
                         INSERT INTO media_caption_tracks (
-                            owner_id, {}, language, format, include_background, content
+                            owner_id, {target}, language, format, include_background, content
                         )
                         VALUES (%s, %s, %s, %s, %s, %s)
-                        ON CONFLICT DO NOTHING
+                        ON CONFLICT (owner_id, {target}, language, format, include_background)
+                        WHERE {target} IS NOT NULL DO UPDATE SET content = EXCLUDED.content
                         """
-                    ).format(Identifier(target)),
+                    ).format(target=Identifier(target)),
                     (str(principal.owner_id), str(target_id), resolved_language, format, include_background, content),
                 )
     return {target: str(target_id), "language": resolved_language, "format": format, "content": content}
@@ -942,7 +1024,7 @@ def get_asset_captions(
         target="asset_id",
         target_id=asset_id,
         language=language,
-        source_language=_source_language(utterances),
+        utterances=utterances,
         format=format,
         include_background=include_background,
         cues=_cues_from_utterances(utterances),
@@ -1179,18 +1261,15 @@ def get_edit_captions(
 
     clips = (edit.get("instructions") or {}).get("clips", [])
 
-    def _load_edit_utterances():
-        by_asset: dict[str, list[dict]] = {}
-        combined: list[dict] = []
-        for clip in clips:
-            clip_asset_id = clip["asset_id"]
-            rows = _utterances(db, principal, UUID(clip_asset_id))
-            by_asset[clip_asset_id] = rows
-            combined.extend(rows)
-        _attach_speakers(db, principal, combined)
-        return by_asset, combined
+    def _load_edit_cues():
+        by_asset = {
+            asset_id: _utterances(db, principal, UUID(asset_id))
+            for asset_id in dict.fromkeys(clip["asset_id"] for clip in clips)
+        }
+        _attach_speakers(db, principal, [row for rows in by_asset.values() for row in rows])
+        return rebase_utterances_for_clips(clips, by_asset, exclude_background=not include_background)
 
-    utterances_by_asset, all_utterances = _load_edit_utterances()
+    cues = _load_edit_cues()
     return _render_caption_track(
         request,
         db,
@@ -1198,13 +1277,11 @@ def get_edit_captions(
         target="edit_id",
         target_id=edit_id,
         language=language,
-        source_language=_source_language(all_utterances),
+        utterances=cues,
         format=format,
         include_background=include_background,
-        cues=rebase_utterances_for_clips(clips, utterances_by_asset, exclude_background=not include_background),
-        current_cues=lambda: rebase_utterances_for_clips(
-            clips, _load_edit_utterances()[0], exclude_background=not include_background
-        ),
+        cues=cues,
+        current_cues=_load_edit_cues,
     )
 
 

@@ -76,7 +76,7 @@ function EditPlayer({ token, edit, close }) {
           {outputUrl ? (
             <video key={outputUrl} src={outputUrl} controls playsInline preload="auto" aria-label={edit.title || 'Untitled cut'}
               className="aspect-video max-h-[55dvh] w-full">
-              {captions.trackUrl && <track kind="subtitles" src={captions.trackUrl} srcLang={captions.trackLang} label={captions.trackLang} default />}
+              {captions.trackUrl && <track kind="subtitles" src={captions.trackUrl} srcLang={captions.trackLang} label={captions.trackLabel} default />}
             </video>
           ) : (
             <div className="grid aspect-video max-h-[45dvh] place-content-center justify-items-center gap-3 px-4 text-center text-(--text-inverse)">

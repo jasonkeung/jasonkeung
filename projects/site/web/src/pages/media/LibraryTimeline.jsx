@@ -1,21 +1,14 @@
 import { useEffect, useRef, useState } from 'react';
-import { Film, Images, MapPin, Play, RefreshCw, Search } from 'lucide-react';
-import { Badge } from '@jasonkeung/design-system/badge';
+import { Film, Images, MapPin, Play, RefreshCw } from 'lucide-react';
 import { Card } from '@jasonkeung/design-system/card';
 import { assetPath, mediaRequest, presignedUrl } from './api';
-import { displayDate, formatTimestamp, mediaGroups, readableMetadata } from './format';
+import { displayDate, mediaGroups, readableMetadata } from './format';
 import MediaViewer from './MediaViewer';
 import SearchBar from './SearchBar';
+import SearchResults from './SearchResults';
 import { Button } from '@jasonkeung/design-system/button';
 
 const filters = [['all', 'All'], ['video', 'Videos'], ['image', 'Photos']];
-const sourceFilters = [['all', 'All'], ['transcript', 'Transcript'], ['visual', 'Visual']];
-const searchModes = {
-  'hybrid+rerank': 'AI Reranked',
-  'keyword+rerank': 'AI Reranked',
-  hybrid: 'Hybrid',
-  keyword: 'Keyword',
-};
 const emptySearch = { active: false, query: '', source: 'all', results: null, mode: null, loading: false, error: null };
 const galleryTypes = new Set(['video', 'image']);
 const preloadDistance = 600;
@@ -91,9 +84,14 @@ export default function LibraryTimeline({ token, devices }) {
   const [momentBusy, setMomentBusy] = useState(false);
   const [momentError, setMomentError] = useState(false);
   const searchRequest = useRef(null);
+  const momentRequest = useRef(null);
+  const pendingMomentIndex = useRef(null);
   const sentinel = useRef(null);
 
-  useEffect(() => () => searchRequest.current?.abort(), []);
+  useEffect(() => () => {
+    searchRequest.current?.abort();
+    momentRequest.current?.abort();
+  }, []);
   const accessToken = useRef(token);
   const current = result?.filter === filter && result.revision === revision;
   const assets = current ? result.assets : [];
@@ -185,8 +183,7 @@ export default function LibraryTimeline({ token, devices }) {
     searchRequest.current = controller;
     const pending = { ...emptySearch, active: true, query, source, loading: true };
     setSearch(pending);
-    setMoment(null);
-    setMomentError(false);
+    closeMoment();
     const params = new URLSearchParams({ q: query, limit: 20 });
     if (source !== 'all') params.set('source_kind', source);
     try {
@@ -200,26 +197,54 @@ export default function LibraryTimeline({ token, devices }) {
   function clearSearch() {
     searchRequest.current?.abort();
     setSearch(emptySearch);
+    closeMoment();
+  }
+
+  function closeMoment() {
+    momentRequest.current?.abort();
+    pendingMomentIndex.current = null;
     setMoment(null);
+    setMomentBusy(false);
     setMomentError(false);
   }
 
-  async function playMoment(item) {
+  async function playMoment(index) {
+    const item = search.results?.[index];
+    if (!item) return;
+    momentRequest.current?.abort();
+    pendingMomentIndex.current = index;
     setMomentError(false);
-    const existing = ordered.find(({ id }) => id === item.asset_id);
+    const existing = moment?.asset.id === item.asset_id ? moment.asset : ordered.find(({ id }) => id === item.asset_id);
     if (existing) {
-      setMoment({ asset: existing, initialTimeMs: item.start_ms });
+      pendingMomentIndex.current = null;
+      setMoment({ asset: existing, index, id: item.id, initialTimeMs: item.start_ms });
+      setMomentBusy(false);
       return;
     }
+    const controller = new AbortController();
+    momentRequest.current = controller;
     setMomentBusy(true);
     try {
-      const asset = await mediaRequest(token, assetPath(item.asset_id));
-      setMoment({ asset, initialTimeMs: item.start_ms });
+      const asset = await mediaRequest(token, assetPath(item.asset_id), { signal: controller.signal });
+      if (!controller.signal.aborted) {
+        pendingMomentIndex.current = null;
+        setMoment({ asset, index, id: item.id, initialTimeMs: item.start_ms });
+      }
     } catch {
-      setMomentError(true);
+      if (!controller.signal.aborted) {
+        pendingMomentIndex.current = null;
+        setMomentError(true);
+      }
     } finally {
-      setMomentBusy(false);
+      if (!controller.signal.aborted) setMomentBusy(false);
     }
+  }
+
+  function stepMoment(delta) {
+    const base = pendingMomentIndex.current ?? moment?.index;
+    if (base == null || !search.results) return;
+    const nextIndex = base + delta;
+    if (nextIndex >= 0 && nextIndex < search.results.length) playMoment(nextIndex);
   }
 
   return (
@@ -232,55 +257,8 @@ export default function LibraryTimeline({ token, devices }) {
         <SearchBar onSearch={runSearch} onClear={clearSearch} searching={search.loading} active={search.active} />
       </div>
       {search.active ? (
-        <div className="mt-6">
-          <div className="flex flex-wrap items-baseline justify-between gap-2 border-b border-border pb-4">
-            <h2 className="text-lg font-semibold">Results for “{search.query}”</h2>
-            {search.results && (
-              <div role="status" className="flex items-center gap-2 text-sm text-muted-foreground">
-                <span>{search.results.length} moment{search.results.length === 1 ? '' : 's'}</span>
-                {searchModes[search.mode] && <Badge>{searchModes[search.mode]}</Badge>}
-              </div>
-            )}
-          </div>
-          <div role="group" aria-label="Search result source" className="mt-3 flex flex-wrap gap-1">
-            {sourceFilters.map(([value, label]) => (
-              <Button key={value} size="sm" variant={search.source === value ? 'secondary' : 'ghost'}
-                className="rounded-full px-4" aria-pressed={search.source === value}
-                onClick={() => { if (search.source !== value) runSearch(search.query, value); }}>
-                {label}
-              </Button>
-            ))}
-          </div>
-          {search.loading && <p role="status" className="mt-6 text-sm text-muted-foreground">Searching your library…</p>}
-          {search.error && <Card className="mt-6 items-start gap-3 p-5">
-            <p role="alert">Could not search your library.</p>
-            <Button variant="outline" onClick={() => runSearch(search.query)}>Try again</Button>
-          </Card>}
-          {!search.loading && !search.error && search.results && search.results.length === 0 && (
-            <Card className="mt-6 grid justify-items-center gap-2 border-dashed border-input p-10 text-center shadow-none">
-              <Search aria-hidden="true" className="size-8 text-(--accent-primary-hover)" />
-              <h2 className="text-lg font-semibold">No moments found</h2>
-              <p className="text-sm text-muted-foreground">Try a different search.</p>
-            </Card>
-          )}
-          {!search.loading && !search.error && search.results && search.results.length > 0 && (
-            <ul className="mt-4 divide-y divide-border">
-              {search.results.map((item) => (
-                <li key={item.id} className="flex flex-wrap items-center justify-between gap-3 py-3">
-                  <div className="min-w-0 flex-1">
-                    <p className="font-medium">{item.description}</p>
-                    <p className="mt-1 flex flex-wrap items-center gap-2 text-sm text-muted-foreground">
-                      <span className="font-mono">{formatTimestamp(item.start_ms)}–{formatTimestamp(item.end_ms)}</span>
-                      <span className="inline-flex items-center rounded-md bg-muted px-1.5 py-0.5 text-xs">{item.source_kind}</span>
-                    </p>
-                  </div>
-                  <Button size="sm" onClick={() => playMoment(item)} disabled={momentBusy}><Play aria-hidden="true" /> Play moment</Button>
-                </li>
-              ))}
-            </ul>
-          )}
-          {momentError && <p role="alert" className="mt-3 text-sm text-destructive">Could not open that moment.</p>}
-        </div>
+        <SearchResults search={search} onSearch={runSearch} openMoment={playMoment}
+          momentBusy={momentBusy && !moment} openingError={momentError && !moment} />
       ) : (
         <>
           <div className="mt-6 flex flex-wrap items-center justify-between gap-2 border-b border-border pb-4">
@@ -327,7 +305,10 @@ export default function LibraryTimeline({ token, devices }) {
           next={selection < ordered.length - 1 ? () => setSelectedId(ordered[selection + 1].id) : null} />
       )}
       {moment && (
-        <MediaViewer token={token} asset={moment.asset} devices={devices} close={() => setMoment(null)} initialTimeMs={moment.initialTimeMs} />
+        <MediaViewer token={token} asset={moment.asset} devices={devices} close={closeMoment} initialTimeMs={moment.initialTimeMs} seekKey={moment.id}
+          previous={moment.index > 0 ? () => stepMoment(-1) : null}
+          next={moment.index < search.results.length - 1 ? () => stepMoment(1) : null}
+          navigationBusy={momentBusy} navigationError={momentError} />
       )}
     </>
   );

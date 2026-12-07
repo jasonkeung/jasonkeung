@@ -1,6 +1,7 @@
 boto3==1.38.46
 fastapi==0.115.6
 httpx==0.28.1
+opencc-python-reimplemented==0.1.7
 psycopg[binary]==3.2.6
 psycopg-pool==3.2.6
 PyJWT[crypto]==2.10.1

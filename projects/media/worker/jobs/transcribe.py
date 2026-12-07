@@ -8,6 +8,8 @@ from pathlib import Path
 
 import httpx
 
+from backend.media.languages import normalize_language as _normalize_language
+from backend.media.languages import to_traditional_chinese
 from backend.media.storage import BlobStore, derivative_key
 
 from ..queue import Job, MediaQueue
@@ -19,6 +21,7 @@ DEFAULT_OPENAI_STT_BASE_URL = "https://api.openai.com/v1"
 DEFAULT_OPENAI_STT_MODEL = "whisper-1"
 DEFAULT_OPENROUTER_STT_BASE_URL = "https://openrouter.ai/api/v1"
 DEFAULT_OPENROUTER_STT_MODEL = "google/gemini-3.1-flash-lite"
+DEFAULT_OPENROUTER_TRANSCRIBE_MODEL = "microsoft/mai-transcribe-2.5"
 DEFAULT_GEMINI_STT_BASE_URL = "https://generativelanguage.googleapis.com/v1beta"
 DEFAULT_GEMINI_STT_MODEL = "gemini-3.1-flash-lite"
 DEFAULT_EMBEDDING_BASE_URL = "https://api.openai.com/v1"
@@ -27,8 +30,12 @@ MAX_AUDIO_BYTES = 25 * 1024 * 1024
 GEMINI_STT_CHUNK_SECONDS = 600
 GEMINI_STT_PROMPT = (
     "Transcribe all speech in this audio clip into a JSON object with exact schema: "
-    '{"language": "<iso-639-1>", "utterances": [{"start_ms": <int>, "end_ms": <int>, '
-    '"speaker": "SPEAKER_00", "is_background": false, "text": "..."}]}. '
+    '{"language": "<BCP-47>", "utterances": [{"start_ms": <int>, "end_ms": <int>, '
+    '"speaker": "SPEAKER_00", "is_background": false, "language": "<BCP-47>", "text": "..."}]}. '
+    "Always transcribe spoken Cantonese and every Chinese dialect in Traditional Chinese "
+    "(繁體中文). Never use Simplified Chinese. Use a BCP-47 language tag for every utterance: "
+    "zh-Hant for Cantonese or other Chinese speech, en for English, and vi for Vietnamese. "
+    "Preserve natural code-switching verbatim and tag mixed Cantonese and English as zh-Hant. "
     "Use millisecond offsets from the start of this audio clip, keep utterances natural and concise "
     "(1-2 sentences each), label distinct speakers as SPEAKER_00, SPEAKER_01, etc., and set "
     "is_background to true only for faint background TV, radio, or crowd chatter. "
@@ -51,10 +58,9 @@ def _utterance(
     label: str | None = None,
     confidence: float | None = None,
 ) -> dict | None:
-    text = (text or "").strip()
+    text = to_traditional_chinese((text or "").strip())
     if not text:
         return None
-    language = (language or "").strip()
     start = _milliseconds(item.get("start")) or 0
     end = max(start + 1, _milliseconds(item.get("end")) or 0)
     clean_words = []
@@ -73,7 +79,7 @@ def _utterance(
         "diarization_label": label,
         "confidence": confidence if isinstance(confidence, (int, float)) and 0 <= confidence <= 1 else None,
         "is_background": False,
-        "language": language if 2 <= len(language) <= 20 else "en",
+        "language": _normalize_language(language),
         "text": text,
         "words": sorted(clean_words, key=lambda word: (word["start_ms"], word["end_ms"])),
     }
@@ -136,8 +142,23 @@ class DeepgramTranscriber:
         return utterances
 
 
+def _speaker_label(value: object) -> str | None:
+    if isinstance(value, bool) or value is None:
+        return None
+    if isinstance(value, int):
+        return f"SPEAKER_{value:02d}"
+    if isinstance(value, str):
+        cleaned = value.strip()
+        if not cleaned:
+            return None
+        if cleaned.isdigit():
+            return f"SPEAKER_{int(cleaned):02d}"
+        return cleaned[:40]
+    return None
+
+
 class OpenAITranscriber:
-    """OpenAI-compatible STT client that uploads the audio derivative bytes."""
+    """OpenAI-compatible STT client (/audio/transcriptions) with optional diarization."""
 
     def __init__(
         self,
@@ -145,11 +166,13 @@ class OpenAITranscriber:
         *,
         model: str = DEFAULT_OPENAI_STT_MODEL,
         base_url: str = DEFAULT_OPENAI_STT_BASE_URL,
+        diarize: bool = False,
         client: httpx.Client | None = None,
     ):
         self.api_key = api_key
         self.base_url = base_url.rstrip("/")
         self.model = model
+        self.diarize = diarize
         self.client = client or httpx.Client(timeout=300)
 
     def transcribe(self, store: BlobStore, audio_key: str) -> list[dict]:
@@ -165,14 +188,17 @@ class OpenAITranscriber:
             if len(chunk) != size:
                 raise MediaError("audio range size mismatch")
             data.extend(chunk)
+        form_data: dict[str, object] = {
+            "model": self.model,
+            "response_format": "verbose_json",
+            "timestamp_granularities[]": ["segment", "word"],
+        }
+        if self.diarize:
+            form_data["diarize"] = "true"
         response = self.client.post(
             f"{self.base_url}/audio/transcriptions",
             headers={"Authorization": f"Bearer {self.api_key}"},
-            data={
-                "model": self.model,
-                "response_format": "verbose_json",
-                "timestamp_granularities[]": ["segment", "word"],
-            },
+            data=form_data,
             files={"file": ("audio.m4a", bytes(data), "audio/mp4")},
         )
         response.raise_for_status()
@@ -191,7 +217,19 @@ class OpenAITranscriber:
                 for word in words
                 if (word_start := _milliseconds(word.get("start"))) is not None and start <= word_start < end
             ]
-            utterance = _utterance(segment, segment.get("text"), language, segment_words)
+            label = _speaker_label(segment.get("speaker"))
+            if label is None:
+                for word in segment_words:
+                    label = _speaker_label(word.get("speaker") or word.get("speaker_label"))
+                    if label is not None:
+                        break
+            utterance = _utterance(
+                segment,
+                segment.get("text"),
+                segment.get("language") or language,
+                segment_words,
+                label=label,
+            )
             if utterance is not None:
                 utterances.append(utterance)
         return utterances
@@ -248,9 +286,10 @@ GEMINI_STT_OPENROUTER_SCHEMA = {
                             "end_ms": {"type": "integer"},
                             "speaker": {"type": "string"},
                             "is_background": {"type": "boolean"},
+                            "language": {"type": "string"},
                             "text": {"type": "string"},
                         },
-                        "required": ["start_ms", "end_ms", "speaker", "is_background", "text"],
+                        "required": ["start_ms", "end_ms", "speaker", "is_background", "language", "text"],
                         "additionalProperties": False,
                     },
                 },
@@ -273,9 +312,10 @@ GEMINI_STT_GOOGLE_SCHEMA = {
                     "end_ms": {"type": "INTEGER"},
                     "speaker": {"type": "STRING"},
                     "is_background": {"type": "BOOLEAN"},
+                    "language": {"type": "STRING"},
                     "text": {"type": "STRING"},
                 },
-                "required": ["start_ms", "end_ms", "speaker", "is_background", "text"],
+                "required": ["start_ms", "end_ms", "speaker", "is_background", "language", "text"],
             },
         },
     },
@@ -468,13 +508,13 @@ class GeminiTranscriber:
         offset_ms: int = 0,
         max_duration_ms: int | None = None,
     ) -> list[dict]:
-        default_language = str(payload.get("language") or "").strip()
+        default_language = str(payload.get("language") or "")
         utterances: list[dict] = []
         last_end = offset_ms
         for item in payload.get("utterances") or []:
             if not isinstance(item, dict):
                 continue
-            text = str(item.get("text") or "").strip()
+            text = to_traditional_chinese(str(item.get("text") or "").strip())
             if not text:
                 continue
             raw_start = _parse_time_ms(item.get("start_ms"))
@@ -490,7 +530,7 @@ class GeminiTranscriber:
             last_end = max(last_end, end_ms)
             raw_speaker = str(item.get("speaker") or "").strip()
             label = raw_speaker[:40] if raw_speaker else "SPEAKER_00"
-            language = str(item.get("language") or default_language).strip()
+            language = str(item.get("language") or default_language)
             utterances.append(
                 {
                     "start_ms": start_ms,
@@ -498,7 +538,7 @@ class GeminiTranscriber:
                     "diarization_label": label,
                     "confidence": None,
                     "is_background": bool(item.get("is_background", False)),
-                    "language": language if 2 <= len(language) <= 20 else "en",
+                    "language": _normalize_language(language),
                     "text": text,
                     "words": [],
                 }
@@ -673,6 +713,16 @@ def _select_transcriber() -> DeepgramTranscriber | OpenAITranscriber | GeminiTra
             base_url=os.getenv("MEDIA_STT_BASE_URL") or DEFAULT_GEMINI_STT_BASE_URL,
             model=os.getenv("MEDIA_STT_MODEL") or DEFAULT_GEMINI_STT_MODEL,
         )
+    if provider in {"openrouter-stt", "mai"}:
+        api_key = os.getenv("MEDIA_STT_API_KEY") or _openrouter_fallback_key()
+        if not api_key:
+            raise MediaError("STT provider not configured")
+        return OpenAITranscriber(
+            api_key,
+            base_url=os.getenv("MEDIA_STT_BASE_URL") or DEFAULT_OPENROUTER_STT_BASE_URL,
+            model=os.getenv("MEDIA_STT_MODEL") or DEFAULT_OPENROUTER_TRANSCRIBE_MODEL,
+            diarize=os.getenv("MEDIA_STT_DIARIZE", "1") != "0",
+        )
     if provider == "openai":
         api_key = os.getenv("MEDIA_STT_API_KEY") or os.getenv("OPENAI_API_KEY")
         if not api_key:
@@ -681,6 +731,7 @@ def _select_transcriber() -> DeepgramTranscriber | OpenAITranscriber | GeminiTra
             api_key,
             base_url=os.getenv("MEDIA_STT_BASE_URL", DEFAULT_OPENAI_STT_BASE_URL),
             model=os.getenv("MEDIA_STT_MODEL", DEFAULT_OPENAI_STT_MODEL),
+            diarize=os.getenv("MEDIA_STT_DIARIZE", "0") == "1",
         )
     if provider == "deepgram":
         api_key = os.getenv("MEDIA_STT_API_KEY") or os.getenv("DEEPGRAM_API_KEY")

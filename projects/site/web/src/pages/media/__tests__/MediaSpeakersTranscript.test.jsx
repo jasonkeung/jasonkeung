@@ -68,7 +68,7 @@ function endpoints(handle = () => undefined) {
     if (route === '/assets') return reply({ assets: [video], next_offset: null });
     if (route === '/assets/clip') return reply(video);
     if (route === '/assets/clip/url') return reply({ url: `${storage}/original.mp4` });
-    if (route === '/assets/clip/captions') return reply({ asset_id: 'clip', language: 'en', format: 'vtt', content: 'WEBVTT\n\n00:00:00.000 --> 00:00:02.000\nhello' });
+    if (route === '/assets/clip/captions') return reply({ asset_id: 'clip', language: request.searchParams.get('language'), format: 'vtt', content: 'WEBVTT\n\n00:00:00.000 --> 00:00:02.000\nhello' });
     if (route === '/assets/clip/transcript') return reply({ asset_id: 'clip', utterances });
     if (route === '/speakers') return reply({ speakers });
     if (route === '/tokens') return reply({ tokens: [] });
@@ -133,6 +133,27 @@ describe('Media transcript & speakers', () => {
 
     await user.click(within(dialog).getByRole('button', { name: '0:05' }));
     expect(player.currentTime).toBe(5);
+  });
+
+  it('keeps the transcript separate from the selected subtitle track', async () => {
+    const user = userEvent.setup();
+    await start();
+    await user.click(screen.getByRole('button', { name: /Coast.mp4/ }));
+    const dialog = await screen.findByRole('dialog', { name: 'Coast.mp4' });
+    await user.click(within(dialog).getByRole('button', { name: 'Captions off' }));
+    const languages = within(dialog).getByRole('combobox', { name: 'Caption language' });
+    expect(languages).toHaveValue('en');
+    expect(within(languages).getAllByRole('option').map((option) => option.textContent)).toEqual([
+      'English', 'Chinese (Traditional)', 'Vietnamese',
+    ]);
+    await user.selectOptions(languages, 'vi');
+    const player = within(dialog).getByLabelText('Coast.mp4');
+    await waitFor(() => expect(player.querySelector('track')).toHaveAttribute('srclang', 'vi'));
+    await user.click(within(dialog).getByText('Transcript'));
+    expect(await within(dialog).findByText('second sentence')).toBeVisible();
+    await user.click(within(dialog).getByRole('button', { name: '0:05' }));
+    expect(player.currentTime).toBe(5);
+    expect(player.querySelector('track')).toHaveAttribute('label', 'Vietnamese');
   });
 
   it('creates and assigns a new speaker to an utterance', async () => {

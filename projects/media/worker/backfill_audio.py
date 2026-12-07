@@ -114,6 +114,7 @@ def backfill(
     scratch: Path,
     on_error=None,
     retry_failed: bool = False,
+    retranscribe_missing_words: bool = False,
 ) -> dict[str, int]:
     eligible = eligible_assets(queue, owner_id, limit=limit)
     processed = silent = failed = 0
@@ -145,6 +146,14 @@ def backfill(
             if os.getenv(flag, "1") != "0":
                 for asset_id in queue.assets_missing_job(owner_id, kind, job_type):
                     queue.enqueue_asset_job(_job(owner_id, asset_id), job_type)
+        if retranscribe_missing_words and os.getenv("MEDIA_ENABLE_TRANSCRIBE", "1") != "0":
+            for asset_id in queue.assets_missing_word_timestamps(owner_id):
+                queue.enqueue_asset_job(
+                    _job(owner_id, asset_id),
+                    "transcribe",
+                    requeue=True,
+                    requeue_failed=retry_failed,
+                )
         for asset_id in queue.assets_missing_transcript_index(
             owner_id, require_embeddings=configured_embedder() is not None
         ):
@@ -180,6 +189,7 @@ def run_startup_backfill(
         apply=True,
         scratch=scratch,
         retry_failed=os.getenv("MEDIA_RETRY_FAILED_ON_START") == "1",
+        retranscribe_missing_words=os.getenv("MEDIA_RETRANSCRIBE_MISSING_WORDS_ON_START") == "1",
         on_error=lambda asset_id, error: logger("backfill_asset_failed", asset_id=str(asset_id), error=error),
     )
     logger("backfill_complete", **summary)

@@ -40,8 +40,23 @@ const otherVideo = {
   },
 };
 const moments = [
-  { id: 'moment-1', asset_id: 'clip', start_ms: 5000, end_ms: 12000, description: 'a wave crashes on the shore', source_kind: 'transcript' },
-  { id: 'moment-2', asset_id: 'other-clip', start_ms: 2000, end_ms: 6000, description: 'a bird flies past', source_kind: 'visual' },
+  {
+    id: 'moment-1', asset_id: 'clip', start_ms: 5000, end_ms: 12000,
+    description: 'a wave crashes on the shore', source_kind: 'transcript',
+    filename: video.filename, captured_at: video.captured_at,
+    frame_url: storage + '/wave-5000.jpg', proxy_url: video.derivatives.proxy.url,
+  },
+  {
+    id: 'moment-2', asset_id: 'other-clip', start_ms: 2000, end_ms: 6000,
+    description: 'a bird flies past', source_kind: 'visual',
+    filename: otherVideo.filename, captured_at: otherVideo.captured_at,
+    thumbnail_url: otherVideo.derivatives.thumbnail.url, proxy_url: otherVideo.derivatives.proxy.url,
+  },
+  {
+    id: 'moment-3', asset_id: 'clip', start_ms: 18000, end_ms: 20000,
+    description: 'waves near the bluff', source_kind: 'visual',
+    filename: video.filename, captured_at: video.captured_at, thumbnail_url: video.derivatives.thumbnail.url,
+  },
 ];
 const edit = {
   id: 'edit-1', title: 'Highlights', status: 'ready',
@@ -97,11 +112,11 @@ function endpoints(handle = () => undefined) {
     if (route === '/assets/other-clip') return reply(otherVideo);
     if (route === '/assets/photo/url') return reply({ url: `${storage}/original.jpg` });
     if (route === '/assets/clip/url') return reply({ url: `${storage}/original.mp4` });
-    if (route === '/assets/clip/captions') return reply({ asset_id: 'clip', language: 'en', format: 'vtt', content: 'WEBVTT\n\n00:00:00.000 --> 00:00:02.000\nhello' });
+    if (route === '/assets/clip/captions') return reply({ asset_id: 'clip', language: request.searchParams.get('language'), format: 'vtt', content: 'WEBVTT\n\n00:00:00.000 --> 00:00:02.000\nhello' });
     if (route === '/search') return reply({ query: request.searchParams.get('q'), mode: 'keyword', results: moments });
     if (route === '/edits') return reply({ edits: [edit, queuedEdit], next_offset: null });
     if (route === '/edits/edit-1') return reply({ ...edit, output_url: `${storage}/edit.mp4` });
-    if (route === '/edits/edit-1/captions') return reply({ edit_id: 'edit-1', language: 'en', format: 'vtt', content: 'WEBVTT\n\n00:00:00.000 --> 00:00:02.000\nhello' });
+    if (route === '/edits/edit-1/captions') return reply({ edit_id: 'edit-1', language: request.searchParams.get('language'), format: 'vtt', content: 'WEBVTT\n\n00:00:00.000 --> 00:00:02.000\nhello' });
     if (route === '/edits/edit-1/url') return reply({ url: `${storage}/edit-download.mp4`, expires_in: 300 });
     if (route === '/tokens') return reply({ tokens: [] });
     throw new Error(`Unexpected request: ${route}`);
@@ -143,30 +158,113 @@ afterEach(() => {
 });
 
 describe('Media search', () => {
-  it('searches moments, shows timecoded results, and opens a moment in the viewer', async () => {
+  it('shows keyframes, metadata, highlights, and opens an exact moment', async () => {
     const user = userEvent.setup();
     await start();
 
     await user.type(screen.getByRole('searchbox', { name: 'Search library' }), 'wave');
     await user.click(screen.getByRole('button', { name: 'Search' }));
 
-    expect(await screen.findByText('a wave crashes on the shore')).toBeVisible();
-    expect(screen.getByText('a bird flies past')).toBeVisible();
-    expect(screen.getByText('0:05–0:12')).toBeVisible();
-    expect(screen.getByText('0:02–0:06')).toBeVisible();
-    expect(screen.getByText('transcript')).toBeVisible();
-    expect(screen.getByText('visual')).toBeVisible();
+    const wave = await screen.findByRole('button', { name: /Play moment, a wave crashes on the shore/ });
+    expect(wave).toHaveAttribute('aria-haspopup', 'dialog');
+    expect(wave.querySelector('img')).toHaveAttribute('src', moments[0].frame_url);
+    expect(wave.querySelector('video')).toBeNull();
+    expect(within(wave).getByText('wave', { selector: 'mark' })).toBeVisible();
+    expect(within(wave).getByText('0:05–0:12')).toBeVisible();
+    expect(within(wave).getByText('Transcript')).toBeVisible();
+    expect(within(wave).getByText(video.filename)).toHaveAttribute('title', video.filename);
+    const date = new Intl.DateTimeFormat(undefined, { dateStyle: 'full', timeZone: 'UTC' }).format(new Date(video.captured_at));
+    expect(within(wave).getByText(date)).toBeVisible();
+    expect(screen.getByText('3 moments')).toBeVisible();
     expect(fetchMock).toHaveBeenCalledWith(
       expect.stringMatching(/\/api\/media\/search\?q=wave&limit=20$/),
       expect.objectContaining({ credentials: 'omit' }),
     );
 
-    // The first moment's asset is already in the timeline, so no extra fetch.
-    await user.click(screen.getAllByRole('button', { name: 'Play moment' })[0]);
+    await user.click(wave);
     const dialog = await screen.findByRole('dialog', { name: 'Coast.mp4' });
     const player = await within(dialog).findByLabelText('Coast.mp4');
     fireEvent.loadedMetadata(player);
     expect(player.currentTime).toBe(5);
+    await user.click(within(dialog).getByRole('button', { name: 'Close viewer' }));
+    await waitFor(() => expect(wave).toHaveFocus());
+  });
+
+  it('lazily loads older result videos and falls back to the thumbnail on error', async () => {
+    const user = userEvent.setup();
+    await start();
+    await user.type(screen.getByRole('searchbox'), 'bird{Enter}');
+    const bird = await screen.findByRole('button', { name: /Play moment, a bird flies past/ });
+    const image = bird.querySelector('img');
+    expect(image).toHaveAttribute('src', moments[1].thumbnail_url);
+    expect(bird.querySelector('video')).toBeNull();
+    const observer = observers.find(({ target }) => bird.contains(target));
+    act(() => observer.emit());
+    const player = bird.querySelector('video');
+    expect(player).toHaveAttribute('src', moments[1].proxy_url + '#t=2');
+    expect(player).toHaveAttribute('poster', moments[1].thumbnail_url);
+    expect(player).toHaveAttribute('preload', 'metadata');
+    expect(player.muted).toBe(true);
+    fireEvent.loadedMetadata(player);
+    expect(player.currentTime).toBe(2);
+
+    fireEvent.error(player);
+    expect(bird.querySelector('video')).toBeNull();
+    expect(image).toBeVisible();
+    fireEvent.error(image);
+    expect(bird.querySelector('img')).toBeNull();
+    expect(within(bird).getByText('Visual')).toBeVisible();
+  });
+
+  it('only plays hover previews on a hover-capable device without reduced motion', async () => {
+    const user = userEvent.setup();
+    const play = vi.spyOn(HTMLMediaElement.prototype, 'play').mockResolvedValue(undefined);
+    const pause = vi.spyOn(HTMLMediaElement.prototype, 'pause').mockImplementation(() => {});
+    let reducedMotion = true;
+    vi.stubGlobal('matchMedia', (query) => ({ matches: query === '(hover: hover)' || reducedMotion }));
+    await start();
+    await user.type(screen.getByRole('searchbox'), 'wave{Enter}');
+    const wave = await screen.findByRole('button', { name: /Play moment, a wave crashes on the shore/ });
+    const frame = wave.querySelector('img').parentElement;
+    fireEvent.mouseEnter(frame);
+    expect(play).not.toHaveBeenCalled();
+    expect(wave.querySelector('video')).toBeNull();
+
+    reducedMotion = false;
+    fireEvent.mouseEnter(frame);
+    const preview = wave.querySelector('video');
+    expect(preview.currentTime).toBe(5);
+    expect(play).toHaveBeenCalledOnce();
+    preview.currentTime = 8;
+    fireEvent.mouseLeave(frame);
+    expect(pause).toHaveBeenCalledOnce();
+    expect(preview.currentTime).toBe(5);
+    expect(wave.querySelector('video')).toBeNull();
+  });
+
+  it('announces loading and lets an empty filtered search show all sources', async () => {
+    const user = userEvent.setup();
+    let finishSearch;
+    endpoints((route, params) => {
+      if (route !== '/search') return;
+      if (params.get('source_kind')) return reply({ mode: 'keyword', results: [] });
+      if (finishSearch) return reply({ mode: 'keyword', results: moments });
+      return new Promise((resolve) => { finishSearch = resolve; });
+    });
+    await start();
+
+    await user.type(screen.getByRole('searchbox'), 'wave{Enter}');
+    const status = await screen.findByText('Searching your library…');
+    expect(status).toHaveAttribute('role', 'status');
+    expect(status.parentElement.querySelectorAll('.aspect-video')).toHaveLength(6);
+    await act(() => finishSearch(reply({ mode: 'keyword', results: moments })));
+
+    const sources = within(screen.getByRole('group', { name: 'Search result source' }));
+    await user.click(sources.getByRole('button', { name: 'Transcript' }));
+    expect(await screen.findByText('No moments found')).toBeVisible();
+    await user.click(screen.getByRole('button', { name: 'Show all sources' }));
+    expect(await screen.findByText('3 moments')).toBeVisible();
+    expect(sources.getByRole('button', { name: 'All' })).toHaveAttribute('aria-pressed', 'true');
   });
 
   it('shows the search mode and filters results by source', async () => {
@@ -190,14 +288,14 @@ describe('Media search', () => {
     expect(await screen.findByText('AI Reranked')).toBeVisible();
     expect(sources.getByRole('button', { name: 'Visual' })).toHaveAttribute('aria-pressed', 'true');
     expect(screen.getByText('a bird flies past')).toBeVisible();
-    expect(screen.queryByText('a wave crashes on the shore')).not.toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: /Play moment, a wave crashes/ })).not.toBeInTheDocument();
     expect(fetchMock).toHaveBeenCalledWith(
       expect.stringMatching(/\/search\?q=wave&limit=20&source_kind=visual$/),
       expect.anything(),
     );
 
     await user.click(sources.getByRole('button', { name: 'All' }));
-    expect(await screen.findByText('a wave crashes on the shore')).toBeVisible();
+    expect(await screen.findByRole('button', { name: /Play moment, a wave crashes/ })).toBeVisible();
   });
 
   it('fetches an asset not in the timeline when opening a moment', async () => {
@@ -206,14 +304,59 @@ describe('Media search', () => {
 
     await user.type(screen.getByRole('searchbox', { name: 'Search library' }), 'bird');
     await user.click(screen.getByRole('button', { name: 'Search' }));
-    await screen.findByText('a bird flies past');
-
-    await user.click(screen.getAllByRole('button', { name: 'Play moment' })[1]);
+    await user.click(await screen.findByRole('button', { name: /Play moment, a bird flies past/ }));
     const dialog = await screen.findByRole('dialog', { name: 'Other.mp4' });
     expect(fetchMock).toHaveBeenCalledWith(expect.stringMatching(/\/api\/media\/assets\/other-clip$/), expect.anything());
     const player = await within(dialog).findByLabelText('Other.mp4');
     fireEvent.loadedMetadata(player);
     expect(player.currentTime).toBe(2);
+  });
+
+  it('navigates through search moments by button and arrow keys, seeking again on the same asset', async () => {
+    const user = userEvent.setup();
+    endpoints((route) => {
+      if (route === '/search') return reply({ mode: 'keyword', results: [moments[0], moments[2], moments[1]] });
+    });
+    await start();
+    await user.type(screen.getByRole('searchbox'), 'wave{Enter}');
+    await user.click(await screen.findByRole('button', { name: /Play moment, a wave crashes/ }));
+
+    const dialog = await screen.findByRole('dialog', { name: 'Coast.mp4' });
+    const player = await within(dialog).findByLabelText('Coast.mp4');
+    Object.defineProperty(player, 'readyState', { value: 1 });
+    fireEvent.loadedMetadata(player);
+    expect(player.currentTime).toBe(5);
+    const previous = within(dialog).getByRole('button', { name: 'Previous item' });
+    expect(previous).toBeDisabled();
+    await user.click(within(dialog).getByRole('button', { name: 'Next item' }));
+    expect(within(dialog).getByLabelText('Coast.mp4')).toBe(player);
+    expect(player.currentTime).toBe(18);
+    fireEvent.keyDown(dialog, { key: 'ArrowRight' });
+    const last = await screen.findByRole('dialog', { name: 'Other.mp4' });
+    expect(within(last).getByRole('button', { name: 'Next item' })).toBeDisabled();
+    fireEvent.keyDown(last, { key: 'ArrowLeft' });
+    await screen.findByRole('dialog', { name: 'Coast.mp4' });
+    const restored = await within(dialog).findByLabelText('Coast.mp4');
+    fireEvent.loadedMetadata(restored);
+    expect(restored.currentTime).toBe(18);
+  });
+
+  it('focuses search on slash and clears and blurs on Escape', async () => {
+    const user = userEvent.setup();
+    await start();
+    const search = screen.getByRole('searchbox');
+    await user.keyboard('/');
+    expect(search).toHaveFocus();
+    expect(search).toHaveValue('');
+    await user.keyboard('/');
+    expect(search).toHaveValue('/');
+    await user.clear(search);
+    await user.keyboard('wave{Enter}');
+    await screen.findByRole('heading', { name: 'Results for “wave”' });
+    await user.keyboard('{Escape}');
+    expect(search).not.toHaveFocus();
+    expect(search).toHaveValue('');
+    expect(screen.getByRole('group', { name: 'Media type' })).toBeVisible();
   });
 
   it('clears search and returns to the normal timeline', async () => {
@@ -222,12 +365,12 @@ describe('Media search', () => {
 
     await user.type(screen.getByRole('searchbox', { name: 'Search library' }), 'wave');
     await user.click(screen.getByRole('button', { name: 'Search' }));
-    await screen.findByText('a wave crashes on the shore');
-    expect(screen.queryByText('Coast.mp4')).not.toBeInTheDocument();
+    await screen.findByRole('button', { name: /Play moment, a wave crashes/ });
+    expect(screen.queryByRole('group', { name: 'Media type' })).not.toBeInTheDocument();
 
-    await user.click(screen.getByRole('button', { name: 'Clear' }));
+    await user.click(screen.getByRole('button', { name: 'Clear search' }));
     expect(await screen.findByText('Coast.mp4')).toBeVisible();
-    expect(screen.queryByText('a wave crashes on the shore')).not.toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: /Play moment, a wave crashes/ })).not.toBeInTheDocument();
   });
 });
 
@@ -244,7 +387,7 @@ describe('Media captions', () => {
     expect(within(dialog).getByRole('button', { name: 'Captions on' })).toHaveAttribute('aria-pressed', 'true');
 
     await waitFor(() => expect(fetchMock).toHaveBeenCalledWith(
-      expect.stringMatching(/\/api\/media\/assets\/clip\/captions\?format=vtt$/),
+      expect.stringMatching(/\/api\/media\/assets\/clip\/captions\?format=vtt&language=en$/),
       expect.anything(),
     ));
     const player = within(dialog).getByLabelText('Coast.mp4');
@@ -252,17 +395,24 @@ describe('Media captions', () => {
     expect(track).toHaveAttribute('src', 'blob:mock-captions');
     expect(track).toHaveAttribute('kind', 'subtitles');
 
-    await user.selectOptions(within(dialog).getByRole('combobox', { name: 'Caption language' }), 'es');
-    await waitFor(() => expect(fetchMock).toHaveBeenCalledWith(
-      expect.stringMatching(/\/api\/media\/assets\/clip\/captions\?format=vtt&language=es$/),
+    expect(track).toHaveAttribute('label', 'English');
+    const languages = within(dialog).getByRole('combobox', { name: 'Caption language' });
+    expect(languages).toHaveValue('en');
+    expect(within(languages).getAllByRole('option').map((option) => [option.value, option.textContent])).toEqual([
+      ['en', 'English'], ['zh-Hant', 'Chinese (Traditional)'], ['vi', 'Vietnamese'],
+    ]);
+    await user.selectOptions(languages, 'zh-Hant');
+    await waitFor(() => expect(player.querySelector('track')).toHaveAttribute('label', 'Chinese (Traditional)'));
+    expect(fetchMock).toHaveBeenCalledWith(
+      expect.stringMatching(/\/api\/media\/assets\/clip\/captions\?format=vtt&language=zh-Hant$/),
       expect.anything(),
-    ));
+    );
   });
 
   it('shows a calm message when translation is not configured', async () => {
     const user = userEvent.setup();
     endpoints((route, query) => {
-      if (route === '/assets/clip/captions' && query.get('language') === 'es') return reply({}, 503);
+      if (route === '/assets/clip/captions' && query.get('language') === 'vi') return reply({}, 503);
     });
     await start();
     await user.click(screen.getByRole('button', { name: /Coast.mp4/ }));
@@ -271,7 +421,7 @@ describe('Media captions', () => {
     await user.click(within(dialog).getByRole('button', { name: 'Captions off' }));
     await waitFor(() => expect(within(dialog).getByLabelText('Coast.mp4').querySelector('track')).not.toBeNull());
 
-    await user.selectOptions(within(dialog).getByRole('combobox', { name: 'Caption language' }), 'es');
+    await user.selectOptions(within(dialog).getByRole('combobox', { name: 'Caption language' }), 'vi');
     expect(await within(dialog).findByText('Translation is not configured yet.')).toBeVisible();
   });
 });
@@ -302,10 +452,13 @@ describe('Media edits', () => {
 
     await user.click(within(dialog).getByRole('button', { name: 'Captions off' }));
     await waitFor(() => expect(fetchMock).toHaveBeenCalledWith(
-      expect.stringMatching(/\/api\/media\/edits\/edit-1\/captions\?format=vtt$/),
+      expect.stringMatching(/\/api\/media\/edits\/edit-1\/captions\?format=vtt&language=en$/),
       expect.anything(),
     ));
     expect(player.querySelector('track')).toHaveAttribute('src', 'blob:mock-captions');
+    expect(player.querySelector('track')).toHaveAttribute('label', 'English');
+    await user.selectOptions(within(dialog).getByRole('combobox', { name: 'Caption language' }), 'vi');
+    await waitFor(() => expect(player.querySelector('track')).toHaveAttribute('label', 'Vietnamese'));
 
     await user.click(within(dialog).getByRole('button', { name: 'Download MP4' }));
     await waitFor(() => expect(downloaded).toEqual([{ href: `${storage}/edit-download.mp4`, name: 'render.mp4' }]));

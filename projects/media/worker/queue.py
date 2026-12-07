@@ -242,6 +242,28 @@ class MediaQueue:
             ).fetchall()
         return [row["asset_id"] for row in rows]
 
+    def assets_missing_word_timestamps(self, owner_id: UUID) -> list[UUID]:
+        with self._conn() as conn:
+            rows = conn.execute(
+                """
+                SELECT DISTINCT u.asset_id
+                FROM media_utterances u
+                JOIN media_derivatives d
+                  ON d.owner_id = u.owner_id AND d.asset_id = u.asset_id
+                 AND d.kind = 'audio' AND d.status = 'ready'
+                WHERE u.owner_id = %s
+                  AND NOT EXISTS (
+                      SELECT 1 FROM media_utterances w
+                      WHERE w.owner_id = u.owner_id
+                        AND w.asset_id = u.asset_id
+                        AND jsonb_array_length(w.words) > 0
+                  )
+                ORDER BY u.asset_id
+                """,
+                (str(owner_id),),
+            ).fetchall()
+        return [row["asset_id"] for row in rows]
+
     def retry_failed_indexing_jobs(self, owner_id: UUID) -> int:
         with self._conn() as conn:
             result = conn.execute(

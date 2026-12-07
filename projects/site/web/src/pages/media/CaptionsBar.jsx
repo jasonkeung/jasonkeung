@@ -8,10 +8,9 @@ export default function CaptionsBar({ enabled, onToggle, language, onLanguageCha
         {enabled ? 'Captions on' : 'Captions off'}
       </Button>
       {enabled && (
-        <select aria-label="Caption language" value={language ?? ''} onChange={(event) => onLanguageChange(event.target.value || null)}
-          className="min-h-9 rounded-md border border-input bg-card px-2 text-sm text-foreground focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-ring">
-          <option value="">Original</option>
-          {captionLanguages.map((code) => <option key={code} value={code}>{code}</option>)}
+        <select aria-label="Caption language" value={language} onChange={(event) => onLanguageChange(event.target.value)}
+          className="min-h-11 rounded-md border border-input bg-card px-2 text-sm text-foreground focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-ring">
+          {captionLanguages.map(({ code, label }) => <option key={code} value={code}>{label}</option>)}
         </select>
       )}
       {status === 'loading' && <p role="status" className="text-sm text-muted-foreground">Loading captions…</p>}

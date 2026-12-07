@@ -7,10 +7,29 @@ from typing import Any
 
 import httpx
 
+from .languages import HAN_RE, VIETNAMESE_RE, to_traditional_chinese
+
 DEFAULT_EMBEDDING_BASE_URL = "https://api.openai.com/v1"
 DEFAULT_EMBEDDING_MODEL = "text-embedding-3-small"
 DEFAULT_TRANSLATION_BASE_URL = "https://api.openai.com/v1"
 DEFAULT_TRANSLATION_MODEL = "gpt-4o-mini"
+
+_TRANSLATION_INSTRUCTIONS = {
+    "en": (
+        "Translate all non-English speech, including Cantonese, Mandarin, other Chinese dialects, "
+        "Vietnamese, and mixed-language or code-switched cues, into natural English only. "
+        "Never leave Chinese characters or Vietnamese text in the translation."
+    ),
+    "zh-Hant": (
+        "Translate all speech, including English, Vietnamese, and Simplified Chinese, into "
+        "natural Traditional Chinese (繁體中文) only, using Hong Kong or Cantonese-compatible phrasing. "
+        "Never output Simplified Chinese characters or leave English sentences untranslated."
+    ),
+    "vi": (
+        "Translate all speech, including English, Cantonese, Mandarin, and other Chinese dialects, "
+        "into natural Vietnamese (Tiếng Việt) only. Never leave Chinese characters or untranslated English sentences."
+    ),
+}
 
 
 class ProviderNotConfiguredError(RuntimeError):
@@ -209,27 +228,15 @@ class TranslationProvider:
     def configured(self) -> bool:
         return bool(self.api_key)
 
-    def translate_cues(self, cues: list[dict], target_language: str) -> list[dict]:
-        """Translate a full cue list in one call, preserving index and timing.
+    @staticmethod
+    def _has_untranslated_leak(cues: list[dict], target_language: str) -> bool:
+        if target_language == "en":
+            return any(HAN_RE.search(cue["text"]) or VIETNAMESE_RE.search(cue["text"]) for cue in cues)
+        if target_language == "vi":
+            return any(HAN_RE.search(cue["text"]) for cue in cues)
+        return False
 
-        Each cue keeps its ``start_ms``/``end_ms``/``speaker``; only ``text``
-        is replaced with the translation for ``target_language``.
-        """
-        if not self.configured:
-            raise ProviderNotConfiguredError(
-                "Translation is not configured; set MEDIA_TRANSLATE_API_KEY "
-                "(or MEDIA_EMBEDDING_API_KEY)"
-            )
-        indexed = [
-            {
-                "index": index,
-                "start_ms": cue["start_ms"],
-                "end_ms": cue["end_ms"],
-                "speaker": cue.get("speaker"),
-                "text": cue["text"],
-            }
-            for index, cue in enumerate(cues)
-        ]
+    def _request_translations(self, cues: list[dict], indexed: list[dict], target_language: str, system_prompt: str) -> list[dict]:
         response = self.client.post(
             f"{self.base_url}/chat/completions",
             headers={"Authorization": f"Bearer {self.api_key}"},
@@ -237,16 +244,7 @@ class TranslationProvider:
                 "model": self.model,
                 "response_format": {"type": "json_object"},
                 "messages": [
-                    {
-                        "role": "system",
-                        "content": (
-                            "You translate subtitle cues. Return only a JSON "
-                            "object with a \"translations\" array of "
-                            "{\"index\": <int>, \"text\": \"<translation>\"} "
-                            "preserving the exact order and indices of the "
-                            "input cues."
-                        ),
-                    },
+                    {"role": "system", "content": system_prompt},
                     {
                         "role": "user",
                         "content": json.dumps(
@@ -259,6 +257,7 @@ class TranslationProvider:
                     },
                 ],
             },
+            timeout=30.0,
         )
         response.raise_for_status()
         data = response.json()
@@ -278,21 +277,68 @@ class TranslationProvider:
                     "Translation provider dropped a cue "
                     f"(missing index {index})"
                 )
+            text = str(item["text"])
+            if target_language == "zh-Hant":
+                text = to_traditional_chinese(text)
             copy = dict(cue)
-            copy["text"] = item["text"]
+            copy["text"] = text
             translated.append(copy)
+        return translated
+
+    def translate_cues(self, cues: list[dict], target_language: str) -> list[dict]:
+        """Translate a full cue list in one call, preserving index and timing.
+
+        Each cue keeps its ``start_ms``/``end_ms``/``speaker``; only ``text``
+        is replaced with the translation for ``target_language``.
+        """
+        if not self.configured:
+            raise ProviderNotConfiguredError(
+                "Translation is not configured; set MEDIA_TRANSLATE_API_KEY "
+                "(or MEDIA_EMBEDDING_API_KEY or OPENROUTER_API_KEY)"
+            )
+        instructions = _TRANSLATION_INSTRUCTIONS.get(
+            target_language, f"Translate all cues into {target_language} only."
+        )
+        indexed = [
+            {
+                "index": index,
+                "start_ms": cue["start_ms"],
+                "end_ms": cue["end_ms"],
+                "speaker": cue.get("speaker"),
+                "text": cue["text"],
+            }
+            for index, cue in enumerate(cues)
+        ]
+        base_prompt = (
+            f"You translate subtitle cues. {instructions} Return only a JSON "
+            'object with a "translations" array of '
+            '{"index": <int>, "text": "<translation>"} '
+            "preserving the exact order and indices of the input cues."
+        )
+        translated = self._request_translations(cues, indexed, target_language, base_prompt)
+        if self._has_untranslated_leak(translated, target_language):
+            strict_prompt = (
+                f"{base_prompt} STRICT REQUIREMENT: Your output MUST NOT leave any untranslated "
+                f"foreign-script words or characters. Translate EVERY cue completely into {target_language}."
+            )
+            translated = self._request_translations(cues, indexed, target_language, strict_prompt)
+            if self._has_untranslated_leak(translated, target_language):
+                raise RuntimeError(
+                    f"Translation output still contained untranslated characters for {target_language}"
+                )
         return translated
 
     @classmethod
     def from_env(cls, client: httpx.Client | None = None) -> "TranslationProvider":
-        api_key = os.getenv("MEDIA_TRANSLATE_API_KEY") or os.getenv(
-            "MEDIA_EMBEDDING_API_KEY"
-        )
+        api_key = os.getenv("MEDIA_TRANSLATE_API_KEY") or os.getenv("MEDIA_EMBEDDING_API_KEY")
+        base_url = DEFAULT_TRANSLATION_BASE_URL
+        model = DEFAULT_TRANSLATION_MODEL
+        if not api_key and (api_key := os.getenv("OPENROUTER_API_KEY")):
+            base_url = "https://openrouter.ai/api/v1"
+            model = f"openai/{model}"
         return cls(
             api_key=api_key,
-            base_url=os.getenv(
-                "MEDIA_TRANSLATE_BASE_URL", DEFAULT_TRANSLATION_BASE_URL
-            ),
-            model=os.getenv("MEDIA_TRANSLATE_MODEL", DEFAULT_TRANSLATION_MODEL),
+            base_url=os.getenv("MEDIA_TRANSLATE_BASE_URL", base_url),
+            model=os.getenv("MEDIA_TRANSLATE_MODEL", model),
             client=client,
         )

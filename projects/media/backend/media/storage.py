@@ -25,6 +25,10 @@ def derivative_key(asset_id: UUID, kind: str) -> str:
     return f"derivatives/{asset_id}/{DERIVATIVE_FILENAMES[kind]}"
 
 
+def keyframe_key(asset_id: UUID, timestamp_ms: int) -> str:
+    return f"derivatives/{asset_id}/keyframes/kf_{max(0, int(timestamp_ms))}.jpg"
+
+
 def edit_output_key(edit_id: UUID, quality: str = "proxy") -> str:
     if quality == "proxy":
         return f"edits/{edit_id}/render_720p.mp4"
