@@ -14,6 +14,7 @@ from .proxy import JPEG, MP4, M4A, photo_preview, video_derivatives
 from .source import download
 from .transcribe import index_transcript, transcribe
 from .understand import refresh_day_note, synthesize_clip
+from .voiceprints import extract_voiceprints, match_voiceprints
 
 Handler = Callable[[MediaQueue, BlobStore, Job, dict, Path], None]
 
@@ -65,6 +66,8 @@ HANDLERS: dict[str, Handler] = {
     "extract_metadata": metadata,
     "generate_proxy": generate_proxy,
     "transcribe": transcribe,
+    "extract_voiceprints": extract_voiceprints,
+    "match_voiceprints": match_voiceprints,
     "generate_captions": generate_captions,
     "index_transcript": index_transcript,
     "describe_keyframes": describe_keyframes,

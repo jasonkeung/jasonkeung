@@ -42,7 +42,7 @@ export function selectJobs(changedFiles, { eventName, forceAll = false } = {}) {
       add(['lint', 'media', 'image_api', 'image_worker']);
     } else if (file.startsWith('projects/media/backend/')) {
       add(['lint', 'media', 'image_api']);
-      if (/^projects\/media\/backend\/media\/(__init__|captions|config|indexing|languages|providers|schema|storage)\.py$/.test(file)) {
+      if (/^projects\/media\/backend\/media\/(__init__|captions|config|indexing|languages|providers|schema|storage|voiceprints|voiceprint_catalog)\.py$/.test(file)) {
         selected.add('image_worker');
       }
     } else if (file.startsWith('projects/media/worker/')) {

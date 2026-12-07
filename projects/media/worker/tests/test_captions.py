@@ -138,6 +138,8 @@ def test_transcribe_enqueues_captions_after_saving(queue, job, tmp_path, monkeyp
     transcribe(queue, store, job, {}, tmp_path, transcriber=transcriber)
 
     expected = [call.replace_utterances(job, rows, refresh_index=True)]
+    if has_speech:
+        expected.append(call.enqueue_asset_job(job, "extract_voiceprints", requeue=True))
     if should_enqueue:
         expected.append(call.enqueue_asset_job(job, "generate_captions", requeue=True))
     expected.append(call.request_clip_understanding(job))

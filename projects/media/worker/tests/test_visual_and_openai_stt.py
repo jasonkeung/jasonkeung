@@ -489,7 +489,7 @@ class OpenAITranscriberTest(TestCase):
         prompt = client.calls[0][1]["data"]["prompt"]
         self.assertTrue(prompt.startswith("Names: Jason, Mom, 媽咪"))
         self.assertLessEqual(len(prompt), 400)
-        self.assertEqual(queue.enqueued, [("index_transcript", True), ("generate_captions", True), ("synthesize_clip", True)])
+        self.assertEqual(queue.enqueued, [("index_transcript", True), ("extract_voiceprints", True), ("generate_captions", True), ("synthesize_clip", True)])
         self.assertFalse(queue.moments)
 
     def test_whisper_normalizes_segment_and_filters_words(self):

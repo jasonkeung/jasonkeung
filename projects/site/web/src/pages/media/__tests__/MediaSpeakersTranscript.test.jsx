@@ -85,6 +85,7 @@ function endpoints(handle = () => undefined) {
     if (route === '/assets/clip/transcript') return reply({ asset_id: 'clip', utterances });
     if (route === '/assets/clip/speaker-clusters') return reply({ clusters: [voiceCluster()] });
     if (route === '/speakers') return reply({ speakers });
+    if (route === '/people/inbox') return reply({ groups: [] });
     if (route === '/tokens') return reply({ tokens: [] });
     throw new Error(`Unexpected request: ${route}`);
   });
@@ -351,5 +352,91 @@ describe('Media transcript & speakers', () => {
     confirm = within(await screen.findByRole('alertdialog', { name: 'Delete Adeline?' }));
     await user.click(confirm.getByRole('button', { name: 'Delete person' }));
     await waitFor(() => expect(screen.queryByRole('heading', { name: 'Adeline' })).toBeNull());
+  });
+});
+
+describe('People Inbox', () => {
+  const group = {
+    group_id: 'pair', sample_ids: ['sample-a', 'sample-b'], asset_count: 2, utterance_count: 2,
+    suggested_speaker: { id: 'sp-mom', name: 'Mom', confidence: 0.81 },
+    previews: [{
+      sample_id: 'sample-a', filename: 'Coast.mp4', proxy_url: video.derivatives.proxy.url,
+      start_ms: 5000, end_ms: 11000, text: 'this part sounds like Mom',
+    }],
+  };
+
+  async function openInbox() {
+    await start();
+    await userEvent.click(screen.getByRole('button', { name: 'People' }));
+    return within(await screen.findByRole('region', { name: 'Recurring voices' }));
+  }
+
+  it('previews a bounded clip, assigns the suggestion, and undoes the assignment', async () => {
+    const play = vi.spyOn(HTMLMediaElement.prototype, 'play').mockResolvedValue(undefined);
+    vi.spyOn(HTMLMediaElement.prototype, 'pause').mockImplementation(() => {});
+    let groups = [group];
+    endpoints((route, _query, options) => {
+      if (route === '/people/inbox') return reply({ groups });
+      if (route === '/people/inbox/resolve') {
+        expect(JSON.parse(options.body)).toEqual({
+          action: 'assign', sample_ids: group.sample_ids, preview_sample_ids: ['sample-a'], speaker_id: 'sp-mom',
+        });
+        groups = [];
+        return reply({ operation_id: 'operation', speaker: speakers[0], updated_assets: 2 });
+      }
+      if (route === '/people/inbox/undo/operation') {
+        expect(options.method).toBe('POST');
+        groups = [group];
+        return reply({ reverted_assets: 2, reverted_utterances: 2 });
+      }
+    });
+    const inbox = await openInbox();
+    expect(inbox.getByRole('heading', { name: 'Same voice in 2 videos' })).toBeVisible();
+    expect(inbox.getByText('“this part sounds like Mom”')).toBeVisible();
+    await userEvent.click(inbox.getByRole('button', { name: 'Play preview from Coast.mp4' }));
+    expect(play.mock.contexts[0].src).toBe(`${video.derivatives.proxy.url}#t=5,9`);
+    await userEvent.click(inbox.getByRole('button', { name: 'Assign to Mom' }));
+    expect(await inbox.findByText('Assigned to Mom across 2 videos.')).toBeVisible();
+    expect(inbox.queryByRole('heading', { name: 'Same voice in 2 videos' })).toBeNull();
+    await userEvent.click(inbox.getByRole('button', { name: 'Undo' }));
+    expect(await inbox.findByText('Assignment undone.')).toBeVisible();
+    expect(await inbox.findByRole('heading', { name: 'Same voice in 2 videos' })).toBeVisible();
+  });
+
+  it.each([['Ignore', 'ignore'], ['Different people', 'split']])('sends %s for the selected group', async (label, action) => {
+    let groups = [group];
+    endpoints((route, _query, options) => {
+      if (route === '/people/inbox') return reply({ groups });
+      if (route === '/people/inbox/resolve') {
+        expect(JSON.parse(options.body)).toMatchObject({ action, sample_ids: group.sample_ids });
+        groups = [];
+        return reply({});
+      }
+    });
+    const inbox = await openInbox();
+    await userEvent.click(inbox.getByRole('button', { name: label }));
+    await waitFor(() => expect(screen.queryByRole('heading', { name: 'Same voice in 2 videos' })).toBeNull());
+  });
+
+  it('offers one-click confirmation in the transcript panel', async () => {
+    let lines = utterances;
+    endpoints((route, _query, options) => {
+      if (route === '/assets/clip/transcript') return reply({ utterances: lines });
+      if (route === '/assets/clip/speaker-clusters') {
+        if (options.method === 'PATCH') {
+          expect(JSON.parse(options.body)).toEqual({ diarization_label: 'SPEAKER_00', speaker_id: 'sp-mom' });
+          lines = lines.map((line) => ({ ...line, speaker_id: 'sp-mom', speaker: 'Mom' }));
+          return reply({ updated_count: 2 });
+        }
+        return reply({ clusters: [{ ...voiceCluster(lines), suggested_speaker: group.suggested_speaker }] });
+      }
+    });
+    await start();
+    await userEvent.click(screen.getByRole('button', { name: /Coast.mp4/ }));
+    const dialog = within(await screen.findByRole('dialog', { name: 'Coast.mp4' }));
+    await userEvent.click(dialog.getByText('Transcript'));
+    await userEvent.click(await dialog.findByRole('button', { name: 'Confirm Mom' }));
+    await waitFor(() => expect(dialog.getByRole('combobox', { name: 'Person for Voice 1' })).toHaveTextContent('Mom'));
+    expect(dialog.queryByRole('button', { name: 'Confirm Mom' })).toBeNull();
   });
 });

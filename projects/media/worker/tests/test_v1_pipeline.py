@@ -437,7 +437,7 @@ class TranscribeTest(TestCase):
         self.assertEqual(len(transcriber.calls), 1)
         self.assertEqual(transcriber.calls[0], f"https://presigned.test/{audio_key}")
         self.assertEqual(len(queue.utterances[ASSET_ID_1]), 2)
-        self.assertEqual(queue.enqueued, [("index_transcript", True), ("generate_captions", True), ("synthesize_clip", True)])
+        self.assertEqual(queue.enqueued, [("index_transcript", True), ("extract_voiceprints", True), ("generate_captions", True), ("synthesize_clip", True)])
         self.assertFalse(queue.moments)
         queue.utterances[ASSET_ID_1].append({**queue.utterances[ASSET_ID_1][0], "is_background": True})
         index_transcript(queue, store, make_job("index_transcript"), {}, self.scratch, embedder=embedder)
@@ -563,12 +563,12 @@ def test_replace_utterances_replays_manual_decisions_by_time_and_scope():
     db.connection = None
     cluster_person, line_person = UUID(int=9), UUID(int=10)
     db.execute.return_value.fetchone.return_value = {"id": ASSET_ID_1}
-    db.execute.return_value.fetchall.return_value = [
+    db.execute.return_value.fetchall.side_effect = [[
         {"start_ms": 100, "end_ms": 1000, "scope": "cluster", "action": "assign", "speaker_id": cluster_person},
         {"start_ms": 550, "end_ms": 750, "scope": "line", "action": "assign", "speaker_id": line_person},
         {"start_ms": 900, "end_ms": 1000, "scope": "line", "action": "clear", "speaker_id": None},
         {"start_ms": 100, "end_ms": 1000, "scope": "cluster", "action": "assign", "speaker_id": cluster_person},
-    ]
+    ], []]
     baseline = {
         "diarization_label": "SPEAKER_CHANGED", "confidence": None,
         "is_background": False, "language": "en", "text": "Speech", "words": [],
@@ -583,7 +583,7 @@ def test_replace_utterances_replays_manual_decisions_by_time_and_scope():
     assert "ORDER BY created_at, id" in calls[1][0]
     assert calls[1][1] == (OWNER, str(ASSET_ID_1))
     inserted = [params for sql, params in calls if "INSERT INTO media_utterances" in sql]
-    assert [params[-2:] for params in inserted] == [
+    assert [params[-4:-2] for params in inserted] == [
         (cluster_person, "manual"), (cluster_person, "manual"), (line_person, "manual"),
         (None, "manual"), (None, "diarization"),
     ]

@@ -10,6 +10,7 @@ import { Field, FieldDescription, FieldLabel } from '@jasonkeung/design-system/f
 import { Input } from '@jasonkeung/design-system/input';
 import { Textarea } from '@jasonkeung/design-system/textarea';
 import { mediaRequest } from './api';
+import PeopleInbox from './PeopleInbox';
 
 function PersonForm({ person, onSave, onCancel }) {
   const [name, setName] = useState(person?.name ?? '');
@@ -113,14 +114,51 @@ export default function PeopleView({ token }) {
   const [editing, setEditing] = useState(null);
   const [error, setError] = useState('');
   const [retry, setRetry] = useState(0);
+  const [groups, setGroups] = useState([]);
+  const [inboxError, setInboxError] = useState('');
+  const [inboxBusy, setInboxBusy] = useState(false);
+  const [notice, setNotice] = useState(null);
 
   useEffect(() => {
     const controller = new AbortController();
     mediaRequest(token, '/speakers', { signal: controller.signal })
       .then(({ speakers }) => { if (!controller.signal.aborted) setPeople(speakers); })
       .catch(() => { if (!controller.signal.aborted) setError('Could not load people.'); });
+    mediaRequest(token, '/people/inbox', { signal: controller.signal })
+      .then(({ groups }) => { if (!controller.signal.aborted) setGroups(groups); })
+      .catch(() => { if (!controller.signal.aborted) setInboxError('Could not load recurring voices.'); });
     return () => controller.abort();
   }, [token, retry]);
+
+  async function updateInbox(path, body, getNotice) {
+    setInboxBusy(true);
+    setInboxError('');
+    try {
+      const result = await mediaRequest(token, path, { method: 'POST', body });
+      if (getNotice) setNotice(getNotice(result));
+      setRetry((current) => current + 1);
+      return true;
+    } catch {
+      setInboxError('Could not update recurring voices. Try again.');
+      setRetry((current) => current + 1);
+      return false;
+    } finally {
+      setInboxBusy(false);
+    }
+  }
+
+  async function resolveGroup(group, action, assignment) {
+    const saved = await updateInbox('/people/inbox/resolve', {
+      action,
+      sample_ids: group.sample_ids,
+      preview_sample_ids: group.previews.map((preview) => preview.sample_id),
+      ...assignment,
+    }, action === 'assign' ? (result) => ({
+      operationId: result.operation_id,
+      text: `Assigned to ${result.speaker.name} across ${result.updated_assets} ${result.updated_assets === 1 ? 'video' : 'videos'}.`,
+    }) : null);
+    if (saved) setGroups((current) => current.filter(({ group_id }) => group_id !== group.group_id));
+  }
 
   async function savePerson(body, id) {
     const saved = await mediaRequest(token, id ? `/speakers/${id}` : '/speakers', { method: id ? 'PATCH' : 'POST', body });
@@ -133,6 +171,7 @@ export default function PeopleView({ token }) {
   async function deletePerson(id) {
     await mediaRequest(token, `/speakers/${id}`, { method: 'DELETE' });
     setPeople((current) => current.filter((person) => person.id !== id));
+    setRetry((current) => current + 1);
   }
 
   return (
@@ -150,6 +189,12 @@ export default function PeopleView({ token }) {
         </div>
       )}
       {!error && people === null && <p role="status">Loading people…</p>}
+      {(groups.length > 0 || inboxError || notice) && (
+        <PeopleInbox groups={groups} people={people ?? []} busy={inboxBusy} notice={notice}
+          error={inboxError} onResolve={resolveGroup}
+          onUndo={() => updateInbox(`/people/inbox/undo/${notice.operationId}`, undefined,
+            () => ({ text: 'Assignment undone.' }))} />
+      )}
       {people && (
         <>
           <Card className="gap-4 p-5 sm:p-6">

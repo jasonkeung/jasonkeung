@@ -98,12 +98,20 @@ function VoiceRow({ cluster, hasUnassignedLines, onPreview, ...selectorProps }) 
           </>
         )}
       </div>
-      <SpeakerSelect
-        label={`Person for ${cluster.display_label}`}
-        speakerId={cluster.speaker_id}
-        placeholder={placeholder}
-        {...selectorProps}
-      />
+      <div className="grid justify-items-start gap-2">
+        {!cluster.speaker_id && cluster.suggested_speaker && (
+          <Button size="sm" variant="outline" disabled={selectorProps.busy}
+            onClick={() => selectorProps.onAssign(cluster.suggested_speaker.id)}>
+            Confirm {cluster.suggested_speaker.name}
+          </Button>
+        )}
+        <SpeakerSelect
+          label={`Person for ${cluster.display_label}`}
+          speakerId={cluster.speaker_id}
+          placeholder={placeholder}
+          {...selectorProps}
+        />
+      </div>
     </li>
   );
 }
