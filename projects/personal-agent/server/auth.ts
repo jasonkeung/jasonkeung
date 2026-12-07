@@ -1,6 +1,8 @@
 import { createHash, randomBytes, timingSafeEqual } from 'node:crypto';
 import type { IncomingMessage } from 'node:http';
 import type { AuthPrincipal, Scope } from '../shared/domain.js';
+import { HttpError } from './http-error.js';
+import { verifySupabase, type SupabaseAuthConfig } from './supabase-auth.js';
 import { localPrincipal, now, type Store } from './store.js';
 
 export interface AuthProvider {
@@ -10,15 +12,24 @@ export interface AuthProvider {
 export const tokenHash = (value: string) => createHash('sha256').update(value).digest('hex');
 export const secret = (prefix: string) => prefix + randomBytes(32).toString('base64url');
 
-export function bearerAuth(token?: string, store?: Store): AuthProvider {
+export function bearerAuth(token?: string, store?: Store, supabase?: SupabaseAuthConfig): AuthProvider {
   const configured = token?.trim();
   const expected = configured ? Buffer.from(tokenHash(configured), 'hex') : undefined;
+  const verify = supabase && verifySupabase(supabase);
   return {
     async authenticate(request) {
       const match = /^Bearer ([^\s]+)$/i.exec(request.headers.authorization ?? '');
-      if (!match) return !expected && !request.headers.authorization ? localPrincipal : null;
+      if (!match) return !expected && !supabase && !request.headers.authorization ? localPrincipal : null;
       const hash = tokenHash(match[1]);
       if (expected && timingSafeEqual(expected, Buffer.from(hash, 'hex'))) return localPrincipal;
+      if (supabase && verify && !match[1].startsWith('pa_usr_') && !match[1].startsWith('pa_agt_')) {
+        const sub = await verify(match[1], hash);
+        if (!sub) return null;
+        if (sub.toLowerCase() !== supabase.ownerId.toLowerCase()) {
+          throw new HttpError(403, 'This Google account does not have access to this workspace.');
+        }
+        return localPrincipal;
+      }
       if (!store) return null;
       if (match[1].startsWith('pa_usr_')) {
         const user = await store.query(reader => reader.one('workspaceUsers', { tokenHash: hash, revokedAt: null }));

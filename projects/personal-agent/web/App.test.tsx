@@ -34,7 +34,8 @@ it('switches themes and restores the saved selection over the system preference'
     media, matches: media === '(prefers-color-scheme: dark)', addEventListener: vi.fn(), removeEventListener: vi.fn(),
   }));
   vi.stubGlobal('fetch', vi.fn(async (path: string) => Response.json(
-    path === '/api/channels' ? [{ id: 'inbox', name: 'Inbox', slug: 'inbox' }] : [],
+    path === '/api/auth/config' ? { mode: 'token' }
+      : path === '/api/channels' ? [{ id: 'inbox', name: 'Inbox', slug: 'inbox' }] : [],
   )));
   const { unmount } = render(<StrictMode><meta name="theme-color" content="#F9F4EC" /><App /></StrictMode>);
   await screen.findByRole('textbox', { name: 'Start a new thread…' });
@@ -73,6 +74,7 @@ it('creates and edits an agent through workspace navigation', async () => {
   let finishCreation!: (response: Response) => void;
   const creation = new Promise<Response>(resolve => { finishCreation = resolve; });
   const fetcher = vi.fn(async (path: string, options?: RequestInit) => {
+    if (path === '/api/auth/config') return Response.json({ mode: 'token' });
     if (path === '/api/channels') return Response.json([{ id: 'inbox', slug: 'inbox', name: 'Inbox' }]);
     if (path === '/api/agents' && options?.method === 'POST') return creation;
     if (path === '/api/agents/scout' && options?.method === 'PATCH') {
@@ -112,6 +114,7 @@ it('signs in using the hash, persists across remounts, and signs out', async () 
   const secret = 'phone+token/with=encoding';
   const channel = { id: 'inbox', name: 'Inbox', slug: 'inbox' };
   const fetcher = vi.fn(async (path: string, options?: RequestInit) => {
+    if (path === '/api/auth/config') return Response.json({ mode: 'token' });
     if (new Headers(options?.headers).get('authorization') !== `Bearer ${secret}`) return Response.json({}, { status: 401 });
     return Response.json(path === '/api/channels' ? [channel] : []);
   });
@@ -123,7 +126,8 @@ it('signs in using the hash, persists across remounts, and signs out', async () 
   expect(window.location.search).toBe('?source=pwa');
   expect(localStorage.getItem('personal-agent-token')).toBe(secret);
   await screen.findByRole('heading', { name: 'Inbox', level: 1 });
-  expect(fetcher.mock.calls.every(([, options]) => new Headers(options?.headers).has('Authorization'))).toBe(true);
+  const workspaceCalls = fetcher.mock.calls.filter(([path]) => path !== '/api/auth/config');
+  expect(workspaceCalls.every(([, options]) => new Headers(options?.headers).has('Authorization'))).toBe(true);
   first.unmount();
 
   render(<App />);
@@ -173,6 +177,7 @@ function mockBoard(initialNotifications: { id: string; title: string; body: stri
       notifications = notifications.map(item => id === 'read-all' || item.id === id ? { ...item, readAt: timestamp } : item);
       return Response.json({ count: 1 });
     }
+    if (path === '/api/auth/config') return Response.json({ mode: 'token' });
     if (path === '/api/channels') return Response.json([channel]);
     if (path === '/api/agents') return Response.json(agents, { headers: { 'X-Workspace-User': 'local' } });
     if (milestone4 && path === '/api/voice/config') return Response.json({ enabled: true, model: 'test', provider: 'gemini_live' });
@@ -439,6 +444,7 @@ it('registers and removes browser push from the notification panel', async () =>
 it('accepts a channel invite and opens the invited channel with the member token', async () => {
   history.replaceState(null, '', '/?invite=pa_inv_test');
   const fetcher = vi.fn(async (path: string, options?: RequestInit) => {
+    if (path === '/api/auth/config') return Response.json({ mode: 'token' });
     if (path === '/api/invites/accept') return Response.json({ token: 'pa_usr_test', channelId: 'planning' }, { status: 201 });
     if (path === '/api/channels' && new Headers(options?.headers).get('Authorization') === 'Bearer pa_usr_test') {
       return Response.json([{ id: 'planning', slug: 'planning', name: 'Planning' }]);
@@ -448,7 +454,7 @@ it('accepts a channel invite and opens the invited channel with the member token
   vi.stubGlobal('fetch', fetcher);
   render(<App />);
   expect(await screen.findByRole('heading', { name: 'Join channel' })).toBeVisible();
-  expect(fetcher).not.toHaveBeenCalled();
+  expect(fetcher.mock.calls.filter(([path]) => path !== '/api/auth/config')).toEqual([]);
   fireEvent.change(screen.getByRole('textbox', { name: 'Display name' }), { target: { value: 'Alex' } });
   fireEvent.click(screen.getByRole('button', { name: 'Join channel' }));
   expect(await screen.findByRole('heading', { name: 'Planning' })).toBeVisible();
@@ -468,6 +474,7 @@ it('opens channel access, shares and revokes an invite, and removes a member', a
   const clipboard = vi.fn(async (_value: string) => undefined);
   vi.stubGlobal('navigator', new Proxy(navigator, { get: (target, key) => key === 'clipboard' ? { writeText: clipboard } : Reflect.get(target, key, target) }));
   const fetcher = vi.fn(async (path: string, options?: RequestInit) => {
+    if (path === '/api/auth/config') return Response.json({ mode: 'token' });
     if (path === '/api/channels') return Response.json([{ id: 'inbox', slug: 'inbox', name: 'Inbox' }]);
     if (path === '/api/channels/inbox/members') return Response.json({
       members, invites, canManage: true, agentPolicies: [{ targetId: 'main', name: 'Main', invokePolicy: 'owner_only', canEdit: true }],
@@ -506,6 +513,7 @@ it('creates an external agent, mints a channel-scoped MCP token and shows pendin
     description: '', enabled: true, config: {} };
   let created = false;
   const fetcher = vi.fn(async (path: string, options?: RequestInit) => {
+    if (path === '/api/auth/config') return Response.json({ mode: 'token' });
     if (path === '/api/channels') return Response.json([
       { id: 'inbox', slug: 'inbox', name: 'Inbox' }, { id: 'research', slug: 'research', name: 'Research' },
     ]);
@@ -661,6 +669,7 @@ function mockWatch() {
     uiBlocks: [{ type: 'stop_watching', label: 'Stop watching', state: { stopped } }],
   });
   const fetcher = vi.fn(async (path: string, options?: RequestInit) => {
+    if (path === '/api/auth/config') return Response.json({ mode: 'token' });
     if (path === '/api/channels') return Response.json([
       { id: 'inbox', slug: 'inbox', name: 'Inbox' },
       { id: 'personal', slug: 'personal', name: 'Personal', personalOnly: true },
@@ -706,4 +715,133 @@ it('renders a proactive Main reply and restores the stopped watch state after mo
   fireEvent.click(await screen.findByRole('button', { name: /Museum tickets/ }));
   expect(await screen.findByText('Watching stopped')).toBeVisible();
   expect(fetcher.mock.calls.filter(([path]) => path.endsWith('/interact'))).toHaveLength(1);
+});
+
+const google = vi.hoisted(() => ({
+  createClient: vi.fn(),
+  dispose: vi.fn(),
+  signInWithOAuth: vi.fn(),
+  getSession: vi.fn(),
+  onAuthStateChange: vi.fn(),
+  refreshSession: vi.fn(),
+  signOut: vi.fn(),
+}));
+
+vi.mock('@supabase/supabase-js', () => ({
+  createClient: (...args: unknown[]) => {
+    google.createClient(...args);
+    return { auth: google };
+  },
+}));
+
+const googleSession = {
+  access_token: 'google-access-token', user: { id: 'auth-user-id', email: 'account@example.com' },
+};
+const googleConfig = { mode: 'supabase', supabaseUrl: 'https://auth.example', supabaseAnonKey: 'sb_publishable_test_key' };
+
+function setupGoogle(session: typeof googleSession | null, status = 200) {
+  Object.values(google).forEach(mock => mock.mockReset());
+  google.getSession.mockResolvedValue({ data: { session }, error: null });
+  google.onAuthStateChange.mockReturnValue({ data: { subscription: { unsubscribe: vi.fn() } } });
+  google.signInWithOAuth.mockResolvedValue({ error: null });
+  google.signOut.mockResolvedValue({ error: null });
+  const fetcher = vi.fn(async (path: string, options?: RequestInit) => {
+    if (path === '/api/auth/config') return Response.json(googleConfig);
+    if (status !== 200 || (options && new Headers(options.headers).get('authorization') === 'Bearer expired')) {
+      const code = status !== 200 ? status : 401;
+      return Response.json({ error: 'Auth rejected' }, { status: code });
+    }
+    if (path === '/api/invites/accept') return Response.json({ channelId: 'shared' }, { status: 201 });
+    return Response.json(path === '/api/channels' ? [{ id: 'inbox', slug: 'inbox', name: 'Inbox' }] : []);
+  });
+  vi.stubGlobal('fetch', fetcher);
+  return fetcher;
+}
+
+it('opens Google OAuth with PKCE from the signed-out gate and consumes OAuth errors', async () => {
+  setupGoogle(null);
+  history.replaceState(null, '', '/?error_description=Try+again&error=access_denied&error_code=denied&keep=1');
+  render(<StrictMode><App /></StrictMode>);
+  expect(screen.getByRole('status')).toHaveTextContent('Opening workspace…');
+  expect(screen.queryByRole('button', { name: 'Sign in with Google' })).toBeNull();
+  const button = await screen.findByRole('button', { name: 'Sign in with Google' });
+  expect(google.createClient).toHaveBeenCalledWith(googleConfig.supabaseUrl, googleConfig.supabaseAnonKey, { auth: { flowType: 'pkce' } });
+  expect(screen.getByRole('alert')).toHaveTextContent('Try again');
+  expect(screen.queryByLabelText('Workspace token')).toBeNull();
+  expect(window.location.search).toBe('?keep=1');
+  await act(async () => fireEvent.click(button));
+  expect(google.signInWithOAuth).toHaveBeenCalledExactlyOnceWith({
+    provider: 'google', options: { redirectTo: window.location.origin + '/?keep=1' },
+  });
+});
+
+it('loads the workspace with the Supabase session and follows silent token changes', async () => {
+  const fetcher = setupGoogle(googleSession);
+  render(<App />);
+  const composer = await screen.findByRole('textbox', { name: 'Start a new thread…' });
+  const authorizationFor = (path: string) => fetcher.mock.calls
+    .filter(([url]) => url === path)
+    .map(([, options]) => new Headers(options?.headers).get('authorization'));
+  expect(authorizationFor('/api/channels')).toContain('Bearer google-access-token');
+  expect(authorizationFor('/api/agents')).toContain('Bearer google-access-token');
+  expect(localStorage.getItem('personal-agent-token')).toBeNull();
+  await act(async () => google.onAuthStateChange.mock.calls[0][0]('TOKEN_REFRESHED', { ...googleSession, access_token: 'renewed' }));
+  fireEvent.change(composer, { target: { value: 'hello' } });
+  fireEvent.submit(composer.closest('form')!);
+  await waitFor(() => expect(authorizationFor('/api/channels/inbox/threads')).toContain('Bearer renewed'));
+});
+
+it('accepts an invite as the signed-in owner instead of showing the anonymous join form', async () => {
+  const fetcher = setupGoogle(googleSession);
+  history.replaceState(null, '', '/?invite=share-code');
+  render(<App />);
+  await waitFor(() => expect(fetcher).toHaveBeenCalledWith('/api/invites/accept', expect.objectContaining({
+    method: 'POST',
+    headers: expect.objectContaining({ Authorization: 'Bearer google-access-token' }),
+  })));
+  expect(screen.queryByRole('heading', { name: 'Join channel' })).toBeNull();
+  expect(localStorage.getItem('personal-agent-token')).toBeNull();
+});
+
+it('shows a retryable error instead of falling back to token mode when auth config fails', async () => {
+  vi.stubGlobal('fetch', vi.fn(async (path: string) => {
+    if (path === '/api/auth/config') return new Response('upstream error', { status: 503 });
+    return Response.json([]);
+  }));
+  render(<App />);
+  expect(await screen.findByRole('alert')).toHaveTextContent('Could not load workspace sign-in settings (503).');
+  expect(screen.getByRole('button', { name: 'Try again' })).toBeVisible();
+  expect(screen.queryByLabelText('Workspace token')).toBeNull();
+});
+
+it('shows the signed-in non-owner an access-denied gate with sign-out', async () => {
+  setupGoogle(googleSession, 403);
+  render(<App />);
+  expect(await screen.findByText('This Google account does not have access to this workspace.')).toBeVisible();
+  expect(screen.getByText('account@example.com')).toBeVisible();
+  fireEvent.click(screen.getByRole('button', { name: 'Sign out' }));
+  expect(await screen.findByRole('button', { name: 'Sign in with Google' })).toBeVisible();
+  expect(google.signOut).toHaveBeenCalledOnce();
+});
+
+it('shares a refresh across concurrent API and SSE 401s and retries with the new token', async () => {
+  const fetcher = setupGoogle({ ...googleSession, access_token: 'expired' });
+  google.refreshSession.mockResolvedValue({ data: { session: googleSession }, error: null });
+  render(<App />);
+  await screen.findByRole('textbox', { name: 'Start a new thread…' });
+  expect(google.refreshSession).toHaveBeenCalledOnce();
+  expect(google.signOut).not.toHaveBeenCalled();
+  expect(fetcher.mock.calls.filter(([url]) => url === '/api/events')
+    .map(([, options]) => new Headers(options?.headers).get('authorization'))).toEqual([
+      'Bearer expired', 'Bearer google-access-token',
+    ]);
+});
+
+it('returns to Google sign-in when a rejected session cannot be refreshed', async () => {
+  setupGoogle(googleSession, 401);
+  google.refreshSession.mockResolvedValue({ data: { session: null }, error: new Error('Rejected') });
+  render(<App />);
+  expect(await screen.findByRole('button', { name: 'Sign in with Google' })).toBeVisible();
+  expect(google.refreshSession).toHaveBeenCalledOnce();
+  expect(google.signOut).toHaveBeenCalledOnce();
 });

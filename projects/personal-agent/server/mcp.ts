@@ -142,7 +142,15 @@ export function createMcp(auth: AuthProvider, workspace: Workspace, board: Board
         (!request.headers.authorization && !configuredOrigin && !loopbackHost.test(request.headers.host ?? '')))) {
       return rpcError(response, null, -32000, 'Invalid MCP origin.', 403);
     }
-    const scope = await auth.authenticate(request);
+    let scope: Scope | null;
+    try {
+      scope = await auth.authenticate(request);
+    } catch (error) {
+      if (error instanceof HttpError && (error.statusCode === 403 || error.statusCode === 503)) {
+        return rpcError(response, null, -32000, error.message, error.statusCode);
+      }
+      throw error;
+    }
     if (!scope) {
       response.setHeader('WWW-Authenticate', `Bearer resource_metadata="${metadata}"`);
       return rpcError(response, null, -32000, 'A valid workspace token is required.', 401);

@@ -74,7 +74,7 @@ describe('personal agent authentication', () => {
     const openStore = vi.spyOn(storeModule, 'createStore');
     const reconcile = vi.spyOn(RunService.prototype, 'reconcileInFlightRuns');
     await expect(createApp({ env: { NODE_ENV: 'production', PERSONAL_AGENT_DATA_DIR: directory } }))
-      .rejects.toThrow('PERSONAL_AGENT_AUTH_TOKEN is required when NODE_ENV=production.');
+      .rejects.toThrow('Production requires PERSONAL_AGENT_AUTH_TOKEN or Supabase Auth');
     expect(openStore).not.toHaveBeenCalled();
     expect(reconcile).not.toHaveBeenCalled();
     expect(await readdir(directory)).toEqual([]);
@@ -82,7 +82,7 @@ describe('personal agent authentication', () => {
 
   it('rejects production startup with a whitespace-only token', async () => {
     await expect(start({ NODE_ENV: 'production', PERSONAL_AGENT_AUTH_TOKEN: ' \t ' }))
-      .rejects.toThrow('PERSONAL_AGENT_AUTH_TOKEN is required when NODE_ENV=production.');
+      .rejects.toThrow('Production requires PERSONAL_AGENT_AUTH_TOKEN or Supabase Auth');
   });
 
   it.each([

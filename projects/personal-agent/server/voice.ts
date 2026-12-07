@@ -261,7 +261,8 @@ export class VoiceService {
     live.ticket = undefined;
     if (request.headers.authorization) {
       const current = await auth.authenticate(request);
-      if (!current || current.ownerId !== binding.ownerId || current.workspaceId !== binding.workspaceId ||
+      if (!current) return reject(401);
+      if (current.ownerId !== binding.ownerId || current.workspaceId !== binding.workspaceId ||
           requireHuman(current).actorId !== live.caller.actorId) return reject(403);
     }
     const { call } = live;
