@@ -10,10 +10,18 @@ from psycopg.types.json import Jsonb
 from psycopg_pool import ConnectionPool
 
 from backend.media.captions import cached_track_stale
-from backend.media.indexing import RESET_JOB, enqueue_asset_job, invalidate_captions, refresh_transcript_index
+from backend.media.indexing import (
+    RESET_JOB,
+    enqueue_asset_job,
+    invalidate_captions,
+    lock_asset_for_transcript,
+    refresh_transcript_index,
+    speaker_decision_matches,
+    speaker_decisions,
+)
 
 ASSET_UTTERANCES_WITH_SPEAKERS = """
-    SELECT u.id, u.start_ms, u.end_ms, u.language, u.text, u.words, u.speaker_id,
+    SELECT u.id, u.start_ms, u.end_ms, u.language, u.text, u.words, u.speaker_id, u.diarization_label,
            COALESCE(s.name, u.diarization_label) AS speaker
     FROM media_utterances u
     LEFT JOIN media_speakers s ON s.owner_id = u.owner_id AND s.id = u.speaker_id
@@ -341,16 +349,7 @@ class MediaQueue:
             )
 
     def speech_utterances(self, job: Job) -> list[dict]:
-        with self._conn() as conn:
-            return conn.execute(
-                """
-                SELECT start_ms, end_ms, text, words, diarization_label
-                FROM media_utterances
-                WHERE owner_id = %s AND asset_id = %s AND NOT is_background
-                ORDER BY start_ms, end_ms, id
-                """,
-                (job.owner_id, str(job.asset_id)),
-            ).fetchall()
+        return self.asset_utterances_with_speakers(job.owner_id, job.asset_id)
 
     def asset_utterances_with_speakers(self, owner_id: str, asset_id: UUID) -> list[dict]:
         with self._conn() as conn:
@@ -448,20 +447,47 @@ class MediaQueue:
                 (str(owner_id), assets),
             ).rowcount
 
+    def owner_speaker_hints(self, owner_id: UUID, limit: int = 40) -> list[str]:
+        if limit <= 0:
+            return []
+        with self._conn() as conn:
+            rows = conn.execute(
+                """
+                SELECT name, aliases FROM media_speakers
+                WHERE owner_id = %s AND is_recurring
+                ORDER BY updated_at DESC, id
+                """,
+                (str(owner_id),),
+            )
+            unique = {}
+            for row in rows:
+                for name in (row["name"], *row["aliases"]):
+                    if name := " ".join(name.split()):
+                        unique.setdefault(name.casefold(), name)
+                    if len(unique) == limit:
+                        return list(unique.values())
+        return list(unique.values())
+
     def replace_utterances(self, job: Job, utterances: list[dict], *, refresh_index: bool = False) -> None:
         with self._conn() as conn, conn.transaction():
+            if lock_asset_for_transcript(conn, job.owner_id, job.asset_id) is None:
+                return
+            decisions = speaker_decisions(conn, job.owner_id, job.asset_id)
+            decisions.sort(key=lambda decision: decision["scope"] == "line")
             conn.execute(
                 "DELETE FROM media_utterances WHERE owner_id = %s AND asset_id = %s",
                 (job.owner_id, str(job.asset_id)),
             )
             for u in utterances:
+                decision = next((d for d in reversed(decisions) if speaker_decision_matches(u, d)), None)
+                speaker_id = decision["speaker_id"] if decision and decision["action"] == "assign" else None
                 conn.execute(
                     """
                     INSERT INTO media_utterances (
                         owner_id, asset_id, start_ms, end_ms, diarization_label,
-                        confidence, is_background, language, text, words
+                        confidence, is_background, language, text, words, speaker_id, speaker_source
                     )
-                    VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
+                    VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
                     """,
                     (
                         job.owner_id,
@@ -474,6 +500,8 @@ class MediaQueue:
                         u["language"],
                         u["text"],
                         Jsonb(u["words"]),
+                        speaker_id,
+                        "manual" if decision else "diarization",
                     ),
                 )
             invalidate_captions(conn, job.owner_id, [str(job.asset_id)])

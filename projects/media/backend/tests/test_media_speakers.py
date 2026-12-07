@@ -168,7 +168,10 @@ def test_list_speakers_ordered_by_name_and_owner_scoped(setup):
     assert response.status_code == 200, response.text
     speakers = response.json()["speakers"]
     assert [s["name"] for s in speakers] == ["Alex", "Mom"]
-    assert set(speakers[0]) == {"id", "name", "is_recurring", "created_at"}
+    assert set(speakers[0]) == {
+        "id", "name", "is_recurring", "created_at", "updated_at", "aliases",
+        "relationship", "notes", "preferred_languages", "asset_count", "utterance_count",
+    }
     assert speakers[0]["is_recurring"] is False
     assert speakers[1]["is_recurring"] is True
 

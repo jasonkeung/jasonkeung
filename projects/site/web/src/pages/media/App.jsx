@@ -1,5 +1,5 @@
-import { useEffect, useState } from 'react';
-import { Clapperboard, Images, Library, Settings2 } from 'lucide-react';
+import { lazy, Suspense, useEffect, useState } from 'react';
+import { Clapperboard, Images, Library, Settings2, Users } from 'lucide-react';
 import { Toaster, toast } from '@jasonkeung/design-system/toast';
 import { Card, CardContent } from '@jasonkeung/design-system/card';
 import { useSupabase } from '@/contexts/SupabaseContext';
@@ -10,6 +10,7 @@ import LibraryTimeline from './LibraryTimeline';
 import MediaSettings from './MediaSettings';
 import { Button } from '@jasonkeung/design-system/button';
 
+const PeopleView = lazy(() => import('./PeopleView'));
 const heading = 'font-(family-name:--font-display) font-semibold tracking-tight uppercase';
 
 function SignedOut({ signIn }) {
@@ -83,12 +84,15 @@ function SignedIn({ token, bridge, signOut }) {
           <Button variant="ghost" onClick={() => setView('library')} className={`${heading} gap-2 px-2 text-2xl`}>
             <Images aria-hidden="true" className="size-5 text-(--accent-primary-hover)" /> Media
           </Button>
-          <nav aria-label="Media" className="flex gap-1">
+          <nav aria-label="Media" className="flex flex-wrap gap-1">
             <Button variant={view === 'library' ? 'secondary' : 'ghost'} aria-current={view === 'library' ? 'page' : undefined} onClick={() => setView('library')}>
               <Library aria-hidden="true" /> Library
             </Button>
             <Button variant={view === 'edits' ? 'secondary' : 'ghost'} aria-current={view === 'edits' ? 'page' : undefined} onClick={() => setView('edits')}>
               <Clapperboard aria-hidden="true" /> Edits
+            </Button>
+            <Button variant={view === 'people' ? 'secondary' : 'ghost'} aria-current={view === 'people' ? 'page' : undefined} onClick={() => setView('people')}>
+              <Users aria-hidden="true" /> People
             </Button>
             <Button variant={view === 'settings' ? 'secondary' : 'ghost'} aria-current={view === 'settings' ? 'page' : undefined} onClick={() => setView('settings')}>
               <Settings2 aria-hidden="true" /> Settings
@@ -104,6 +108,10 @@ function SignedIn({ token, bridge, signOut }) {
               ? { devices: previous.devices.map((entry) => entry.id === device.id ? device : entry) } : previous)} />
         ) : view === 'edits' ? (
           <EditsView token={token} />
+        ) : view === 'people' ? (
+          <Suspense fallback={<p role="status" className="pt-8">Loading people…</p>}>
+            <PeopleView token={token} />
+          </Suspense>
         ) : <LibraryTimeline token={token} devices={access.devices} />}
       </main>
     </>

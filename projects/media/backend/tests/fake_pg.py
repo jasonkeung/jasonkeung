@@ -6,6 +6,7 @@ import json
 import re
 from collections import defaultdict
 from contextlib import contextmanager
+from itertools import count
 from math import hypot
 from uuid import uuid4
 
@@ -52,6 +53,7 @@ class FakePostgres:
     def __init__(self, created: str = "2026-05-01T12:00:00+00:00"):
         self.tables: dict[str, list[dict]] = defaultdict(list)
         self.created = created
+        self._clock = count()
 
     @contextmanager
     def connection(self):
@@ -61,9 +63,15 @@ class FakePostgres:
 
     def execute(self, query, params=()):
         sql = " ".join(_render_sql(query).split())
+        if sql.startswith(("SELECT pg_advisory_xact_lock(", "alter table public.media_speakers ")):
+            return FakeCursor([])
         if sql.startswith("WITH vector_candidates AS"):
             return FakeCursor(self._search_moments(params))
         args = [_unwrap(p) for p in (params or ())]
+        sql = sql.removesuffix(" FOR NO KEY UPDATE").removesuffix(" FOR KEY SHARE")
+
+        if sql.startswith("SELECT s.id, s.name, s.is_recurring"):
+            return FakeCursor(self._list_speakers(args[0]))
 
         if "register_media_asset(" in sql:
             return FakeCursor([self._register_media_asset(args)])
@@ -110,6 +118,23 @@ class FakePostgres:
             return FakeCursor(self._select(sql, args))
 
         raise NotImplementedError(f"Unsupported SQL in FakePostgres: {sql}")
+
+    def _list_speakers(self, owner_id):
+        counts = defaultdict(list)
+        for utterance in self.tables["media_utterances"]:
+            if utterance["owner_id"] == owner_id:
+                counts[utterance.get("speaker_id")].append(utterance["asset_id"])
+        rows = []
+        for row in self.tables["media_speakers"]:
+            if row["owner_id"] == owner_id:
+                assets = counts[row["id"]]
+                rows.append({
+                    "aliases": [], "relationship": "", "notes": "", "preferred_languages": [],
+                    "updated_at": row["created_at"],
+                    **{key: value for key, value in row.items() if key not in {"voice_embedding", "owner_id"}},
+                    "asset_count": len(set(assets)), "utterance_count": len(assets),
+                })
+        return sorted(rows, key=lambda row: (row["name"], row["id"]))
 
     def _register_media_asset(self, args: list) -> dict:
         (
@@ -208,6 +233,7 @@ class FakePostgres:
 
     def _insert(self, sql: str, args: list) -> list[dict]:
         sql, _, conflict = sql.partition(" ON CONFLICT ")
+        sql = sql.replace("clock_timestamp()", "CLOCK")
         match = re.match(
             r"INSERT INTO (\w+) \(([^)]+)\) VALUES \(([^)]+)\)(?: RETURNING (.+))?$",
             sql,
@@ -224,6 +250,8 @@ class FakePostgres:
                 arg_idx += 1
             elif token.upper() == "NULL":
                 row[col] = None
+            elif token == "CLOCK":
+                row[col] = next(self._clock)
             elif token.startswith("'") and token.endswith("'"):
                 row[col] = token[1:-1]
             else:
@@ -245,6 +273,8 @@ class FakePostgres:
                     return []
         if table_name == "media_jobs":
             row.setdefault("status", "queued")
+        elif table_name == "media_speakers":
+            row.setdefault("updated_at", self.created)
         self.tables[table_name].append(row)
         if not returning:
             return []
@@ -257,13 +287,22 @@ class FakePostgres:
         )
         assert match, f"Cannot parse UPDATE: {sql}"
         table_name, set_raw, where_raw, returning = match.groups()
-        set_cols = [part.split("=")[0].strip() for part in set_raw.split(",")]
-        set_values = args[: len(set_cols)]
-        where_args = args[len(set_cols) :]
+        where_args = args[set_raw.count("%s") :]
+        values = iter(args)
+        changes = {}
+        for assignment in set_raw.split(","):
+            col, value = (part.strip() for part in assignment.split("=", 1))
+            if value == "%s":
+                changes[col] = next(values)
+            elif value == "clock_timestamp()":
+                changes[col] = self.created
+            elif value == "NULL":
+                changes[col] = None
+            else:
+                raise NotImplementedError(f"Unsupported SET expression: {assignment}")
         matched = self._filter(self.tables[table_name], where_raw, where_args)
         for row in matched:
-            for col, val in zip(set_cols, set_values, strict=True):
-                row[col] = val
+            row.update(changes)
         if not returning:
             return []
         return [self._project(row, returning) for row in matched]
@@ -278,6 +317,12 @@ class FakePostgres:
         matched = self._filter(self.tables[table_name], where_raw, args)
         for row in matched:
             self.tables[table_name].remove(row)
+        if table_name == "media_speakers":
+            deleted = {row["id"] for row in matched}
+            for table in ("media_utterances", "media_speaker_decisions"):
+                for row in self.tables[table]:
+                    if row.get("speaker_id") in deleted:
+                        row["speaker_id"] = None
         if not returning:
             return []
         return [self._project(row, returning) for row in matched]

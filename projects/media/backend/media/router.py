@@ -2,6 +2,7 @@ import logging
 import re
 import secrets
 from base64 import b64decode
+from collections import defaultdict
 from typing import Annotated, Literal
 from uuid import UUID
 
@@ -45,7 +46,13 @@ from .captions import (
 )
 from .catalog import AssetRegistration, AssetStatus, MediaType, media_format
 from .config import configured_blob_store
-from .indexing import invalidate_captions, refresh_transcript_index
+from .indexing import (
+    invalidate_captions,
+    lock_asset_for_transcript,
+    refresh_transcript_index,
+    speaker_decision_matches,
+    speaker_decisions,
+)
 from .languages import normalize_language
 from .providers import (
     DecisionReranker,
@@ -155,12 +162,32 @@ class EditCreate(Input):
     quality: Literal["proxy", "original"] = "proxy"
 
 
-class SpeakerCreate(Input):
+class SpeakerProfile(Input):
+    aliases: list[str] = Field(default_factory=list)
+    relationship: Annotated[str, StringConstraints(strip_whitespace=True, max_length=120)] = ""
+    notes: Annotated[str, StringConstraints(strip_whitespace=True, max_length=1000)] = ""
+    preferred_languages: list[str] = Field(default_factory=list, max_length=10)
+
+    @field_validator("aliases")
+    @classmethod
+    def normalize_aliases(cls, value):
+        aliases = {}
+        for alias in value:
+            if alias := alias.strip():
+                if len(alias) > 80:
+                    raise ValueError("Aliases must be at most 80 characters")
+                aliases.setdefault(alias.casefold(), alias)
+        if len(aliases) > 20:
+            raise ValueError("At most 20 aliases are allowed")
+        return list(aliases.values())
+
+
+class SpeakerCreate(SpeakerProfile):
     name: NAME
     is_recurring: bool = True
 
 
-class SpeakerUpdate(Input):
+class SpeakerUpdate(SpeakerProfile):
     name: NAME | None = None
     is_recurring: bool | None = None
 
@@ -175,6 +202,12 @@ class SpeakerUpdate(Input):
 class UtteranceUpdate(Input):
     speaker_id: UUID | None = None
     is_background: bool | None = None
+
+
+class SpeakerClusterUpdate(Input):
+    diarization_label: Annotated[str, StringConstraints(min_length=1)]
+    speaker_id: UUID | None = None
+    override_manual: bool = False
 
 
 class Upload(Input):
@@ -969,10 +1002,14 @@ def get_asset_captions(
 def list_speakers(principal: CatalogReader, db: CatalogDB):
     rows = db.execute(
         """
-        SELECT id, name, is_recurring, created_at
-        FROM media_speakers
-        WHERE owner_id = %s
-        ORDER BY name
+        SELECT s.id, s.name, s.is_recurring, s.aliases, s.relationship, s.notes,
+               s.preferred_languages, s.created_at, s.updated_at,
+               count(DISTINCT u.asset_id) AS asset_count, count(u.id) AS utterance_count
+        FROM media_speakers s
+        LEFT JOIN media_utterances u ON u.owner_id = s.owner_id AND u.speaker_id = s.id
+        WHERE s.owner_id = %s
+        GROUP BY s.id
+        ORDER BY s.name, s.id
         """,
         (str(principal.owner_id),),
     ).fetchall()
@@ -983,11 +1020,16 @@ def list_speakers(principal: CatalogReader, db: CatalogDB):
 def create_speaker(data: SpeakerCreate, principal: AnnotationWriter, db: CatalogDB):
     row = db.execute(
         """
-        INSERT INTO media_speakers (owner_id, name, is_recurring)
-        VALUES (%s, %s, %s)
+        INSERT INTO media_speakers (
+            owner_id, name, is_recurring, aliases, relationship, notes, preferred_languages
+        )
+        VALUES (%s, %s, %s, %s, %s, %s, %s)
         RETURNING *
         """,
-        (str(principal.owner_id), data.name, data.is_recurring),
+        (
+            str(principal.owner_id), data.name, data.is_recurring,
+            data.aliases, data.relationship, data.notes, data.preferred_languages,
+        ),
     ).fetchone()
     return dict(row)
 
@@ -1010,7 +1052,9 @@ def update_speaker(
     if not changes:
         raise HTTPException(422, "At least one speaker field is required")
     assignments = SQL(", ").join(SQL("{} = %s").format(Identifier(column)) for column in changes)
-    query = SQL("UPDATE media_speakers SET {} WHERE owner_id = %s AND id = %s RETURNING *").format(assignments)
+    query = SQL(
+        "UPDATE media_speakers SET {}, updated_at = clock_timestamp() WHERE owner_id = %s AND id = %s RETURNING *"
+    ).format(assignments)
     with db.transaction():
         row = db.execute(
             query,
@@ -1021,6 +1065,8 @@ def update_speaker(
         if "name" in changes:
             asset_ids = _speaker_asset_ids(db, principal.owner_id, speaker_id)
             invalidate_captions(db, principal.owner_id, asset_ids)
+            for asset_id in asset_ids:
+                refresh_transcript_index(db, principal.owner_id, asset_id)
     return dict(row)
 
 
@@ -1035,6 +1081,130 @@ def delete_speaker(speaker_id: UUID, principal: AnnotationWriter, db: CatalogDB)
         if row is None:
             raise HTTPException(404, "Speaker not found")
         invalidate_captions(db, principal.owner_id, asset_ids)
+        for asset_id in asset_ids:
+            refresh_transcript_index(db, principal.owner_id, asset_id)
+
+
+def _voice_label(utterance):
+    return utterance.get("diarization_label") or "SPEAKER_00"
+
+
+def _preview_lines(utterances):
+    ranked = sorted(
+        (u for u in utterances if u["text"].strip()),
+        key=lambda u: not 2000 <= u["end_ms"] - u["start_ms"] <= 8000,
+    )
+    previews = []
+    seen = set()
+    for u in ranked:
+        if u["start_ms"] in seen:
+            continue
+        seen.add(u["start_ms"])
+        previews.append({
+            "utterance_id": str(u["id"]), "start_ms": u["start_ms"],
+            "end_ms": u["end_ms"], "text": u["text"],
+        })
+        if len(previews) == 2:
+            break
+    return previews
+
+
+@router.get("/assets/{asset_id}/speaker-clusters")
+def list_speaker_clusters(asset_id: UUID, principal: CatalogReader, db: CatalogDB):
+    _asset(db, principal, asset_id)
+    utterances = _attach_speakers(db, principal, _speech(_utterances(db, principal, asset_id), False))
+    groups = defaultdict(list)
+    for utterance in utterances:
+        groups[_voice_label(utterance)].append(utterance)
+    clusters = []
+    for number, (label, lines) in enumerate(groups.items(), 1):
+        assigned = {str(u["speaker_id"]): u["speaker"] for u in lines if u.get("speaker_id")}
+        speaker_id, name = next(iter(assigned.items())) if len(assigned) == 1 else (None, None)
+        sources = {u.get("speaker_source") for u in lines}
+        clusters.append({
+            "diarization_label": label,
+            "display_label": f"Voice {number}",
+            "utterance_count": len(lines),
+            "total_duration_ms": sum(u["end_ms"] - u["start_ms"] for u in lines),
+            "speaker_id": speaker_id,
+            "speaker_name": name,
+            "speaker_source": next((source for source in ("manual", "voice", "context") if source in sources), "diarization"),
+            "mixed": len(assigned) > 1,
+            "previews": _preview_lines(lines),
+        })
+    return {"clusters": clusters}
+
+
+def _checked_speaker_id(db, owner_id, speaker_id):
+    if speaker_id is None:
+        return None
+    row = db.execute(
+        "SELECT id FROM media_speakers WHERE owner_id = %s AND id = %s FOR KEY SHARE",
+        (owner_id, str(speaker_id)),
+    ).fetchone()
+    if row is None:
+        raise HTTPException(404, "Speaker not found")
+    return str(speaker_id)
+
+
+def _record_speaker_decision(db, owner_id, asset_id, utterance, speaker_id, scope):
+    db.execute(
+        """
+        INSERT INTO media_speaker_decisions (
+            owner_id, asset_id, start_ms, end_ms, diarization_label, speaker_id, action, scope, created_at
+        )
+        VALUES (%s, %s, %s, %s, %s, %s, %s, %s, clock_timestamp())
+        """,
+        (
+            owner_id, str(asset_id), utterance["start_ms"], utterance["end_ms"],
+            utterance.get("diarization_label"), speaker_id,
+            "assign" if speaker_id else "clear", scope,
+        ),
+    )
+
+
+@router.patch("/assets/{asset_id}/speaker-clusters")
+def update_speaker_cluster(
+    asset_id: UUID, data: SpeakerClusterUpdate, principal: AnnotationWriter, db: CatalogDB
+):
+    owner_id = str(principal.owner_id)
+    with db.transaction():
+        if lock_asset_for_transcript(db, owner_id, asset_id) is None:
+            raise HTTPException(404, "Media asset not found")
+        speaker_id = _checked_speaker_id(db, owner_id, data.speaker_id)
+        lines = [
+            u for u in _speech(_utterances(db, principal, asset_id), False)
+            if _voice_label(u) == data.diarization_label
+        ]
+        if not lines:
+            raise HTTPException(404, "Voice not found")
+        line_decisions = [d for d in speaker_decisions(db, owner_id, asset_id) if d["scope"] == "line"]
+        eligible = []
+        for u in lines:
+            protected = any(speaker_decision_matches(u, d) for d in line_decisions)
+            if protected and not data.override_manual:
+                continue
+            eligible.append(u)
+            _record_speaker_decision(db, owner_id, asset_id, u, speaker_id, "cluster")
+            if protected:
+                _record_speaker_decision(db, owner_id, asset_id, u, speaker_id, "line")
+        if eligible:
+            db.execute(
+                """
+                UPDATE media_utterances SET speaker_id = %s, speaker_source = %s, speaker_confidence = NULL
+                WHERE owner_id = %s AND asset_id = %s AND id = ANY(%s::uuid[])
+                """,
+                (
+                    speaker_id, "manual" if speaker_id else "diarization",
+                    owner_id, str(asset_id), [str(u["id"]) for u in eligible],
+                ),
+            )
+        invalidate_captions(db, owner_id, [str(asset_id)])
+        refresh_transcript_index(db, owner_id, asset_id)
+    return {
+        "updated_count": len(eligible), "protected_count": len(lines) - len(eligible),
+        "diarization_label": data.diarization_label, "speaker_id": speaker_id,
+    }
 
 
 @router.patch("/utterances/{utterance_id}")
@@ -1044,28 +1214,36 @@ def update_utterance(
     changes = data.model_dump(exclude_unset=True)
     if not changes:
         raise HTTPException(422, "At least one utterance field is required")
-    speaker_id = changes.get("speaker_id")
-    if speaker_id is not None:
-        speaker = db.execute(
-            "SELECT id FROM media_speakers WHERE owner_id = %s AND id = %s LIMIT 1",
-            (str(principal.owner_id), str(speaker_id)),
-        ).fetchone()
-        if speaker is None:
-            raise HTTPException(404, "Speaker not found")
-        changes["speaker_id"] = str(speaker_id)
-    assignments = SQL(", ").join(SQL("{} = %s").format(Identifier(column)) for column in changes)
-    query = SQL("UPDATE media_utterances SET {} WHERE owner_id = %s AND id = %s RETURNING *").format(assignments)
+    owner_id = str(principal.owner_id)
+    speaker_changed = "speaker_id" in changes
     with db.transaction():
+        existing = db.execute(
+            "SELECT asset_id FROM media_utterances WHERE owner_id = %s AND id = %s",
+            (owner_id, str(utterance_id)),
+        ).fetchone()
+        if existing is None or lock_asset_for_transcript(db, owner_id, existing["asset_id"]) is None:
+            raise HTTPException(404, "Utterance not found")
+        if speaker_changed:
+            speaker_id = _checked_speaker_id(db, owner_id, changes["speaker_id"])
+            changes.update(
+                speaker_id=speaker_id,
+                speaker_source="manual" if speaker_id else "diarization",
+                speaker_confidence=None,
+            )
+        assignments = SQL(", ").join(SQL("{} = %s").format(Identifier(column)) for column in changes)
+        query = SQL("UPDATE media_utterances SET {} WHERE owner_id = %s AND id = %s RETURNING *").format(assignments)
         row = db.execute(
             query,
-            (*changes.values(), str(principal.owner_id), str(utterance_id)),
+            (*changes.values(), owner_id, str(utterance_id)),
         ).fetchone()
         if row is None:
             raise HTTPException(404, "Utterance not found")
         utterance = dict(row)
         asset_id = str(utterance["asset_id"])
-        invalidate_captions(db, principal.owner_id, [asset_id])
-        refresh_transcript_index(db, principal.owner_id, asset_id)
+        if speaker_changed:
+            _record_speaker_decision(db, owner_id, asset_id, utterance, speaker_id, "line")
+        invalidate_captions(db, owner_id, [asset_id])
+        refresh_transcript_index(db, owner_id, asset_id)
     return utterance
 
 

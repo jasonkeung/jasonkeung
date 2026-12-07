@@ -11,7 +11,8 @@ COPY worker/requirements.txt ./requirements.txt
 RUN pip install --no-cache-dir -r requirements.txt
 COPY worker/runner.py worker/queue.py worker/backfill_audio.py ./worker/
 COPY worker/jobs/*.py ./worker/jobs/
-COPY backend/media/__init__.py backend/media/config.py backend/media/storage.py backend/media/indexing.py backend/media/languages.py backend/media/captions.py backend/media/providers.py ./backend/media/
+COPY backend/media/__init__.py backend/media/config.py backend/media/storage.py backend/media/indexing.py backend/media/languages.py backend/media/captions.py backend/media/providers.py backend/media/schema.py ./backend/media/
+COPY backend/migrations/0083_media_people_and_speaker_decisions.sql ./backend/migrations/
 
 ENV PYTHONUNBUFFERED=1 PYTHONDONTWRITEBYTECODE=1 \
     MEDIA_WORKER_SCRATCH=/tmp/media-worker OMP_NUM_THREADS=2 OPENBLAS_NUM_THREADS=1

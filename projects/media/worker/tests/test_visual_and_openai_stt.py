@@ -5,6 +5,8 @@ from unittest import TestCase
 from unittest.mock import patch
 from uuid import UUID
 
+import httpx
+
 from backend.media.storage import Blob, keyframe_key
 from worker.jobs.keyframes import (
     OpenAIVisionDescriber,
@@ -97,6 +99,10 @@ class FakeQueue:
         if refresh_index:
             self.enqueue_asset_job(job, "index_transcript", requeue=True)
 
+    def owner_speaker_hints(self, owner_id):
+        assert owner_id == OWNER
+        return ["Jason", "Mom", "媽咪", *(str(i) * 80 for i in range(10))]
+
     def replace_moments(self, job, source_kind, moments):
         self.moments[(job.asset_id, source_kind)] = moments
 
@@ -105,6 +111,8 @@ class FakeQueue:
 
 
 class FakeResponse:
+    status_code = 200
+
     def __init__(self, payload):
         self._payload = payload
 
@@ -142,6 +150,53 @@ OPENAI_RESPONSE = {
 
 
 class OpenAITranscriberTest(TestCase):
+    def test_numeric_zero_is_a_speaker_even_with_a_fallback_label(self):
+        utterances = OpenAITranscriber._parse({
+            "segments": [{"start": 0, "end": 1, "text": "Hi"}],
+            "words": [{"start": 0, "end": 0.2, "word": "Hi", "speaker": 0, "speaker_label": "fallback"}],
+        })
+        self.assertEqual(utterances[0]["diarization_label"], "SPEAKER_00")
+
+    def test_splits_supported_word_turns_and_joins_cjk(self):
+        utterances = OpenAITranscriber._parse({
+            "language": "yue",
+            "segments": [{"start": 0, "end": 4, "text": "大家好呀，媽媽", "speaker": 0}],
+            "words": [
+                {"start": 0, "end": 0.3, "word": "大家", "speaker": 0},
+                {"start": 0.3, "end": 0.6, "word": "好", "speaker": 0},
+                {"start": 0.6, "end": 0.7, "word": "呀", "speaker": 9},
+                {"start": 1.0, "end": 1.1, "word": "，", "speaker": 0},
+                {"start": 1.5, "end": 2.2, "word": "媽媽", "speaker_label": 1},
+            ],
+        })
+        self.assertEqual(
+            [(u["diarization_label"], u["text"], u["start_ms"], u["end_ms"]) for u in utterances],
+            [("SPEAKER_00", "大家好呀，", 0, 1100), ("SPEAKER_01", "媽媽", 1500, 2200)],
+        )
+        self.assertEqual([len(u["words"]) for u in utterances], [4, 1])
+
+    def test_prompt_retries_once_without_hints_on_400_or_422(self):
+        store = FakeBlobStore()
+        audio_key = f"derivatives/{ASSET_ID_1}/audio.m4a"
+        store.add(audio_key, b"fake-audio", "audio/mp4")
+        for status in (400, 422):
+            with self.subTest(status=status):
+                requests = []
+
+                def respond(request):
+                    requests.append(request)
+                    return httpx.Response(status if len(requests) == 1 else 200, json=OPENAI_RESPONSE)
+
+                with httpx.Client(transport=httpx.MockTransport(respond)) as client:
+                    transcriber = OpenAITranscriber("test-key", client=client)
+                    result = transcriber.transcribe(store, audio_key, prompt="Names: Jason, Mom, 媽咪")
+                self.assertEqual(len(result), 2)
+                self.assertEqual(len(requests), 2)
+                self.assertIn(b'name="prompt"', requests[0].content)
+                self.assertIn("Names: Jason, Mom, 媽咪".encode(), requests[0].content)
+                self.assertNotIn(b'name="prompt"', requests[1].content)
+                self.assertIn(b"fake-audio", requests[1].content)
+
     def test_parse_verbose_json_segments_and_word_alignment(self):
         utterances = OpenAITranscriber._parse(OPENAI_RESPONSE)
         self.assertEqual(len(utterances), 2)
@@ -428,6 +483,9 @@ class OpenAITranscriberTest(TestCase):
             )
 
         self.assertEqual(len(queue.utterances[ASSET_ID_1]), 2)
+        prompt = client.calls[0][1]["data"]["prompt"]
+        self.assertTrue(prompt.startswith("Names: Jason, Mom, 媽咪"))
+        self.assertLessEqual(len(prompt), 400)
         self.assertEqual(queue.enqueued, [("index_transcript", True), ("generate_captions", True)])
         self.assertFalse(queue.moments)
 

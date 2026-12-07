@@ -1320,3 +1320,107 @@ def test_dedupe_adjacent_moments_collapses_overlapping_same_source_only():
     ]
     deduped = _dedupe_adjacent_moments(rows)
     assert [row["id"] for row in deduped] == ["1", "3", "4", "5"]
+
+
+def test_people_profiles_crud_and_usage_counts(setup):
+    client, _, tables, *_ = setup
+    profile = {
+        "name": "  Ada  ", "aliases": [" A ", "", "a", " 媽咪 "],
+        "relationship": " Family ", "notes": " Introduced the video ",
+        "preferred_languages": ["en", "zh-Hant"],
+    }
+    response = client.post("speakers", headers=bearer(), json=profile)
+    assert response.status_code == 201
+    person = response.json()
+    speaker_id = person["id"]
+    assert person["name"] == "Ada"
+    assert person["aliases"] == ["A", "媽咪"]
+    assert (person["relationship"], person["notes"]) == ("Family", "Introduced the video")
+    assert person["preferred_languages"] == ["en", "zh-Hant"]
+    assert person["updated_at"]
+
+    for row in (tables["media_utterances"][i] for i in (0, 1, 3)):
+        row["speaker_id"] = speaker_id
+    people = client.get("speakers", headers=bearer()).json()["speakers"]
+    assert len(people) == 1
+    assert (people[0]["asset_count"], people[0]["utterance_count"]) == (2, 3)
+
+    path = f"speakers/{speaker_id}"
+    updated = client.patch(path, headers=bearer(), json={"aliases": [], "notes": " New notes "}).json()
+    assert updated["aliases"] == []
+    assert updated["notes"] == "New notes"
+    assert updated["relationship"] == "Family"
+    for field in (
+        {"aliases": ["x" * 81]}, {"aliases": [str(i) for i in range(21)]}, {"notes": "x" * 1001},
+        {"relationship": "x" * 121}, {"preferred_languages": ["en"] * 11},
+    ):
+        assert client.patch(path, headers=bearer(), json=field).status_code == 422
+
+    assert client.delete(path, headers=bearer()).status_code == 204
+    assert client.get("speakers", headers=bearer()).json() == {"speakers": []}
+    assert all(row.get("speaker_id") is None for row in tables["media_utterances"])
+
+
+def test_clip_clusters_protect_line_assignments_and_invalidate_captions(setup):
+    client, _, tables, *_ = setup
+    first, second, background = tables["media_utterances"][:3]
+    second["diarization_label"] = "SPEAKER_00"
+    preview = {**utterance(ASSET_A, 7000, 11000, "Representative preview"), "diarization_label": "SPEAKER_00"}
+    other_voice = {**utterance(ASSET_A, 12000, 12700, "Another voice"), "diarization_label": "SPEAKER_02"}
+    tables["media_utterances"].extend([preview, other_voice])
+    path = f"assets/{ASSET_A}/speaker-clusters"
+
+    clusters = client.get(path, headers=bearer()).json()["clusters"]
+    assert [cluster["display_label"] for cluster in clusters] == ["Voice 1", "Voice 2"]
+    assert [
+        (cluster["diarization_label"], cluster["utterance_count"], cluster["total_duration_ms"])
+        for cluster in clusters
+    ] == [("SPEAKER_00", 3, 7500), ("SPEAKER_02", 1, 700)]
+    assert clusters[0]["speaker_source"] == "diarization"
+    assert [p["utterance_id"] for p in clusters[0]["previews"]] == [first["id"], preview["id"]]
+
+    mom, dad = [
+        client.post("speakers", headers=bearer(), json={"name": name}).json()["id"]
+        for name in ("Mom", "Dad")
+    ]
+    foreign_id = str(uuid4())
+    tables["media_speakers"].append({"id": foreign_id, "owner_id": OTHER, "name": "Foreign"})
+    body = {"diarization_label": "SPEAKER_00", "speaker_id": dad}
+    assert client.patch(path, headers=bearer(), json={**body, "speaker_id": foreign_id}).status_code == 404
+    assert client.patch(path, headers=bearer(), json={**body, "diarization_label": "missing"}).status_code == 404
+    assert client.get(f"assets/{FOREIGN}/speaker-clusters", headers=bearer()).status_code == 404
+
+    line_path = f"utterances/{first['id']}"
+    assert client.patch(line_path, headers=bearer(), json={"speaker_id": mom}).json()["speaker_source"] == "manual"
+    edit_id = str(uuid4())
+    tables["media_edits"].append({"id": edit_id, "owner_id": OWNER, "instructions": {"clips": [{"asset_id": ASSET_A}]}})
+    tables["media_caption_tracks"].extend([
+        {"owner_id": OWNER, "asset_id": ASSET_A},
+        {"owner_id": OWNER, "edit_id": edit_id},
+        {"owner_id": OWNER, "asset_id": ASSET_B},
+    ])
+    result = client.patch(path, headers=bearer(), json=body)
+    assert result.json() == {"updated_count": 2, "protected_count": 1, **body}
+    assert tables["media_caption_tracks"] == [{"owner_id": OWNER, "asset_id": ASSET_B}]
+    assert any(job["job_type"] == "index_transcript" for job in tables["media_jobs"])
+    assert [u.get("speaker_id") for u in (first, second, preview, background)] == [mom, dad, dad, None]
+    cluster = client.get(path, headers=bearer()).json()["clusters"][0]
+    assert cluster["mixed"] is True
+    assert cluster["speaker_id"] is cluster["speaker_name"] is None
+    assert cluster["speaker_source"] == "manual"
+
+    cleared = client.patch(line_path, headers=bearer(), json={"speaker_id": None}).json()
+    assert cleared["speaker_id"] is None
+    assert cleared["speaker_source"] == "diarization"
+    assert client.patch(path, headers=bearer(), json=body).json()["protected_count"] == 1
+    assert first["speaker_id"] is None
+    replaced = client.patch(path, headers=bearer(), json={**body, "override_manual": True}).json()
+    assert replaced["updated_count"] == 3
+    assert replaced["protected_count"] == 0
+    cluster = client.get(path, headers=bearer()).json()["clusters"][0]
+    assert (cluster["speaker_name"], cluster["mixed"]) == ("Dad", False)
+    first_line_decisions = [
+        (d["action"], d["speaker_id"]) for d in tables["media_speaker_decisions"]
+        if d["scope"] == "line" and d["start_ms"] == first["start_ms"]
+    ]
+    assert first_line_decisions == [("assign", mom), ("clear", None), ("assign", dad)]

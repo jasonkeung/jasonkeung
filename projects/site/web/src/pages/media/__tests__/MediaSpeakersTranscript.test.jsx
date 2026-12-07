@@ -31,9 +31,20 @@ const speakers = [
   { id: 'sp-mom', name: 'Mom', is_recurring: true, created_at: '2026-11-22T12:00:00Z' },
 ];
 const utterances = [
-  { id: 'u1', start_ms: 0, end_ms: 2000, text: 'first words', speaker_id: null, is_background: false, speaker: 'SPEAKER_00' },
-  { id: 'u2', start_ms: 5000, end_ms: 7000, text: 'second sentence', speaker_id: null, is_background: false, speaker: 'SPEAKER_01' },
+  { id: 'u1', start_ms: 0, end_ms: 2000, text: 'first words', diarization_label: 'SPEAKER_00', speaker_id: null, is_background: false, speaker: 'SPEAKER_00' },
+  { id: 'u2', start_ms: 5000, end_ms: 7000, text: 'second sentence', diarization_label: 'SPEAKER_00', speaker_id: null, is_background: false, speaker: 'SPEAKER_00' },
 ];
+
+function voiceCluster(lines = utterances) {
+  const ids = [...new Set(lines.map((line) => line.speaker_id).filter(Boolean))];
+  return {
+    diarization_label: 'SPEAKER_00', display_label: 'Voice 1', utterance_count: lines.length,
+    speaker_id: ids.length === 1 ? ids[0] : null, mixed: ids.length > 1,
+    previews: lines.slice(0, 2).map((line) => ({
+      ...line, utterance_id: line.id, text: `${line.text} (preview)`,
+    })),
+  };
+}
 
 const fetchMock = vi.fn();
 const observers = [];
@@ -70,6 +81,7 @@ function endpoints(handle = () => undefined) {
     if (route === '/assets/clip/url') return reply({ url: `${storage}/original.mp4` });
     if (route === '/assets/clip/captions') return reply({ asset_id: 'clip', language: request.searchParams.get('language'), format: 'vtt', content: 'WEBVTT\n\n00:00:00.000 --> 00:00:02.000\nhello' });
     if (route === '/assets/clip/transcript') return reply({ asset_id: 'clip', utterances });
+    if (route === '/assets/clip/speaker-clusters') return reply({ clusters: [voiceCluster()] });
     if (route === '/speakers') return reply({ speakers });
     if (route === '/tokens') return reply({ tokens: [] });
     throw new Error(`Unexpected request: ${route}`);
@@ -156,25 +168,97 @@ describe('Media transcript & speakers', () => {
     expect(player.querySelector('track')).toHaveAttribute('label', 'Vietnamese');
   });
 
-  it('creates and assigns a new speaker to an utterance', async () => {
+  it('labels a voice, previews its clips, and refreshes the transcript', async () => {
     const user = userEvent.setup();
-    const created = { id: 'sp-dad', name: 'Dad', is_recurring: true, created_at: '2026-11-22T12:00:00Z' };
-    endpoints((route, query, options) => {
-      if (route === '/speakers' && options.method === 'POST') return reply(created, 201);
-      if (route === '/utterances/u1' && options.method === 'PATCH') {
-        const body = JSON.parse(options.body);
-        return reply({ ...utterances[0], ...body });
+    const play = vi.spyOn(HTMLMediaElement.prototype, 'play').mockResolvedValue(undefined);
+    const pause = vi.spyOn(HTMLMediaElement.prototype, 'pause').mockImplementation(() => {});
+    let lines = [{ ...utterances[0], speaker_id: 'sp-mom', speaker: 'Mom' }, utterances[1]];
+    endpoints((route, _query, options) => {
+      if (route === '/assets/clip/transcript') return reply({ utterances: lines });
+      if (route === '/assets/clip/speaker-clusters') {
+        if (options.method === 'PATCH') {
+          const body = JSON.parse(options.body);
+          lines = lines.map((line) => ({ ...line, speaker_id: body.speaker_id, speaker: 'Mom' }));
+          return reply({ updated_count: 2, protected_count: 0 });
+        }
+        return reply({ clusters: [voiceCluster(lines)] });
       }
     });
     await start();
     await user.click(screen.getByRole('button', { name: /Coast.mp4/ }));
-    const dialog = await screen.findByRole('dialog', { name: 'Coast.mp4' });
-    await user.click(within(dialog).getByText('Transcript'));
-    await within(dialog).findByText('first words');
+    const dialog = within(await screen.findByRole('dialog', { name: 'Coast.mp4' }));
+    const player = dialog.getByLabelText('Coast.mp4');
+    await user.click(dialog.getByText('Transcript'));
+    expect(await dialog.findByRole('heading', { name: 'Voices in this video' })).toBeVisible();
+    expect(dialog.getByText('Voice 1 · 2 lines')).toBeVisible();
+    expect(dialog.queryByRole('combobox', { name: 'Person speaking at 0:00' })).toBeNull();
 
-    await user.click(within(dialog).getAllByRole('button', { name: '+ New speaker' })[0]);
-    await user.type(within(dialog).getByLabelText('New speaker name'), 'Dad');
-    await user.click(within(dialog).getByRole('button', { name: 'Add' }));
+    vi.useFakeTimers();
+    try {
+      fireEvent.click(dialog.getByRole('button', { name: 'Play Voice 1 preview' }));
+      act(() => vi.advanceTimersByTime(2299));
+      expect(pause).not.toHaveBeenCalled();
+      act(() => vi.advanceTimersByTime(1));
+      expect(pause).toHaveBeenCalledTimes(1);
+    } finally {
+      vi.useRealTimers();
+    }
+
+    await user.click(dialog.getByRole('button', { name: 'Play Voice 1 preview' }));
+    expect(player.currentTime).toBe(0);
+    expect(play).toHaveBeenCalledTimes(2);
+    await user.click(dialog.getByRole('button', { name: 'Next clip for Voice 1' }));
+    expect(player.currentTime).toBe(5);
+    expect(play).toHaveBeenCalledTimes(3);
+    expect(pause).toHaveBeenCalledTimes(2);
+    expect(dialog.getByText('“second sentence (preview)”')).toBeVisible();
+
+    const person = dialog.getByRole('combobox', { name: 'Person for Voice 1' });
+    expect(person).toHaveTextContent('Some lines unassigned');
+    await user.click(person);
+    await user.click(await screen.findByRole('option', { name: 'Mom' }));
+    await waitFor(() => expect(dialog.getAllByText('Mom')).toHaveLength(3));
+    expect(fetchMock).toHaveBeenCalledWith(
+      expect.stringMatching(/\/api\/media\/assets\/clip\/speaker-clusters$/),
+      expect.objectContaining({ method: 'PATCH', body: JSON.stringify({ diarization_label: 'SPEAKER_00', speaker_id: 'sp-mom' }) }),
+    );
+
+    await user.click(dialog.getByText('Transcript'));
+    await waitFor(() => expect(dialog.queryByRole('heading', { name: 'Voices in this video' })).toBeNull());
+    expect(pause).toHaveBeenCalledTimes(3);
+  });
+
+  it('tucks away the line editor and can add a new person from it', async () => {
+    const user = userEvent.setup();
+    const created = { id: 'sp-dad', name: 'Dad' };
+    let people = speakers;
+    let lines = utterances;
+    endpoints((route, _query, options) => {
+      if (route === '/speakers' && options.method === 'POST') {
+        people = [...people, created];
+        return reply(created, 201);
+      }
+      if (route === '/speakers') return reply({ speakers: people });
+      if (route === '/assets/clip/transcript') return reply({ utterances: lines });
+      if (route === '/assets/clip/speaker-clusters') return reply({ clusters: [voiceCluster(lines)] });
+      if (route === '/utterances/u1' && options.method === 'PATCH') {
+        lines = [{ ...lines[0], ...JSON.parse(options.body), speaker: 'Dad' }, lines[1]];
+        return reply(lines[0]);
+      }
+    });
+    await start();
+    await user.click(screen.getByRole('button', { name: /Coast.mp4/ }));
+    const dialog = within(await screen.findByRole('dialog', { name: 'Coast.mp4' }));
+    await user.click(dialog.getByText('Transcript'));
+    await dialog.findByText('first words');
+
+    const edit = dialog.getByRole('button', { name: 'Edit speaker at 0:00' });
+    expect(edit).toHaveAttribute('aria-expanded', 'false');
+    await user.click(edit);
+    await user.click(dialog.getByRole('combobox', { name: 'Person speaking at 0:00' }));
+    await user.click(await screen.findByRole('option', { name: '+ New person' }));
+    await user.type(dialog.getByLabelText('New person name'), 'Dad');
+    await user.click(dialog.getByRole('button', { name: 'Add and assign' }));
 
     await waitFor(() => expect(fetchMock).toHaveBeenCalledWith(
       expect.stringMatching(/\/api\/media\/speakers$/),
@@ -184,15 +268,19 @@ describe('Media transcript & speakers', () => {
       expect.stringMatching(/\/api\/media\/utterances\/u1$/),
       expect.objectContaining({ method: 'PATCH', body: JSON.stringify({ speaker_id: 'sp-dad' }) }),
     ));
-    expect(within(dialog).getAllByRole('combobox', { name: 'Speaker' })[0]).toHaveValue('sp-dad');
+    expect(dialog.getByRole('combobox', { name: 'Person speaking at 0:00' })).toHaveTextContent('Dad');
+    await user.click(edit);
+    expect(dialog.queryByRole('combobox', { name: 'Person speaking at 0:00' })).toBeNull();
   });
 
   it('toggles an utterance between background and main voice', async () => {
     const user = userEvent.setup();
-    endpoints((route, query, options) => {
+    let lines = utterances;
+    endpoints((route, _query, options) => {
+      if (route === '/assets/clip/transcript') return reply({ utterances: lines });
       if (route === '/utterances/u1' && options.method === 'PATCH') {
-        const body = JSON.parse(options.body);
-        return reply({ ...utterances[0], ...body });
+        lines = [{ ...lines[0], ...JSON.parse(options.body) }, lines[1]];
+        return reply(lines[0]);
       }
     });
     await start();
@@ -207,5 +295,59 @@ describe('Media transcript & speakers', () => {
       expect.objectContaining({ method: 'PATCH', body: JSON.stringify({ is_background: true }) }),
     ));
     expect(await within(dialog).findByRole('button', { name: 'Background' })).toBeVisible();
+  });
+
+  it('opens People and creates, edits, and deletes a profile', async () => {
+    const user = userEvent.setup();
+    let created;
+    endpoints((route, _query, options) => {
+      if (route === '/speakers' && options.method === 'POST') {
+        created = { id: 'ada', asset_count: 2, ...JSON.parse(options.body) };
+        return reply(created, 201);
+      }
+      if (route === '/speakers/ada' && options.method === 'PATCH') {
+        return reply({ ...created, ...JSON.parse(options.body) });
+      }
+      if (route === '/speakers/ada' && options.method === 'DELETE') return reply(null, 204);
+    });
+    await start();
+    await user.click(screen.getByRole('button', { name: 'People' }));
+    expect(await screen.findByRole('heading', { name: 'People' })).toBeVisible();
+    const add = within(await screen.findByRole('form', { name: 'Add a person' }));
+    expect(add.getByRole('button', { name: 'Add person' })).toBeDisabled();
+    const fields = { Name: 'Ada', Aliases: 'A, Dee', Relationship: 'Friend', Notes: 'Usually behind the camera' };
+    const { createAgent } = await import('@jasonkeung/design-system/agent');
+    const agent = createAgent();
+    const labels = agent.snapshot().filter((entry) => !entry.offPage).map((entry) => entry.label);
+    expect(labels).toEqual(expect.arrayContaining([...Object.keys(fields), 'Add person']));
+    const result = await waitFor(() => agent.act({
+      steps: Object.entries(fields).map(([ref, value]) => ({ ref, action: 'setValue', args: [value] })),
+    }));
+    expect(result.ok, result.error?.message).toBe(true);
+    for (const [label, value] of Object.entries(fields)) {
+      expect(add.getByLabelText(label)).toHaveValue(value);
+    }
+    await user.click(add.getByRole('button', { name: 'Add person' }));
+    expect(await screen.findByRole('heading', { name: 'Ada' })).toBeVisible();
+    expect(screen.getByText('2 clips')).toBeVisible();
+    expect(screen.getByText('Friend')).toBeVisible();
+    expect(screen.getByText('Usually behind the camera')).toBeVisible();
+    expect(within(screen.getByRole('list', { name: 'Aliases' })).getByText('Dee')).toBeVisible();
+
+    await user.click(screen.getByRole('button', { name: 'Edit Ada' }));
+    const edit = within(screen.getByRole('form', { name: 'Edit Ada' }));
+    await user.clear(edit.getByLabelText('Name'));
+    await user.type(edit.getByLabelText('Name'), 'Adeline');
+    await user.click(edit.getByRole('button', { name: 'Save changes' }));
+    expect(await screen.findByRole('heading', { name: 'Adeline' })).toBeVisible();
+
+    await user.click(screen.getByRole('button', { name: 'Delete Adeline' }));
+    let confirm = within(await screen.findByRole('alertdialog', { name: 'Delete Adeline?' }));
+    await user.click(confirm.getByRole('button', { name: 'Cancel' }));
+    expect(screen.getByRole('heading', { name: 'Adeline' })).toBeVisible();
+    await user.click(screen.getByRole('button', { name: 'Delete Adeline' }));
+    confirm = within(await screen.findByRole('alertdialog', { name: 'Delete Adeline?' }));
+    await user.click(confirm.getByRole('button', { name: 'Delete person' }));
+    await waitFor(() => expect(screen.queryByRole('heading', { name: 'Adeline' })).toBeNull());
   });
 });

@@ -66,3 +66,28 @@ def invalidate_captions(db, owner_id, asset_ids):
         """,
         (str(owner_id), asset_ids, asset_ids, asset_ids),
     )
+
+
+def lock_asset_for_transcript(db, owner_id, asset_id):
+    return db.execute(
+        "SELECT id FROM media_assets WHERE owner_id = %s AND id = %s FOR NO KEY UPDATE",
+        (str(owner_id), str(asset_id)),
+    ).fetchone()
+
+
+def speaker_decisions(db, owner_id, asset_id):
+    return db.execute(
+        """
+        SELECT * FROM media_speaker_decisions
+        WHERE owner_id = %s AND asset_id = %s
+        ORDER BY created_at, id
+        """,
+        (str(owner_id), str(asset_id)),
+    ).fetchall()
+
+
+def speaker_decision_matches(utterance, decision):
+    start, end = utterance["start_ms"], utterance["end_ms"]
+    decision_start, decision_end = decision["start_ms"], decision["end_ms"]
+    overlap = max(0, min(end, decision_end) - max(start, decision_start))
+    return overlap * 2 >= min(end - start, decision_end - decision_start)

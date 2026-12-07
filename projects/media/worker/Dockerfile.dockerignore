@@ -11,3 +11,5 @@
 !backend/media/languages.py
 !backend/media/captions.py
 !backend/media/providers.py
+!backend/media/schema.py
+!backend/migrations/0083_media_people_and_speaker_decisions.sql

@@ -16,6 +16,7 @@ from psycopg.rows import dict_row
 from psycopg_pool import ConnectionPool
 
 from backend.media.config import configured_blob_store
+from backend.media.schema import ensure_media_schema
 from backend.media.storage import BlobStore, StorageError
 
 from .backfill_audio import run_startup_backfill
@@ -157,6 +158,7 @@ def main() -> int:
         ) as pool,
         scratch() as scratch_root,
     ):
+        ensure_media_schema(pool)
         log("worker_started", concurrency=concurrency)
         if (
             os.getenv("MEDIA_OWNER_ID")
