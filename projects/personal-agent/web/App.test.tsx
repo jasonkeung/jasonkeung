@@ -284,8 +284,10 @@ it('starts a thread using keyboard autocomplete, steers in place, and opens the 
   expect(composer).toHaveValue('Compare the sources @main ');
   expect(fetcher.mock.calls).not.toContainEqual(post);
   fireEvent.keyDown(composer, { key: 'Enter' });
-  expect(await screen.findByText('Received by @main')).toBeVisible();
-  expect(screen.getByRole('button', { name: 'Stop @main' })).toBeVisible();
+  const stopButton = await screen.findByRole('button', { name: 'Stop @main' });
+  expect(stopButton).toBeVisible();
+  expect(screen.queryByLabelText('Active agents')).not.toBeInTheDocument();
+  expect(screen.queryByText('Received by @main')).not.toBeInTheDocument();
   expect(fetcher.mock.calls).toContainEqual(['/api/channels/inbox/threads', expect.objectContaining({
     method: 'POST', body: JSON.stringify({ content: 'Compare the sources @main' }),
   })]);
@@ -296,10 +298,13 @@ it('starts a thread using keyboard autocomplete, steers in place, and opens the 
   await waitFor(() => expect(fetcher.mock.calls).toContainEqual(['/api/threads/thread/messages', expect.objectContaining({
     method: 'POST', body: JSON.stringify({ content: '@main Include the appendix' }),
   })]));
-  expect(await screen.findByText('Steered @main')).toBeVisible();
+  expect(await screen.findByText('@main Include the appendix')).toBeVisible();
+  expect(screen.queryByText('Steered @main')).not.toBeInTheDocument();
+  expect(screen.getAllByRole('button', { name: 'Stop @main' })).toHaveLength(1);
 
   await act(async () => finish());
   expect(await screen.findByText('Sources compared')).toBeVisible();
+  expect(screen.queryByRole('button', { name: 'Stop @main' })).not.toBeInTheDocument();
   expect(screen.queryByText('Boat checked both sources')).not.toBeInTheDocument();
   const transcript = screen.getByRole('button', { name: 'Transcript' });
   fireEvent.click(transcript);
@@ -450,7 +455,7 @@ it('leaves room for the channel and the conversation at the smallest desktop wid
   const list = screen.getByRole('separator', { name: 'Resize thread list' });
   expect(list).toHaveAttribute('aria-valuenow', '220');
   expect(list).toHaveAttribute('aria-valuemax', '220');
-  await screen.findByText('Received by @main');
+  await screen.findByRole('button', { name: 'Stop @main' });
   fireEvent.click(screen.getByRole('button', { name: 'Back to threads' }));
   expect(sidebar).toHaveAttribute('aria-valuenow', '348');
 });

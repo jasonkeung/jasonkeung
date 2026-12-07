@@ -1,8 +1,7 @@
 import { lazy, Suspense, useCallback, useEffect, useLayoutEffect, useRef, useState, type ReactNode } from 'react';
-import { Badge } from '@jasonkeung/design-system/badge';
 import { Button } from '@jasonkeung/design-system/button';
 import { SegmentedControl, SegmentedControlItem } from '@jasonkeung/design-system/segmented-control';
-import { Activity, Check, ChevronLeft, FileText, PanelRight, Phone, RotateCcw, X } from 'lucide-react';
+import { Activity, Check, ChevronLeft, FileText, Loader2, PanelRight, Phone, RotateCcw, Square, X } from 'lucide-react';
 import {
   isActive, widgetBlockId, type Agent, type Channel, type ChannelAccess, type ChannelPrefs, type Message, type MuteLevel,
   type Run, type ThreadMessagePage, type ThreadSummary, type WidgetStateSnapshot,
@@ -70,14 +69,11 @@ function continuesMessage(previous: Message | Message[] | undefined, message: Me
     && previous.authorType === message.authorType && previous.authorName === message.authorName;
 }
 
-const dispatchLabels = {
-  received: 'Received by',
-  steered: 'Steered',
-  steering: 'Steering',
+const dispatchAlertLabels = {
   steer_failed: 'Could not steer',
   queued_inbox: 'Inbox queued',
   forbidden: 'Owner only',
-};
+} as const;
 
 function authorName(message: Message) {
   return message.actorType === 'external_agent'
@@ -86,10 +82,12 @@ function authorName(message: Message) {
 }
 
 function DispatchNotes({ message }: { message: Message }) {
-  if (!message.dispatchedAgents.length) return null;
-  return <p className="dispatch-notes">{message.dispatchedAgents.map((dispatch, index) =>
-    <span key={dispatch.agentId} data-warning={dispatch.status === 'forbidden'} title={dispatch.error}>
-      {index > 0 && ' · '}{dispatchLabels[dispatch.status]} @{dispatch.handle}
+  const alerts = message.dispatchedAgents.filter((dispatch): dispatch is typeof dispatch & { status: keyof typeof dispatchAlertLabels } =>
+    dispatch.status in dispatchAlertLabels);
+  if (!alerts.length) return null;
+  return <p className="dispatch-notes">{alerts.map((dispatch, index) =>
+    <span key={dispatch.agentId} data-warning={dispatch.status === 'forbidden' || dispatch.status === 'steer_failed'} title={dispatch.error}>
+      {index > 0 && ' · '}{dispatchAlertLabels[dispatch.status]} @{dispatch.handle}
     </span>)}</p>;
 }
 
@@ -107,9 +105,14 @@ function ActivityStrip({ events }: { events: Message[] }) {
   </li>;
 }
 
-function MessageItem({ message, continuation, onTranscript, ...widgets }: Omit<Parameters<typeof UiBlocks>[0], 'blocks'> & {
+type ActiveMessageRun = { run: Run; handle: string };
+
+function MessageItem({ message, continuation, activeRuns, stopDisabled, onStopRun, onTranscript, ...widgets }: Omit<Parameters<typeof UiBlocks>[0], 'blocks'> & {
   message: Message;
   continuation: boolean;
+  activeRuns: ActiveMessageRun[];
+  stopDisabled: boolean;
+  onStopRun: (runId: string) => void;
   onTranscript: (id: string, button: HTMLElement) => void;
 }) {
   const runId = message.authorType === 'agent' ? message.runId : undefined;
@@ -119,13 +122,22 @@ function MessageItem({ message, continuation, onTranscript, ...widgets }: Omit<P
       && !block.id && block.items.every(item => !item.id);
     return legacyToolChecklist ? [] : [{ block, id: widgetBlockId(message.id, block, index) }];
   });
+  const hasMetaActions = Boolean(runId || activeRuns.length);
   return <li className="message" data-continuation={continuation}>
     {continuation
       ? <time className="message-time-gutter" dateTime={message.createdAt}>{gutterClock.format(created)}</time>
       : <span className="avatar" data-author={message.authorType} aria-hidden="true">{message.authorName.slice(0, 1)}</span>}
     <article className="message-body">
-      {(!continuation || runId) && <div className="message-meta">
+      {(!continuation || hasMetaActions) && <div className="message-meta">
         {!continuation && <><strong>{authorName(message)}</strong><time dateTime={message.createdAt}>{clock.format(created)}</time></>}
+        {activeRuns.map(({ run, handle }) => (
+          <Button key={run.id} className="message-run-control" variant="ghost" type="button" size="icon"
+            aria-label={`Stop @${handle}`} title={`Stop @${handle}`}
+            disabled={stopDisabled || run.status === 'dispatching'} onClick={() => onStopRun(run.id)}>
+            <Loader2 className="run-spinner-icon" size={14} aria-hidden="true" />
+            <Square className="run-stop-icon" size={10} fill="currentColor" aria-hidden="true" />
+          </Button>
+        ))}
         {runId && <Button className="message-transcript" variant="ghost" type="button" size="icon"
           aria-label="Transcript" title="View run transcript"
           onClick={event => onTranscript(runId, event.currentTarget)}><FileText aria-hidden="true" /></Button>}
@@ -279,6 +291,26 @@ function ThreadDetail({ thread, agents, client, revision, refresh, goBack, mobil
   };
   const active = detail?.runs.filter(isActive) ?? [];
   const loaded = mergeMessages(detail?.root ? [detail.root] : [], detail?.messages ?? []);
+  const activeByMessage = new Map<string, ActiveMessageRun[]>();
+  const activeById = new Map(active.map(run => [run.id, run]));
+  const latestMessageForRun = new Map<string, string>();
+  for (const message of loaded) {
+    for (const run of active) {
+      if (run.triggerMessageId === message.id) latestMessageForRun.set(run.id, message.id);
+    }
+    for (const dispatch of message.dispatchedAgents) {
+      if (dispatch.runId && activeById.has(dispatch.runId)) latestMessageForRun.set(dispatch.runId, message.id);
+    }
+  }
+  for (const [runId, messageId] of latestMessageForRun) {
+    const run = activeById.get(runId);
+    if (!run) continue;
+    const agent = agents.find(item => item.id === run.targetId);
+    const handle = agent ? agentHandle(agent) : run.targetId;
+    const list = activeByMessage.get(messageId) ?? [];
+    list.push({ run, handle });
+    activeByMessage.set(messageId, list);
+  }
   const canLoadOlder = detail && !detail.end && detail.messages[0]?.id !== thread.rootMessageId;
   const groups = groupActivity(loaded);
   const BackIcon = mobile ? ChevronLeft : X;
@@ -304,15 +336,6 @@ function ThreadDetail({ thread, agents, client, revision, refresh, goBack, mobil
         {panelToggle}
       </div>
     </header>
-    {active.length > 0 && <div className="board-active" aria-label="Active agents">{active.map(run => {
-      const agent = agents.find(item => item.id === run.targetId);
-      const handle = agent ? agentHandle(agent) : run.targetId;
-      return <div key={run.id} className="board-chips">
-        <Badge variant="info">@{handle} {run.status === 'running' ? 'running' : 'connecting'}</Badge>
-        <Button type="button" variant="ghost" size="sm" aria-label={`Stop @${handle}`}
-          disabled={pending || run.status === 'dispatching'} onClick={() => void act(`/runs/${run.id}/cancel`)}>Stop</Button>
-      </div>;
-    })}</div>}
     {voiceBar}
     {error && <p className="workspace-error" role="alert">{error}</p>}
     <div className="message-scroll board-scroll" ref={scroll} onScroll={event => {
@@ -327,7 +350,10 @@ function ThreadDetail({ thread, agents, client, revision, refresh, goBack, mobil
           if (Array.isArray(group)) return <ActivityStrip key={group[0].id} events={group} />;
           const previous = groups[index - 1];
           const continuation = !(canLoadOlder && previous === detail.root) && continuesMessage(previous, group);
-          return <MessageItem key={group.id} message={group} continuation={continuation} snapshots={detail.snapshots} userId={thread.ownerId}
+          return <MessageItem key={group.id} message={group} continuation={continuation}
+            activeRuns={activeByMessage.get(group.id) ?? []} stopDisabled={pending}
+            onStopRun={runId => void act(`/runs/${runId}/cancel`)}
+            snapshots={detail.snapshots} userId={thread.ownerId}
             onInteract={interact} onExpand={expand} theme={theme} onTranscript={onTranscript} />;
         })}
       </ol>

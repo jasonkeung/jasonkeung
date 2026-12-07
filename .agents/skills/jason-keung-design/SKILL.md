@@ -17,6 +17,7 @@ Use these rules during ordinary UI work. Start from the route, its existing patt
 - Balance short multiline headings where it improves the line breaks. Use tabular figures for columns of comparable numbers. Keep units attached to their values when line breaks would be confusing.
 - Use the 4 px spacing scale, generous space on editorial pages, and tighter grouping for working interfaces. Align related content. Use borders, cards, dividers, and numbering when they convey grouping, interaction, or sequence. Leave out decorative eyebrows, filler badges, and generic card grids.
 - Write specific labels and actions in plain language. Use first person when Jason is speaking on the portfolio and direct address for product instructions. Choose Lucide for interface icons. Use the farm-inspired artwork where it supports the content.
+- Treat standard interface icons (stop, close, resolve, mute, send, call, loading spinners) as self-explanatory—omit redundant visible text labels when the icon communicates the action on its own, and provide an accessible name (`aria-label`) and tooltip (`title`) instead.
 - Name the action and its object when a generic verb would leave the result unclear. Write error messages around the next action the person can take. Use sample content that belongs to the product, and remove copy that repeats what the interface already shows.
 
 ## Components and themes
