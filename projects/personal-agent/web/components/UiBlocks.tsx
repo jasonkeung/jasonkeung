@@ -88,6 +88,9 @@ export function WidgetCard({ block, id, snapshot, userId, theme, onInteract, onE
 
   function contents() {
     switch (block.type) {
+      case 'stop_watching': return state?.stopped === true ? <p role="status">Watching stopped</p> :
+        <Button type="button" size="sm" variant="outline" disabled={pending}
+          onClick={() => void send({ action: 'stop_watching', patch: {} })}>{block.label ?? 'Stop watching'}</Button>;
       case 'status_card': return <p>{block.detail}</p>;
       case 'artifact_preview': return <pre data-language={block.language}>{block.text}</pre>;
       case 'metric_grid': return <dl className="widget-metrics">{block.items.map(({ label, value, delta }, index) =>

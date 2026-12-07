@@ -3,6 +3,8 @@ import { z } from 'zod';
 import { checklistItemId, type Data, type UiBlock, type WidgetInteractionInput } from '../shared/domain.js';
 import { HttpError } from './http-error.js';
 
+export const hasPrivateFence = (text: string) => /(?:`{3,}|~{3,})\s*pa-(?:cmd|receipt|outcome)\b/i.test(text);
+
 const key = z.string().regex(/^[\w-]{1,128}$/);
 const title = z.string().trim().min(1).max(240);
 const text = z.string().max(65536).refine(value => !value.includes('\0'));
@@ -18,8 +20,8 @@ function boundedJson(value: unknown, depth = 0): boolean {
     .every(([key, item]) => !key.includes('\0') && boundedJson(item, depth + 1));
 }
 
-export function validWidgetData(value: Data) {
-  return boundedJson(value) && Buffer.byteLength(JSON.stringify(value)) <= 64 * 1024;
+export function validWidgetData(value: Data, limit = 64 * 1024) {
+  return boundedJson(value) && Buffer.byteLength(JSON.stringify(value)) <= limit;
 }
 
 const widgetData = valueMap.refine(validWidgetData, 'Widget data must be valid JSON within 64 KiB.');
@@ -170,6 +172,7 @@ export function mergeWidget({ block, current, input, actor, time }: {
   block: UiBlock; current?: Data; input: WidgetInteractionInput; actor: string; time: string;
 }): { state: Data; summary: string; triggersMention?: string } {
   const { action, patch, summary } = input;
+  if (block.type === 'stop_watching' || action === 'stop_watching') throw new HttpError(400, 'This action requires a server-authored watch.');
   if (!validWidgetData(patch)) throw new HttpError(400, 'Widget patch must be valid JSON within 64 KiB.');
   if (block.type === 'checklist' && action === 'toggle_checklist') {
     const itemIndex = block.items.findIndex((item, index) => checklistItemId(item, index) === patch.itemId);

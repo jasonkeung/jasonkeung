@@ -2,11 +2,7 @@ import { once } from 'node:events';
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import { setTimeout } from 'node:timers/promises';
 import { agentHarnesses, isActive, machineTypes, widgetActions, type AgentUpdate, type Data, type Scope } from '../shared/domain.js';
-import {
-  brainSlugSchema, brainUpdateSchema, commitmentActionSchema, commitmentFiltersSchema, commitmentInputSchema, workerInputSchema,
-} from '../shared/domain.js';
-import type { BrainService } from './brain.js';
-import type { CommitmentService } from './commitments.js';
+import { workerInputSchema } from '../shared/domain.js';
 import type { WorkerTaskService } from './workers.js';
 import { HttpError, publicRun, type RunService } from './runs.js';
 import { muteLevels, threadStatuses, type Board } from './board.js';
@@ -146,7 +142,7 @@ function boardStream(request: IncomingMessage, response: ServerResponse, board: 
 
 export function createApi(auth: AuthProvider, workspace: Workspace, runs: RunService, board: Board, notifications: NotificationService,
   multiplayer: Multiplayer, surfaces: SurfaceService, computer: ComputerService, voice: VoiceService,
-  { brain, commitments, workers }: { brain: BrainService; commitments: CommitmentService; workers: WorkerTaskService }) {
+  workers: WorkerTaskService) {
   const inviteAttempts = new Map<string, number>();
   let windowStart = Date.now();
   return async (request: IncomingMessage, response: ServerResponse, url: URL) => {
@@ -182,26 +178,6 @@ export function createApi(auth: AuthProvider, workspace: Workspace, runs: RunSer
     const subresource = parts.length === 3 && !!id;
 
     switch (resource) {
-      case 'brain':
-        if (collection && method === 'GET') return json(response, await brain.list(scope));
-        if (item && (method === 'GET' || method === 'PUT')) {
-          const slug = parseInput(brainSlugSchema, id);
-          if (method === 'GET') return json(response, await brain.get(scope, slug));
-          return json(response, await brain.update(scope, slug, parseInput(brainUpdateSchema, await body(request, 448))));
-        }
-        break;
-      case 'commitments':
-        if (collection && method === 'GET') return json(response, await commitments.list(scope, parseInput(commitmentFiltersSchema, {
-          threadId: url.searchParams.get('threadId') ?? undefined, status: url.searchParams.get('status') ?? undefined,
-        })));
-        if (collection && method === 'POST') {
-          return json(response, await commitments.create(scope, parseInput(commitmentInputSchema, await body(request, 128))), 201);
-        }
-        if (item && method === 'GET') return json(response, await commitments.get(scope, id));
-        if (subresource && action === 'actions' && method === 'POST') {
-          return json(response, await commitments.act(scope, id, parseInput(commitmentActionSchema, await body(request))));
-        }
-        break;
       case 'workers':
         if (item && id === 'delegate' && method === 'POST') {
           return json(response, await workers.delegate(scope, parseInput(workerInputSchema, await body(request, 128))), 202);

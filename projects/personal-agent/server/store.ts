@@ -5,7 +5,7 @@ import { isDeepStrictEqual } from 'node:util';
 import pg, { type PoolClient } from 'pg';
 import { migrate } from './migrate.mjs';
 import { BoardEventBus, type BoardChange } from './board-events.js';
-import { isActive, isBackgroundRun, type BrainDoc, type Commitment, type CommitmentOccurrence, type WorkerTask, widgetBlockId, type ChannelSurface, type VoiceCall, type AgentToken, type AuthPrincipal, type ChannelAgentPolicy, type ChannelInvite, type ChannelMember, type InboxItem, type WorkspaceUser, type Notification, type PushSubscriptionRecord, type UiBlock, type WidgetStateSnapshot, type Agent, type Channel, type ChannelPrefs, type Data, type Message, type Run, type RunEvent, type Scope, type Thread, type ThreadAgentSession, type ThreadPrefs } from '../shared/domain.js';
+import { openMatchStates, type Subscription, type ProactiveEvent, type EventMatch, type RunCommand, isActive, isBackgroundRun, type BrainDoc, type Commitment, type CommitmentOccurrence, type WorkerTask, widgetBlockId, type ChannelSurface, type VoiceCall, type AgentToken, type AuthPrincipal, type ChannelAgentPolicy, type ChannelInvite, type ChannelMember, type InboxItem, type WorkspaceUser, type Notification, type PushSubscriptionRecord, type UiBlock, type WidgetStateSnapshot, type Agent, type Channel, type ChannelPrefs, type Data, type Message, type Run, type RunEvent, type Scope, type Thread, type ThreadAgentSession, type ThreadPrefs } from '../shared/domain.js';
 export type { Agent, Channel, Message, Run, RunEvent } from '../shared/domain.js';
 
 export interface State {
@@ -32,6 +32,10 @@ export interface State {
   commitmentOccurrences: CommitmentOccurrence[];
   brainDocs: BrainDoc[];
   workerTasks: WorkerTask[];
+  subscriptions: Subscription[];
+  proactiveEvents: ProactiveEvent[];
+  eventMatches: EventMatch[];
+  runCommands: RunCommand[];
 }
 
 export interface Store {
@@ -143,7 +147,7 @@ function seed(harness: Harness, sandboxIds: SandboxIds, env: NodeJS.ProcessEnv):
     ],
     messages: [], runs: [], events: [], threads: [], sessions: [], notifications: [], pushSubscriptions: [], channelPrefs: [], threadPrefs: [],
     workspaceUsers: [defaultUser(createdAt)], channelMembers: [], channelInvites: [], agentTokens: [], inbox: [], channelAgents: [], surfaces: [], voiceCalls: [],
-    commitments: [], commitmentOccurrences: [], brainDocs: [], workerTasks: [],
+    commitments: [], commitmentOccurrences: [], brainDocs: [], workerTasks: [], subscriptions: [], proactiveEvents: [], eventMatches: [], runCommands: [],
   };
 }
 
@@ -271,13 +275,14 @@ export class FileStore implements Store {
     const file = join(dir, 'state.json');
     let state: State & {
       notes?: unknown;
+      eventSchemaVersion?: number;
       channels: (Channel & { instructions?: unknown; surfaceType?: unknown; surfaceState?: unknown })[];
     };
     try {
       state = JSON.parse(await readFile(file, 'utf8'));
     } catch (error) {
       if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
-      const initial = seed(harness, sandboxIds, env);
+      const initial = { ...seed(harness, sandboxIds, env), eventSchemaVersion: 1 };
       seedDefaults(initial, harness, sandboxIds, env);
       backfillFileHandles(initial);
       seedMembership(initial);
@@ -301,6 +306,14 @@ export class FileStore implements Store {
     state.brainDocs ??= [];
     state.workerTasks ??= [];
     for (const channel of state.channels) channel.personalOnly ??= false;
+    state.subscriptions ??= [];
+    state.proactiveEvents ??= [];
+    state.eventMatches ??= [];
+    state.runCommands ??= [];
+    for (const run of state.runs) {
+      run.chainDepth ??= 0;
+      run.commandRound ??= 0;
+    }
     for (const run of state.runs) run.purpose ??= 'interactive';
     state.notifications ??= [];
     state.pushSubscriptions ??= [];
@@ -312,6 +325,31 @@ export class FileStore implements Store {
     seedMembership(state);
     backfillFileHandles(state);
     backfillFileConversations(state);
+    if (!state.eventSchemaVersion) {
+      const threadsById = new Map(state.threads.map(thread => [thread.id, thread]));
+      const channelsById = new Map(state.channels.map(channel => [channel.id, channel]));
+      for (const commitment of state.commitments) {
+        const destinationChannel = channelsById.get(threadsById.get(commitment.threadId)?.channelId ?? '');
+        state.subscriptions.push({
+          ...scopeOf(commitment), id: commitment.id, targetId: 'main-personal-agent',
+          topicPattern: `schedule:${commitment.id}:tick`, destinationThreadId: commitment.threadId,
+          audience: destinationChannel?.personalOnly ? 'owner_only' : commitment.audience,
+          emitTopics: [], legacyCommitmentId: commitment.id,
+          action: commitment.kind === 'reminder'
+            ? { kind: 'direct', title: commitment.title, message: commitment.instructions }
+            : { kind: 'wake_main', instructions: commitment.instructions },
+          scheduleKind: commitment.kind === 'reminder' ? 'once' : 'interval',
+          intervalSeconds: commitment.intervalSeconds, nextDueAt: commitment.nextDueAt,
+          maxTriggers: commitment.kind === 'reminder' ? 1 : undefined,
+          triggerCount: commitment.kind === 'reminder' && commitment.status === 'done' ? 1 : 0,
+          status: commitment.kind === 'watch' && commitment.targetId !== 'main-personal-agent' && commitment.status === 'active'
+            ? 'waiting_on_human' : commitment.status,
+          lookupFailures: commitment.lookupFailures, lastMatchedAt: commitment.lastCheckedAt, lastOutcome: commitment.lastOutcome,
+          createdAt: commitment.createdAt, updatedAt: commitment.updatedAt,
+        });
+      }
+      state.eventSchemaVersion = 1;
+    }
     const store = new FileStore(file, state);
     if (!isDeepStrictEqual(previous, state)) await store.persist(state);
     return store;
@@ -363,7 +401,7 @@ const tables = {
   sessions: { name: 'thread_agent_sessions', keys: ['id'], order: 'generation',
     columns: 'id workspace_id thread_id target_id harness generation sandbox_id conversation_id covered_through_at covered_through_msg_id state created_at retired_at' },
   runs: { name: 'runs', keys: ['id'], order: 'created_at, id',
-    columns: 'id workspace_id owner_id channel_id parent_run_id depth idempotency_key new_conversation correlation_token target_id adapter harness status input output error remote_run remote_cursor dispatch_owner dispatch_lease_expires_at created_at updated_at completed_at thread_id trigger_message_id session_id input_through_at input_through_msg_id dispatch_packet control purpose' },
+    columns: 'id workspace_id owner_id channel_id parent_run_id depth idempotency_key new_conversation correlation_token target_id adapter harness status input output error remote_run remote_cursor dispatch_owner dispatch_lease_expires_at created_at updated_at completed_at thread_id trigger_message_id session_id input_through_at input_through_msg_id dispatch_packet control purpose causation_event_id chain_depth command_round private_turn run_grant' },
   messages: { name: 'messages', keys: ['id'], order: 'created_at, id',
     columns: 'id channel_id run_id author_type author_name content ui_blocks created_at thread_id parent_message_id kind actor_type actor_id owner_user_id producing_session_id mentions dispatched_agents widget_meta call_meta' },
   events: { name: 'run_events', keys: ['id'], order: 'run_id, seq',
@@ -398,6 +436,14 @@ const tables = {
     columns: 'workspace_id owner_id slug content version audience updated_by updated_at' },
   workerTasks: { name: 'worker_tasks', keys: ['id'], order: 'created_at, id',
     columns: 'id workspace_id owner_id thread_id parent_run_id worker_run_id wake_run_id request_key recipe brief outcome created_at returned_at' },
+  subscriptions: { name: 'subscriptions', keys: ['id'], order: 'created_at, id',
+    columns: 'id workspace_id owner_id target_id group_id topic_pattern source_channel_id destination_thread_id audience action emit_topics schedule_kind next_due_at interval_seconds expires_at max_triggers trigger_count status lookup_failures last_matched_at last_outcome legacy_commitment_id created_at updated_at' },
+  proactiveEvents: { name: 'proactive_events', keys: ['id'], order: 'created_at, id',
+    columns: 'id workspace_id owner_id topic source_key source_channel_id source_thread_id source_run_id provenance payload causation_event_id chain_depth created_at matched_at' },
+  eventMatches: { name: 'event_matches', keys: ['id'], order: 'created_at, id',
+    columns: 'id subscription_id event_id state run_id message_id outcome latest_event_id coalesced_count available_at created_at settled_at self_cancelled' },
+  runCommands: { name: 'run_commands', keys: ['run_id', 'op_id'], order: 'run_id, round',
+    columns: 'run_id op_id round request receipt created_at' },
   channelAgents: { name: 'channel_agents', keys: ['channel_id', 'target_id'], order: 'channel_id, target_id',
     columns: 'channel_id target_id invoke_policy updated_by updated_at' },
 } satisfies Record<keyof State, { name: string; keys: string[]; order: string; columns: string }>;
@@ -424,6 +470,7 @@ type FindOptions<K extends Table> = {
   through?: Cursor;
   before?: Cursor;
   afterSeq?: number;
+  topicNamespace?: string;
 };
 
 type ThreadMetrics = ReturnType<typeof summarizeFileThread>;
@@ -437,6 +484,10 @@ export interface StoreReader {
   one<K extends Table>(table: K, filters: Filters<K>, options?: FindOptions<K>): Promise<Row<K> | undefined>;
 }
 
+type Claim = { now: string; limit: number };
+const isOpenMatch = (row: EventMatch) => openMatchStates.some(state => state === row.state);
+export const proactiveLock = (writer: StoreWriter) => writer.lockKey(['proactive-pipeline']);
+
 export interface StoreWriter extends StoreReader {
   save<K extends Table>(table: K, row: Row<K>): Promise<Row<K>>;
   removeChannelMember(channelId: string, userId: string): Promise<void>;
@@ -444,6 +495,11 @@ export interface StoreWriter extends StoreReader {
   removePushSubscription(id: string): Promise<void>;
   lockKey(key: string[]): Promise<void>;
   lockDueCommitments(input: { now: string; limit: number }): Promise<Commitment[]>;
+  lockDueSubscriptions(input: Claim): Promise<Subscription[]>;
+  lockExpiringSubscriptions(input: Claim): Promise<Subscription[]>;
+  lockPendingProactiveEvents(input: Claim): Promise<ProactiveEvent[]>;
+  markProactiveEventMatched(id: string, time: string): Promise<void>;
+  lockReadyEventMatches(input: Claim & { state: 'queued' | 'delivery_pending' }): Promise<EventMatch[]>;
   appendEvents(events: RunEvent[]): Promise<void>;
   messageTime(thread: Thread): Promise<string>;
   emit(change: BoardChange): void;
@@ -452,8 +508,13 @@ export interface StoreWriter extends StoreReader {
 const columnName = (field: string) => field.replace(/[A-Z]/g, letter => '_' + letter.toLowerCase());
 
 export function timestampKey(value: string) {
-  const match = /^(.*?)(?:\.(\d+))?Z$/.exec(value);
-  return match ? `${match[1]}.${(match[2] ?? '').padEnd(6, '0')}Z` : value;
+  let normalized = value;
+  if (/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?[+-]\d{2}:\d{2}$/.test(value)) {
+    const parsed = Date.parse(value);
+    if (Number.isFinite(parsed)) normalized = new Date(parsed).toISOString();
+  }
+  const match = /^(.*?)(?:\.(\d+))?Z$/.exec(normalized);
+  return match ? `${match[1]}.${(match[2] ?? '').padEnd(6, '0')}Z` : normalized;
 }
 
 function incrementTime(value: string) {
@@ -510,6 +571,7 @@ function fileAccess(state: State, changes: BoardChange[]): StoreWriter {
         return value === null ? stored == null : Array.isArray(value) ? value.includes(stored) : stored === value;
       });
       if (!matches) return false;
+      if (options?.topicNamespace && (!('topicPattern' in row) || row.topicPattern.split(':')[0] !== options.topicNamespace)) return false;
       if (options?.availableConversationIn) {
         if (!('remoteRun' in row) || !row.remoteRun || row.remoteRun.sandboxId !== options.availableConversationIn ||
             !row.remoteRun.conversationId) return false;
@@ -583,6 +645,28 @@ function fileAccess(state: State, changes: BoardChange[]): StoreWriter {
     find,
     async one(table, filters, options) { return (await find(table, filters, { ...options, limit: 1 }))[0]; },
     async lockKey() {},
+    async lockDueSubscriptions({ now: due, limit }) {
+      const open = new Set(state.commitmentOccurrences.filter(row => row.state === 'queued' || row.state === 'running')
+        .map(row => row.commitmentId));
+      return (await find('subscriptions', { status: 'active' }, { order: ['nextDueAt', 'id'] }))
+        .filter(row => row.nextDueAt && compare(row.nextDueAt, due) <= 0 &&
+          (!row.expiresAt || compare(row.expiresAt, due) > 0) &&
+          (row.maxTriggers === undefined || row.triggerCount < row.maxTriggers) &&
+          (!row.legacyCommitmentId || !open.has(row.legacyCommitmentId))).slice(0, limit);
+    },
+    async lockExpiringSubscriptions({ now: due, limit }) {
+      return (await find('subscriptions', { status: 'active' }, { order: ['expiresAt', 'id'] }))
+        .filter(row => row.expiresAt && compare(row.expiresAt, due) <= 0).slice(0, limit);
+    },
+    lockPendingProactiveEvents: ({ limit }) => find('proactiveEvents', { matchedAt: null }, { limit }),
+    async markProactiveEventMatched(id, time) {
+      const row = state.proactiveEvents.find(event => event.id === id);
+      if (row && !row.matchedAt) row.matchedAt = time;
+    },
+    async lockReadyEventMatches({ now: due, limit, state }) {
+      return (await find('eventMatches', { state }, { order: ['availableAt', 'id'] }))
+        .filter(row => compare(row.availableAt, due) <= 0).slice(0, limit);
+    },
     async lockDueCommitments({ now: due, limit }) {
       const open = new Set(state.commitmentOccurrences.filter(row => row.state === 'queued' || row.state === 'running')
         .map(row => row.commitmentId));
@@ -591,7 +675,8 @@ function fileAccess(state: State, changes: BoardChange[]): StoreWriter {
     },
     async save(table, row) {
       if ('slug' in row && 'description' in row) row = { ...row, personalOnly: row.personalOnly ?? false };
-      if ('correlationToken' in row) row = { ...row, purpose: row.purpose ?? 'interactive' };
+      if ('correlationToken' in row) row = { ...row, purpose: row.purpose ?? 'interactive', chainDepth: row.chainDepth ?? 0, commandRound: row.commandRound ?? 0 };
+      if (table === 'eventMatches' && 'coalescedCount' in row) row = { ...row, selfCancelled: row.selfCancelled ?? false };
       if ('config' in row) row = { ...row, handle: allocateHandle(row, state.targets) };
       if ('generation' in row && row.conversationId !== undefined && state.sessions.some(other =>
         other.id !== row.id && other.workspaceId === row.workspaceId && other.sandboxId === row.sandboxId &&
@@ -619,6 +704,24 @@ function fileAccess(state: State, changes: BoardChange[]): StoreWriter {
               (row.wakeRunId !== undefined && other.wakeRunId === row.wakeRunId)))) {
           throw new Error('Duplicate worker task association.');
         }
+      }
+      if (table === 'proactiveEvents' && 'sourceKey' in row &&
+          state.proactiveEvents.some(other => other.id === row.id ||
+            (other.workspaceId === row.workspaceId && other.sourceKey === row.sourceKey))) {
+        throw new Error('Duplicate proactive event.');
+      }
+      if (table === 'subscriptions' && 'legacyCommitmentId' in row && row.legacyCommitmentId &&
+          state.subscriptions.some(other => other.id !== row.id && other.legacyCommitmentId === row.legacyCommitmentId)) {
+        throw new Error('Duplicate legacy subscription.');
+      }
+      if (table === 'eventMatches' && 'subscriptionId' in row &&
+          state.eventMatches.some(other => other.id !== row.id &&
+            ((other.subscriptionId === row.subscriptionId && (other.eventId === row.eventId || (isOpenMatch(other) && isOpenMatch(row)))) ||
+              (row.runId && other.runId === row.runId) || (row.messageId && other.messageId === row.messageId)))) {
+        throw new Error('Duplicate or overlapping event match.');
+      }
+      if (table === 'runCommands' && 'opId' in row && state.runCommands.some(other => other.runId === row.runId && other.opId === row.opId)) {
+        throw new Error('Duplicate run command.');
       }
       const rows = rowsOf(state, table);
       const keys = tables[table].keys.map(fieldName);
@@ -674,7 +777,7 @@ function backfillFileThreads(state: State) {
 }
 
 function postgresAccess(client: PoolClient, changes: BoardChange[]): StoreWriter {
-  async function find<K extends Table>(table: K, filters?: Filters<K>, options?: FindOptions<K>, due?: string): Promise<Row<K>[]> {
+  async function find<K extends Table>(table: K, filters?: Filters<K>, options?: FindOptions<K>, due?: string, claim?: 'schedule' | 'expiry' | 'ready' | 'pending'): Promise<Row<K>[]> {
     const { name, order, columns } = tables[table];
     const args: unknown[] = [];
     const bind = (value: unknown) => `$${args.push(value)}`;
@@ -683,7 +786,17 @@ function postgresAccess(client: PoolClient, changes: BoardChange[]): StoreWriter
       return value === null ? `${column} IS NULL` : Array.isArray(value)
         ? `${column} = ANY(${bind(value)})` : `${column} = ${bind(value)}`;
     });
-    if (due) where.push(`status = 'active' AND next_due_at <= ${bind(due)} AND NOT EXISTS (
+    if (due && claim === 'schedule') {
+      const time = bind(due);
+      where.push(`status = 'active' AND next_due_at <= ${time}
+        AND (expires_at IS NULL OR expires_at > ${time})
+        AND (max_triggers IS NULL OR trigger_count < max_triggers) AND NOT EXISTS (
+      SELECT 1 FROM commitment_occurrences WHERE commitment_id = subscriptions.legacy_commitment_id AND state IN ('queued', 'running')
+      )`);
+    }
+    if (due && claim === 'expiry') where.push(`status = 'active' AND expires_at <= ${bind(due)}`);
+    if (due && claim === 'ready') where.push(`available_at <= ${bind(due)}`);
+    if (due && !claim) where.push(`status = 'active' AND next_due_at <= ${bind(due)} AND NOT EXISTS (
       SELECT 1 FROM commitment_occurrences WHERE commitment_id = commitments.id AND state IN ('queued', 'running')
     )`);
     if (options?.availableConversationIn) where.push(`remote_run->>'sandboxId' = ${bind(options.availableConversationIn)}
@@ -692,6 +805,7 @@ function postgresAccess(client: PoolClient, changes: BoardChange[]): StoreWriter
         WHERE session.workspace_id = runs.workspace_id AND session.sandbox_id = remote_run->>'sandboxId'
         AND session.conversation_id = remote_run->>'conversationId'
       )`);
+    if (options?.topicNamespace) where.push(`split_part(topic_pattern, ':', 1) = ${bind(options.topicNamespace)}`);
     if (options?.present) where.push(`${columnName(options.present)} IS NOT NULL`);
     if (options?.exclude) where.push(`${columnName(options.exclude.field)} IS DISTINCT FROM ${bind(options.exclude.value)}`);
     if (options?.afterSeq !== undefined) where.push(`seq > ${bind(options.afterSeq)}`);
@@ -706,7 +820,7 @@ function postgresAccess(client: PoolClient, changes: BoardChange[]): StoreWriter
         : column;
       return `${value} AS "${fieldName(column)}"`;
     });
-    const lock = due ? ' FOR UPDATE SKIP LOCKED' : options?.lock === 'keyShare' ? ' FOR KEY SHARE' :
+    const lock = due || claim ? ' FOR UPDATE SKIP LOCKED' : options?.lock === 'keyShare' ? ' FOR KEY SHARE' :
       options?.lock === 'noKeyUpdate' ? ' FOR NO KEY UPDATE' : options?.lock ? ' FOR UPDATE' : '';
     const sql = `SELECT ${fields.join(', ')} FROM ${name}
       ${where.length ? 'WHERE ' + where.join(' AND ') : ''}
@@ -725,6 +839,13 @@ function postgresAccess(client: PoolClient, changes: BoardChange[]): StoreWriter
 
   return {
     lockKey,
+    lockDueSubscriptions: ({ now, limit }) => find('subscriptions', undefined, { order: ['nextDueAt', 'id'], limit }, now, 'schedule'),
+    lockExpiringSubscriptions: ({ now, limit }) => find('subscriptions', undefined, { order: ['expiresAt', 'id'], limit }, now, 'expiry'),
+    lockPendingProactiveEvents: ({ limit }) => find('proactiveEvents', { matchedAt: null }, { limit }, undefined, 'pending'),
+    async markProactiveEventMatched(id, time) {
+      await client.query('UPDATE proactive_events SET matched_at = $2 WHERE id = $1 AND matched_at IS NULL', [id, time]);
+    },
+    lockReadyEventMatches: ({ now, limit, state }) => find('eventMatches', { state }, { order: ['availableAt', 'id'], limit }, now, 'ready'),
     lockDueCommitments: ({ now, limit }) => find('commitments', undefined, { order: ['nextDueAt', 'id'], limit }, now),
     async widgetBlock(threadId, blockId) {
       const { rows } = await client.query<{ block: UiBlock }>(`
@@ -789,12 +910,15 @@ function postgresAccess(client: PoolClient, changes: BoardChange[]): StoreWriter
       }
       const { name, keys, columns } = tables[table];
       const fields = columns.split(' ');
-      const record = Object.fromEntries(fields.map(column => [column, Reflect.get(row, fieldName(column)) ?? (column === 'personal_only' ? false : column === 'purpose' ? 'interactive' : undefined)]));
+      const defaults: Record<string, unknown> = {
+        personal_only: false, purpose: 'interactive', command_round: 0, chain_depth: 0, self_cancelled: false,
+      };
+      const record = Object.fromEntries(fields.map(column => [column, Reflect.get(row, fieldName(column)) ?? defaults[column] ?? null]));
       const names = fields.join(', ');
       const updates = fields.filter(column => !keys.includes(column)).map(column => `${column} = EXCLUDED.${column}`).join(', ');
       await client.query(
         `INSERT INTO ${name} (${names}) SELECT ${names} FROM jsonb_populate_record(NULL::${name}, $1)
-          ON CONFLICT (${keys.join(', ')}) DO UPDATE SET ${updates}`, [JSON.stringify(record)],
+          ${table === 'runCommands' || table === 'proactiveEvents' ? '' : `ON CONFLICT (${keys.join(', ')}) DO UPDATE SET ${updates}`}`, [JSON.stringify(record)],
       );
       return row;
     },
@@ -818,7 +942,7 @@ function postgresAccess(client: PoolClient, changes: BoardChange[]): StoreWriter
 }
 
 const boardChangeTypes = ['thread.updated', 'message.created', 'message.updated', 'run.updated',
-  'channel.updated', 'agent.updated', 'notification.created', 'notification.updated', 'surface.updated', 'commitment.updated', 'brain.updated'];
+  'channel.updated', 'agent.updated', 'notification.created', 'notification.updated', 'surface.updated'];
 
 function isBoardChange(value: unknown): value is BoardChange {
   return typeof value === 'object' && value !== null &&

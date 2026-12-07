@@ -1,4 +1,5 @@
-import { BrainConflict, BrainService } from './brain.js';
+import { EventHandler } from './handler.js';
+import { BrainService } from './brain.js';
 import { CommitmentService } from './commitments.js';
 import { WorkerTaskService } from './workers.js';
 import { createReadStream } from 'node:fs';
@@ -87,7 +88,8 @@ export async function createApp(options: {
   const commitments = new CommitmentService(store);
   const workers = new WorkerTaskService(store);
   const controlPlane = { brain, commitments, workers };
-  const worker = new Worker(runs, harness === 'boat' ? 1000 : 100, commitments);
+  const handler = new EventHandler(store, env);
+  const worker = new Worker(runs, harness === 'boat' ? 1000 : 100, handler);
   let notifications: NotificationService | undefined;
   try {
     notifications = new NotificationService(store, env);
@@ -104,8 +106,8 @@ export async function createApp(options: {
   const surfaces = new SurfaceService(store);
   const computer = new ComputerService(store, surfaces, adapters, harness);
   const voice = new VoiceService(store, runs, surfaces, harness, env, options.voice);
-  const api = createApi(auth, workspace, runs, board, notifications, multiplayer, surfaces, computer, voice, controlPlane);
-  const mcp = createMcp(auth, workspace, board, runs, multiplayer, surfaces, controlPlane, env.PERSONAL_AGENT_PUBLIC_ORIGIN);
+  const api = createApi(auth, workspace, runs, board, notifications, multiplayer, surfaces, computer, voice, workers);
+  const mcp = createMcp(auth, workspace, board, runs, multiplayer, surfaces, store, workers, env.PERSONAL_AGENT_PUBLIC_ORIGIN);
 
   const server = createServer(async (request, response) => {
     response.setHeader('X-Content-Type-Options', 'nosniff');
@@ -126,14 +128,13 @@ export async function createApp(options: {
         response.destroy();
         return;
       }
-      if (error instanceof BrainConflict) return json(response, { error: error.message, current: error.current }, error.statusCode);
       if (error instanceof HttpError) return json(response, { error: error.message }, error.statusCode);
       console.error(error);
       json(response, { error: 'Internal server error.' }, 500);
     }
   });
   voice.attach(server, auth);
-  return { server, store, worker, notifications, voice, ...controlPlane };
+  return { server, store, worker, handler, notifications, voice, ...controlPlane };
 }
 
 if (process.argv[1] && pathToFileURL(resolve(process.argv[1])).href === import.meta.url) {

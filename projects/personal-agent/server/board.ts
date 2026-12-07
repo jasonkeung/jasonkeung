@@ -29,10 +29,11 @@ export async function loadThread(reader: StoreReader, scope: Scope, id: string, 
   return thread;
 }
 
-export async function createThread(writer: StoreWriter, scope: Scope, channelId: string, actorId: string) {
+export async function createThread(writer: StoreWriter, scope: Scope, channelId: string, actorId: string,
+  { reserveRoot = true } = {}) {
   const timestamp = now();
   const thread: Thread = {
-    ...scopeOf(scope), channelId, id: randomUUID(), rootMessageId: randomUUID(), title: '', createdBy: actorId,
+    ...scopeOf(scope), channelId, id: randomUUID(), rootMessageId: reserveRoot ? randomUUID() : undefined, title: '', createdBy: actorId,
     createdAt: timestamp, lastActivityAt: timestamp, updatedAt: timestamp,
   };
   await writer.save('threads', thread);
@@ -43,7 +44,7 @@ export function messageFields(): Pick<Message, 'id' | 'mentions' | 'dispatchedAg
   return { id: randomUUID(), mentions: [], dispatchedAgents: [], uiBlocks: [] };
 }
 
-export async function appendMessage(writer: StoreWriter, thread: Thread, fields: Omit<Message, 'createdAt' | 'channelId' | 'threadId'>) {
+export async function appendMessage(writer: StoreWriter, thread: Thread, fields: Omit<Message, 'createdAt' | 'channelId' | 'threadId'>, notify = true) {
   const root = fields.id === thread.rootMessageId || !thread.rootMessageId;
   const timestamp = root && thread.rootMessageId ? thread.lastActivityAt : await writer.messageTime(thread);
   const message: Message = {
@@ -57,7 +58,7 @@ export async function appendMessage(writer: StoreWriter, thread: Thread, fields:
   const context = { ...scopeOf(thread), channelId: thread.channelId, threadId: thread.id };
   writer.emit({ ...context, type: 'message.created', entityId: message.id });
   writer.emit({ ...context, type: 'thread.updated', entityId: thread.id });
-  const handles = message.kind === 'widget_event' || message.kind === 'call' ? new Set<string>() : mentionHandles(message.content);
+  const handles = !notify || message.kind === 'widget_event' || message.kind === 'call' ? new Set<string>() : mentionHandles(message.content);
   const mentionedUsers: string[] = [];
   if (handles.size) {
     const users = await writer.find('workspaceUsers', { workspaceId: thread.workspaceId, handle: [...handles], revokedAt: null });
@@ -71,8 +72,20 @@ export async function appendMessage(writer: StoreWriter, thread: Thread, fields:
   if (message.actorType === 'human' && message.actorId) {
     await markParticipating(writer, thread.id, message.actorId, message.createdAt);
   }
-  await notifyMessage(writer, thread, message, root, mentionedUsers);
+  if (notify) await notifyMessage(writer, thread, message, root, mentionedUsers);
   return message;
+}
+
+export async function attributeLegacyMessages(reader: StoreReader, messages: Message[]) {
+  const historical = messages.filter(message => message.kind === 'system' && message.authorName === 'Commitments');
+  if (!historical.length) return messages;
+  const occurrences = await reader.find('commitmentOccurrences', { messageId: historical.map(message => message.id) });
+  const attributed = new Set(occurrences.map(occurrence => occurrence.messageId));
+  const main = await reader.one('targets', { id: 'main-personal-agent' });
+  return messages.map(message => attributed.has(message.id) ? {
+    ...message, kind: 'agent_reply', actorType: 'internal_agent', actorId: 'main-personal-agent',
+    authorType: 'agent', authorName: main?.name ?? 'Main',
+  } satisfies Message : message);
 }
 
 export async function markParticipating(writer: StoreWriter, threadId: string, userId: string, lastReadAt?: string) {
@@ -92,15 +105,6 @@ export class Board {
 
   seesEvent(scope: Scope, event: BoardEvent) {
     if (scope.workspaceId !== event.workspaceId) return false;
-    if (event.type === 'brain.updated') {
-      const actor = principal(scope);
-      return actor.actorType === 'human' && actor.role === 'owner' && scope.ownerId === event.ownerId;
-    }
-    if (event.type === 'commitment.updated') return this.store.query(async reader => {
-      const commitment = await reader.one('commitments', { workspaceId: scope.workspaceId, id: event.entityId });
-      if (!commitment || !event.channelId || !await channelMembership(reader, scope, event.channelId)) return false;
-      return commitment.audience === 'shared_safe' || (commitment.ownerId === scope.ownerId && principal(scope).actorType === 'human');
-    });
     if (event.type.startsWith('notification.')) {
       return principal(scope).actorType === 'human' && scope.ownerId === event.ownerId;
     }
@@ -139,7 +143,7 @@ export class Board {
       const widgetStates = await reader.widgetStates(threadId);
       if (rootOnly) {
         const messages = thread.rootMessageId ? await reader.find('messages', { threadId, id: thread.rootMessageId }) : [];
-        return { messages, hasMore: false, widgetStates };
+        return { messages: await attributeLegacyMessages(reader, messages), hasMore: false, widgetStates };
       }
       const cursor = before ? await reader.one('messages', { id: before, threadId }) : undefined;
       if (before && !cursor) throw new HttpError(400, 'Invalid message cursor.');
@@ -149,7 +153,9 @@ export class Board {
         descending: true, limit: limit + 1, before: cursor,
         exclude: root ? { field: 'id', value: root.id } : undefined,
       });
-      return { messages: newest.slice(0, limit).reverse(), hasMore: newest.length > limit, widgetStates, ...(includeRoot ? { root: root ?? null } : {}) };
+      const messages = await attributeLegacyMessages(reader, newest.slice(0, limit).reverse());
+      const [attributedRoot] = root ? await attributeLegacyMessages(reader, [root]) : [];
+      return { messages, hasMore: newest.length > limit, widgetStates, ...(includeRoot ? { root: attributedRoot ?? null } : {}) };
     });
   }
 

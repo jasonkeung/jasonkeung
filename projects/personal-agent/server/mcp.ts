@@ -1,8 +1,8 @@
-import {
-  brainSlugSchema, brainUpdateSchema, commitmentActionSchema, commitmentFiltersSchema, commitmentInputSchema, watchInputSchema, workerInputSchema,
-} from '../shared/domain.js';
-import { BrainConflict, type BrainService } from './brain.js';
-import type { CommitmentService } from './commitments.js';
+import { workerInputSchema } from '../shared/domain.js';
+import { BrainConflict } from './brain.js';
+import { executeAgentCommand } from './commands.js';
+import { commandArgs, mainAgentId, type AgentCommand } from './harness.js';
+import { proactiveLock, type Store } from './store.js';
 import type { WorkerTaskService } from './workers.js';
 import { randomUUID } from 'node:crypto';
 import type { IncomingMessage, ServerResponse } from 'node:http';
@@ -39,7 +39,7 @@ const initialize = z.object({
   clientInfo: z.object({ name: z.string(), version: z.string() }),
 });
 
-function tool<T extends z.ZodObject>(name: string, description: string, schema: T, run: (scope: Scope, input: z.infer<T>) => unknown) {
+function tool<T extends z.ZodType>(name: string, description: string, schema: T, run: (scope: Scope, input: z.infer<T>) => unknown) {
   const { $schema: _schema, ...inputSchema } = z.toJSONSchema(schema);
   return { definition: { name, description, inputSchema }, invoke: (scope: Scope, data: unknown) => run(scope, schema.parse(data)) };
 }
@@ -82,26 +82,33 @@ function boardTools(workspace: Workspace, board: Board, runs: RunService, multip
   ];
 }
 
-function controlPlaneTools({ brain, commitments, workers }: {
-  brain: BrainService; commitments: CommitmentService; workers: WorkerTaskService;
-}) {
-  const createInput = watchInputSchema.extend({
-    kind: z.enum(['reminder', 'watch']), intervalSeconds: watchInputSchema.shape.intervalSeconds.optional(),
-  });
+function controlPlaneTools(store: Store, workers: WorkerTaskService) {
+  function run(scope: Scope, command: AgentCommand) {
+    return store.atomic(async writer => {
+      await proactiveLock(writer);
+      return executeAgentCommand(writer, {
+        scope, grant: { kind: 'interactive', audience: 'owner_only', emitTopics: [] },
+      }, command);
+    });
+  }
+  const envelope = () => ({ v: 1 as const, opId: randomUUID() });
   return [
-    tool('commitment_list', 'List commitments visible to this actor.', commitmentFiltersSchema,
-      (scope, filters) => commitments.list(scope, filters)),
-    tool('commitment_get', 'Get a commitment visible to this actor.', z.strictObject({ id: identifier }),
-      (scope, { id }) => commitments.get(scope, id)),
-    tool('commitment_create', 'Create a reminder or recurring watch.', createInput,
-      (scope, input) => commitments.create(scope, commitmentInputSchema.parse(input))),
-    tool('commitment_action', 'Check, pause, resume, complete, or cancel an owned commitment.',
-      commitmentActionSchema.extend({ id: identifier }), (scope, { id, ...input }) => commitments.act(scope, id, input)),
-    tool('brain_list', 'List Markdown Brain documents as the workspace owner.', z.strictObject({}), scope => brain.list(scope)),
-    tool('brain_get', 'Read a Markdown Brain document.', z.strictObject({ slug: brainSlugSchema }),
-      (scope, { slug }) => brain.get(scope, slug)),
-    tool('brain_update', 'Update a Markdown Brain document at its current version.', brainUpdateSchema.extend({ slug: brainSlugSchema }),
-      (scope, { slug, ...input }) => brain.update(scope, slug, input)),
+    tool('memory_list', 'List memory documents for the authorized owner.', commandArgs['memory.list'],
+      (scope, args) => run(scope, { ...envelope(), op: 'memory.list', args })),
+    tool('memory_read', 'Read an authorized memory document.', commandArgs['memory.read'],
+      (scope, args) => run(scope, { ...envelope(), op: 'memory.read', args })),
+    tool('memory_update', 'Update an authorized memory document at its current version.', commandArgs['memory.update'],
+      (scope, args) => run(scope, { ...envelope(), op: 'memory.update', args })),
+    tool('subscription_list', 'List the authorized owner’s subscriptions.', commandArgs['subscriptions.list'],
+      (scope, args) => run(scope, { ...envelope(), op: 'subscriptions.list', args })),
+    tool('subscription_create', 'Create one subscription or a linked group.', commandArgs['subscriptions.create'],
+      (scope, args) => run(scope, { ...envelope(), op: 'subscriptions.create', args })),
+    tool('subscription_update', 'Update an authorized subscription.', commandArgs['subscriptions.update'],
+      (scope, args) => run(scope, { ...envelope(), op: 'subscriptions.update', args })),
+    tool('subscription_cancel', 'Cancel an authorized subscription or linked group.', commandArgs['subscriptions.cancel'],
+      (scope, args) => run(scope, { ...envelope(), op: 'subscriptions.cancel', args })),
+    tool('event_emit', 'Emit an event for an authorized topic.', commandArgs['events.emit'],
+      (scope, args) => run(scope, { ...envelope(), op: 'events.emit', args })),
     tool('worker_delegate', 'Delegate a task from an active Main Agent thread run.', workerInputSchema,
       (scope, input) => workers.delegate(scope, input)),
     tool('worker_get_status', 'Read the status of an owned worker task.', z.strictObject({ id: identifier }),
@@ -120,8 +127,9 @@ function originFor(request: IncomingMessage, configured?: string) {
 }
 
 export function createMcp(auth: AuthProvider, workspace: Workspace, board: Board, runs: RunService, multiplayer: Multiplayer,
-  surfaces: SurfaceService, controlPlane: Parameters<typeof controlPlaneTools>[0], configuredOrigin?: string) {
-  const tools = [...boardTools(workspace, board, runs, multiplayer, surfaces), ...controlPlaneTools(controlPlane)];
+  surfaces: SurfaceService, store: Store, workers: WorkerTaskService, configuredOrigin?: string) {
+  const publicTools = boardTools(workspace, board, runs, multiplayer, surfaces);
+  const privateTools = controlPlaneTools(store, workers);
   const sessions = new Map<string, { binding: string; ownerKey: string; version: string; expires: number }>();
 
   return async (request: IncomingMessage, response: ServerResponse, path: string) => {
@@ -199,6 +207,10 @@ export function createMcp(auth: AuthProvider, workspace: Workspace, board: Board
       return;
     }
     if (method === 'ping') return result({});
+    const internal = actor.actorType === 'internal_agent' && actor.actorId === mainAgentId;
+    const owner = actor.actorType === 'human' && Boolean(request.headers.authorization);
+    const tools = actor.role === 'owner' && !actor.viaAgentToken && !actor.allowedChannelIds && (owner || internal)
+      ? [...publicTools, ...privateTools] : publicTools;
     if (method === 'tools/list') return result({ tools: tools.map(tool => tool.definition) });
     if (method !== 'tools/call') return rpcError(response, id, -32601, 'Method not found.');
     const args = call.safeParse(data);

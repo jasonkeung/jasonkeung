@@ -39,6 +39,7 @@ export type UiBlock = { id?: string } & (
       state?: { values: Data; submittedBy?: string; submittedAt?: string } }
   | { type: 'metric_grid'; title?: string; items: { label: string; value: string; delta?: string }[] }
   | { type: 'artifact_preview'; title: string; text: string; language?: string }
+  | { type: 'stop_watching'; title?: never; label?: string; state?: { stopped?: boolean; stoppedBy?: string; stoppedAt?: string } }
   | { type: 'html_widget'; title: string; html: string; height?: number; state?: Data }
 );
 
@@ -55,7 +56,7 @@ export interface ThreadMessagePage {
   widgetStates: WidgetStateSnapshot[];
 }
 
-export const widgetActions = ['toggle_checklist', 'vote', 'decide', 'submit_form', 'patch_state'] as const;
+export const widgetActions = ['toggle_checklist', 'vote', 'decide', 'submit_form', 'patch_state', 'stop_watching'] as const;
 export type WidgetInteractionInput = { action: typeof widgetActions[number]; patch: Data; summary?: string };
 
 export const widgetBlockId = (messageId: string, block: UiBlock, index: number) => block.id ?? `blk_${messageId}_${index}`;
@@ -185,7 +186,7 @@ export type ChannelAccess = {
 };
 
 export type BoardEventType = 'thread.updated' | 'message.created' | 'message.updated' |
-  'run.updated' | 'channel.updated' | 'agent.updated' | 'notification.created' | 'notification.updated' | 'surface.updated' | 'commitment.updated' | 'brain.updated';
+  'run.updated' | 'channel.updated' | 'agent.updated' | 'notification.created' | 'notification.updated' | 'surface.updated';
 
 export interface BoardEvent extends Ownership {
   id: string;
@@ -282,6 +283,11 @@ export interface Run extends Ownership {
   inputThroughAt?: string;
   inputThroughMsgId?: string;
   dispatchPacket?: string;
+  causationEventId?: string;
+  chainDepth?: number;
+  commandRound?: number;
+  privateTurn?: { conversationId: string; receipt: CommandReceipt };
+  runGrant?: RunGrant;
   control?: RunControl;
   parentRunId?: string;
   depth: number;
@@ -368,9 +374,10 @@ export type CallMeta = Pick<VoiceCall, 'status' | 'transcript' | 'startedAt' | '
 export const audienceSchema = z.enum(['owner_only', 'shared_safe']);
 export type Audience = z.infer<typeof audienceSchema>;
 
-export const runPurposeSchema = z.enum(['interactive', 'watch', 'worker', 'worker_return']);
+export const runPurposeSchema = z.enum(['interactive', 'watch', 'worker', 'worker_return', 'subscription_worker', 'wake_main']);
 export type RunPurpose = z.infer<typeof runPurposeSchema>;
-export const isBackgroundRun = (run: Run) => run.purpose === 'watch' || run.purpose === 'worker';
+export const isBackgroundRun = (run: Run) => run.purpose === 'watch' || run.purpose === 'worker' ||
+  run.purpose === 'subscription_worker' || run.purpose === 'wake_main';
 
 const idSchema = z.string().min(1).max(200);
 const dateSchema = z.iso.datetime({ offset: true });
@@ -465,3 +472,100 @@ export const workerTaskSchema = z.strictObject({
   createdAt: dateSchema, returnedAt: dateSchema.optional(),
 });
 export type WorkerTask = z.infer<typeof workerTaskSchema>;
+
+export const subscriptionActionSchema = z.discriminatedUnion('kind', [
+  z.strictObject({ kind: z.literal('direct'), title: commitmentFields.title, message: instructionsSchema }),
+  z.strictObject({ kind: z.literal('wake_main'), instructions: instructionsSchema }),
+  z.strictObject({ kind: z.literal('run_worker'), recipe: workerRecipeSchema, instructions: instructionsSchema,
+    emitTopics: z.array(z.string().max(512)).max(16).optional() }),
+]);
+export type SubscriptionAction = z.infer<typeof subscriptionActionSchema>;
+export const subscriptionStatusSchema = z.enum(['active', 'paused', 'waiting_on_human', 'done', 'cancelled', 'expired']);
+export interface Subscription extends Ownership {
+  id: string;
+  targetId: 'main-personal-agent';
+  groupId?: string;
+  topicPattern: string;
+  sourceChannelId?: string;
+  destinationThreadId: string;
+  audience: Audience;
+  action: SubscriptionAction;
+  emitTopics: string[];
+  scheduleKind?: 'once' | 'interval';
+  nextDueAt?: string;
+  intervalSeconds?: number;
+  expiresAt?: string;
+  maxTriggers?: number;
+  triggerCount: number;
+  status: z.infer<typeof subscriptionStatusSchema>;
+  lookupFailures: number;
+  lastMatchedAt?: string;
+  lastOutcome?: Data;
+  legacyCommitmentId?: string;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export type EventProvenance =
+  | { origin: 'clock' }
+  | { origin: 'human_board'; actorId: string }
+  | { origin: 'worker' | 'main' | 'webhook'; audience: Audience };
+
+export interface ProactiveEvent {
+  id: string;
+  workspaceId: string;
+  ownerId?: string;
+  topic: string;
+  sourceKey: string;
+  sourceChannelId?: string;
+  sourceThreadId?: string;
+  sourceRunId?: string;
+  provenance: EventProvenance;
+  payload: Data;
+  causationEventId?: string;
+  chainDepth: number;
+  createdAt: string;
+  matchedAt?: string;
+}
+
+export const openMatchStates = ['queued', 'running', 'delivery_pending'] as const;
+export type MatchOutcome = { kind: 'direct'; title: string; message: string } |
+  { kind: 'wake' | 'verification'; message: string };
+export interface EventMatch {
+  id: string;
+  subscriptionId: string;
+  eventId: string;
+  state: typeof openMatchStates[number] | 'settled' | 'suppressed';
+  runId?: string;
+  messageId?: string;
+  outcome?: MatchOutcome;
+  latestEventId?: string;
+  coalescedCount: number;
+  availableAt: string;
+  createdAt: string;
+  settledAt?: string;
+  selfCancelled?: boolean;
+}
+
+export type RunGrant = { audience: Audience; emitTopics: string[]; sandboxId?: string; model?: string } &
+  ({ kind: 'interactive' } | { kind: 'subscription'; subscriptionId: string; groupId?: string });
+
+export type CommandReceipt = { v: 1; opId: string } &
+  ({ ok: true; result: unknown } | { ok: false; status: number; error: string });
+
+export interface RunCommand {
+  runId: string;
+  opId: string;
+  round: number;
+  request: Data;
+  receipt: CommandReceipt;
+  createdAt: string;
+}
+
+export const eventEmissionSchema = z.strictObject({
+  topic: z.string().min(1).max(512), payload: z.record(z.string(), z.json()),
+});
+export const subscriptionOutcomeSchema = z.discriminatedUnion('kind', [
+  noChange, needsInput, verification, z.strictObject({ kind: z.literal('result'), emit: eventEmissionSchema }),
+]);
+export type SubscriptionOutcome = z.infer<typeof subscriptionOutcomeSchema>;
