@@ -166,6 +166,8 @@ class DecisionReranker:
         encoded_candidates = []
         for index, row in enumerate(candidates):
             key = f"m{index}"
+            metadata = row.get("metadata") or {}
+            heard = metadata.get("heard_context")
             encoded_candidates.append(
                 {
                     "id": key,
@@ -174,11 +176,24 @@ class DecisionReranker:
                     "start": _moment_time(row["start_ms"]),
                     "end": _moment_time(row["end_ms"]),
                     "text": " ".join(row["description"].split())[:600],
+                    "visible": (metadata.get("visible") or "")[:600],
+                    "context": (metadata.get("context") or "")[:600],
+                    "heard_context": {
+                        "start_ms": heard.get("start_ms"),
+                        "text": (heard.get("text") or "")[:600],
+                        "english_text": (heard.get("english_text") or "")[:600],
+                    } if isinstance(heard, dict) else None,
+                    "clip_summary": (row.get("clip_summary") or "")[:600],
+                    "location_label": row.get("location_label"),
+                    "captured_at": str(row["captured_at"]) if row.get("captured_at") else None,
                 }
             )
             questions[key] = {
                 "type": "noul",
-                "instructions": f"Does the candidate with id '{key}' meaningfully match the user's search query?",
+                "instructions": (
+                    f"Does the candidate with id '{key}' meaningfully match the user's search query? "
+                    "Prefer evidence in the moment itself over broader clip context, especially for specific shots."
+                ),
             }
         state = json.dumps({"query": query[:500], "candidates": encoded_candidates}, ensure_ascii=False)
         headers = {"x-goog-api-key": self.api_key} if self.google else {"Authorization": f"Bearer {self.api_key}"}

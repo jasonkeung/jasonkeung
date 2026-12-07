@@ -86,6 +86,9 @@ class FakeQueue:
     def upsert_derivatives(self, _job, keys):
         self.derivatives.update(keys)
 
+    def request_clip_understanding(self, job):
+        self.enqueue_asset_job(job, "synthesize_clip")
+
     def enqueue_asset_job(self, _job, job_type, payload=None):
         self.enqueued.append((job_type, payload))
 
@@ -378,10 +381,9 @@ class QueueTest(TestCase):
         for sql, params in calls:
             self.assertIn("UPDATE media_jobs", sql)
             self.assertIn("status = 'running'", sql)
-            self.assertEqual(params[6], "test-job")
-            self.assertEqual(params[7], "test-owner")
-            self.assertEqual(params[8], "test-worker")
-            self.assertEqual(params[9], "2026-01-01T00:00:00+00:00")
+            self.assertEqual(params[-4:], (
+                "test-job", "test-owner", "test-worker", "2026-01-01T00:00:00+00:00",
+            ))
 
     def test_shutdown_drains_the_only_active_job_without_claiming_more(self):
         started, allow_finish, shutdown = Event(), Event(), Event()

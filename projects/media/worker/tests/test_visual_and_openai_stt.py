@@ -106,6 +106,9 @@ class FakeQueue:
     def replace_moments(self, job, source_kind, moments):
         self.moments[(job.asset_id, source_kind)] = moments
 
+    def request_clip_understanding(self, job):
+        self.enqueue_asset_job(job, "synthesize_clip", requeue=True)
+
     def enqueue_asset_job(self, job, job_type, payload=None, *, requeue=False):
         self.enqueued.append((job_type, requeue))
 
@@ -486,7 +489,7 @@ class OpenAITranscriberTest(TestCase):
         prompt = client.calls[0][1]["data"]["prompt"]
         self.assertTrue(prompt.startswith("Names: Jason, Mom, 媽咪"))
         self.assertLessEqual(len(prompt), 400)
-        self.assertEqual(queue.enqueued, [("index_transcript", True), ("generate_captions", True)])
+        self.assertEqual(queue.enqueued, [("index_transcript", True), ("generate_captions", True), ("synthesize_clip", True)])
         self.assertFalse(queue.moments)
 
     def test_whisper_normalizes_segment_and_filters_words(self):
@@ -652,7 +655,7 @@ class DescribeKeyframesTest(TestCase):
         self.assertEqual(embedder.calls, [["scene at 5000", "scene at 10000"]])
         for moment in moments:
             key = keyframe_key(ASSET_ID_1, moment["start_ms"])
-            self.assertEqual(moment["metadata"], {"frame_key": key})
+            self.assertEqual(moment["metadata"], {"frame_key": key, "visible": moment["description"]})
             content, content_type = store.objects[key]
             self.assertEqual(content_type, "image/jpeg")
             self.assertTrue(content.startswith(b"\xff\xd8"))

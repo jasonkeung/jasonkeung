@@ -5,6 +5,7 @@
 !supabase_auth.py
 !media/**
 !migrations/0083_media_people_and_speaker_decisions.sql
+!migrations/0084_media_living_notes_and_multimodal_search.sql
 !connections/**
 !wordhunt/**
 !wordle/**

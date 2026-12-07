@@ -3,6 +3,7 @@ import re
 import secrets
 from base64 import b64decode
 from collections import defaultdict
+from datetime import date
 from typing import Annotated, Literal
 from uuid import UUID
 
@@ -47,9 +48,11 @@ from .captions import (
 from .catalog import AssetRegistration, AssetStatus, MediaType, media_format
 from .config import configured_blob_store
 from .indexing import (
+    day_asset_anchor,
     invalidate_captions,
     lock_asset_for_transcript,
     refresh_transcript_index,
+    request_note_job,
     speaker_decision_matches,
     speaker_decisions,
 )
@@ -796,7 +799,8 @@ def _search_moments(db, owner_id, query, vector, source_kind, asset_id, limit):
                 FROM lexical_candidates
             )
             SELECT m.id, m.asset_id, m.start_ms, m.end_ms, m.source_kind, m.description, m.metadata,
-                   a.filename, a.captured_at,
+                   a.filename, a.captured_at, a.metadata->>'location_label' AS location_label,
+                   an.auto_summary AS clip_summary,
                    l.id IS NOT NULL AND m.search_text @@ phraseto_tsquery('simple'::regconfig, %(query)s)
                        AS exact_lexical,
                    (coalesce(1.0 / (60.0 + v.rn), 0.0) + coalesce(1.0 / (60.0 + l.rn), 0.0))
@@ -804,6 +808,7 @@ def _search_moments(db, owner_id, query, vector, source_kind, asset_id, limit):
             FROM vector_hits v FULL JOIN lexical_hits l ON v.id = l.id
             JOIN public.media_moments m ON m.id = coalesce(v.id, l.id)
             JOIN public.media_assets a ON a.id = m.asset_id AND a.owner_id = m.owner_id
+            LEFT JOIN public.media_asset_notes an ON an.owner_id = m.owner_id AND an.asset_id = m.asset_id
             WHERE v.cosine_sim >= 0.20 OR l.id IS NOT NULL
             ORDER BY score DESC, m.start_ms, m.id
             LIMIT %(limit)s
@@ -867,18 +872,16 @@ def search_media(
         except (httpx.InvalidURL, ValueError) as exc:
             LOGGER.warning("Media reranker configuration invalid (%s)", type(exc).__name__)
     stage1_limit = max(limit * 2, 60)
-    results = _dedupe_adjacent_moments(
-        _search_moments(db, principal.owner_id, query, vector, source_kind, asset_id, stage1_limit)
-    )
+    results = _search_moments(db, principal.owner_id, query, vector, source_kind, asset_id, stage1_limit)
     if reranker and results:
         try:
-            reranked = _dedupe_adjacent_moments(reranker.rerank(query, results[:40]))
+            reranked = reranker.rerank(query, results[:40])
         except (httpx.HTTPError, httpx.InvalidURL, ValueError) as exc:
             LOGGER.warning("Media reranking failed (%s)", type(exc).__name__)
         else:
             results = reranked
             mode += "+rerank"
-    results = results[:limit]
+    results = _dedupe_adjacent_moments(results)[:limit]
     for row in results:
         row.pop("exact_lexical", None)
     return {
@@ -886,6 +889,81 @@ def search_media(
         "mode": mode,
         "results": _attach_moment_proxy_urls(request, principal, db, results),
     }
+
+
+class NoteEdit(BaseModel):
+    user_note: Annotated[str, Field(max_length=2000)]
+
+
+ASSET_NOTE_FIELDS = "asset_id, title, auto_summary, user_note, updated_at"
+DAY_NOTE_FIELDS = "day_date, locations, people_ids, auto_summary, user_note, updated_at"
+
+
+def _request_note_refresh(db, owner_id, asset_id, job_type, payload=None):
+    try:
+        with db.transaction():
+            request_note_job(db, owner_id, asset_id, job_type, payload)
+    except pg_errors.UndefinedTable:
+        LOGGER.info("Media job queue unavailable for %s", job_type)
+
+
+@router.get("/assets/{asset_id}/note")
+def get_asset_note(asset_id: UUID, principal: CatalogReader, db: CatalogDB):
+    _asset(db, principal, asset_id)
+    row = db.execute(
+        f"SELECT {ASSET_NOTE_FIELDS} FROM media_asset_notes WHERE owner_id = %s AND asset_id = %s",
+        (str(principal.owner_id), str(asset_id)),
+    ).fetchone()
+    return row or {"asset_id": str(asset_id), "title": "", "auto_summary": "", "user_note": "", "updated_at": None}
+
+
+@router.patch("/assets/{asset_id}/note")
+def patch_asset_note(asset_id: UUID, data: NoteEdit, principal: AnnotationWriter, db: CatalogDB):
+    owner_id = str(principal.owner_id)
+    with db.transaction():
+        _asset(db, principal, asset_id)
+        row = db.execute(
+            f"""
+            INSERT INTO media_asset_notes (owner_id, asset_id, user_note)
+            VALUES (%s, %s, %s)
+            ON CONFLICT (owner_id, asset_id) DO UPDATE SET user_note = EXCLUDED.user_note, updated_at = now()
+            RETURNING {ASSET_NOTE_FIELDS}
+            """,
+            (owner_id, str(asset_id), data.user_note),
+        ).fetchone()
+        _request_note_refresh(db, owner_id, asset_id, "synthesize_clip")
+    return row
+
+
+@router.get("/days/notes")
+def list_day_notes(principal: CatalogReader, db: CatalogDB):
+    rows = db.execute(
+        f"SELECT {DAY_NOTE_FIELDS} FROM media_day_notes WHERE owner_id = %s ORDER BY day_date DESC",
+        (str(principal.owner_id),),
+    ).fetchall()
+    return {"notes": rows}
+
+
+@router.patch("/days/{day_date}/note")
+def patch_day_note(day_date: date, data: NoteEdit, principal: AnnotationWriter, db: CatalogDB):
+    owner_id = str(principal.owner_id)
+    with db.transaction():
+        row = db.execute(
+            f"""
+            INSERT INTO media_day_notes (owner_id, day_date, user_note)
+            VALUES (%s, %s, %s)
+            ON CONFLICT (owner_id, day_date) DO UPDATE SET user_note = EXCLUDED.user_note, updated_at = now()
+            RETURNING {DAY_NOTE_FIELDS}
+            """,
+            (owner_id, day_date, data.user_note),
+        ).fetchone()
+        anchor = day_asset_anchor(db, owner_id, day_date)
+        if anchor:
+            _request_note_refresh(
+                db, owner_id, anchor["id"], "refresh_day_note",
+                {"day_date": day_date.isoformat(), "user_note_updated": True},
+            )
+    return row
 
 
 @router.get("/assets/{asset_id}/transcript")

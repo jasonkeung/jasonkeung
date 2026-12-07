@@ -70,6 +70,8 @@ function endpoints(handle = () => undefined) {
     const override = handle(route, request.searchParams, options);
     if (override) return override;
     if (route === '/devices') return reply({ devices: [device] });
+    if (route === '/days/notes') return reply({ notes: [] });
+    if (/^\/assets\/[^/]+\/note$/.test(route)) return reply({ title: '', auto_summary: '', user_note: '' });
     if (route === '/assets') return reply({
       assets: request.searchParams.has('media_type')
         ? [video, photo].filter((entry) => entry.media_type === request.searchParams.get('media_type'))
@@ -195,6 +197,58 @@ describe('Media', () => {
     expect(await screen.findByText('Dunes.jpg')).toBeVisible();
     expect(screen.queryByText('Coast.mp4')).not.toBeInTheDocument();
     expect(fetchMock.mock.lastCall[0]).toContain('media_type=image');
+  });
+
+  it('loads the clip summary and saves a personal note from the viewer', async () => {
+    const user = userEvent.setup();
+    const clipNote = { title: 'The afternoon tide', auto_summary: 'Waves roll past the bluff.', user_note: 'Windy.' };
+    endpoints((route, _query, options) => {
+      if (route !== '/assets/clip/note') return;
+      return reply(options.method === 'PATCH' ? { ...clipNote, ...JSON.parse(options.body) } : clipNote);
+    });
+    await start();
+    await user.click(screen.getByRole('button', { name: /Coast.mp4/ }));
+    const viewer = await screen.findByRole('dialog');
+    expect(await within(viewer).findByText('The afternoon tide')).toBeVisible();
+    expect(within(viewer).getByText('Waves roll past the bluff.')).toBeVisible();
+    const editor = within(viewer).getByRole('textbox', { name: 'Your note' });
+    expect(editor).toHaveValue('Windy.');
+    await user.clear(editor);
+    await user.type(editor, 'Film again at low tide.');
+    await user.click(within(viewer).getByRole('button', { name: 'Save note' }));
+    expect(await within(viewer).findByText('Note saved')).toBeVisible();
+    expect(fetchMock).toHaveBeenCalledWith(expect.stringMatching(/\/assets\/clip\/note$/), expect.objectContaining({
+      method: 'PATCH', body: JSON.stringify({ user_note: 'Film again at low tide.' }),
+    }));
+  });
+
+  it('shows the day note under its heading and edits it inline', async () => {
+    const user = userEvent.setup();
+    const day = { day_date: '2026-11-22', auto_summary: 'Walked to the point.', user_note: 'Low tide trip.' };
+    endpoints((route, _query, options) => {
+      if (route === '/days/notes') return reply({ notes: [day] });
+      if (route === '/days/2026-11-22/note') return reply({ ...day, ...JSON.parse(options.body) });
+    });
+    await start();
+    const section = screen.getByRole('region', { name: /November 22, 2026/ });
+    expect(await within(section).findByText('Walked to the point.')).toBeVisible();
+    expect(within(section).getByText('Low tide trip.')).toBeVisible();
+    await user.click(within(section).getByRole('button', { name: 'Edit note' }));
+    const textbox = within(section).getByRole('textbox', { name: 'Day note' });
+    expect(textbox).toHaveValue('Low tide trip.');
+    const { createAgent } = await import('@jasonkeung/design-system/agent');
+    const agent = createAgent();
+    expect(agent.snapshot().filter((entry) => !entry.offPage).map((entry) => entry.label))
+      .toEqual(expect.arrayContaining(['Edit note', 'Day note', 'Save note', 'Cancel']));
+    const change = await waitFor(() => agent.act({
+      steps: [{ ref: 'Day note', action: 'setValue', args: ['Back with Maya.'] }],
+    }));
+    expect(change.ok, change.error?.message).toBe(true);
+    expect(textbox).toHaveValue('Back with Maya.');
+    await user.click(within(section).getByRole('button', { name: 'Save note' }));
+    expect(await within(section).findByText('Back with Maya.')).toBeVisible();
+    expect(within(section).getByText('Note saved')).toBeVisible();
+    expect(within(section).getByRole('button', { name: 'Edit note' })).toHaveFocus();
   });
 
   it('preloads one page at a time from a viewport sentinel and stops at the end', async () => {

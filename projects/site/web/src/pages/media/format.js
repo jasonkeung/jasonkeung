@@ -2,8 +2,9 @@ const dayFormat = new Intl.DateTimeFormat(undefined, { dateStyle: 'full', timeZo
 const shortDate = new Intl.DateTimeFormat(undefined, { dateStyle: 'medium', timeZone: 'UTC' });
 
 export function captureDay(value) {
-  const day = typeof value === 'string' && value.match(/^\d{4}-\d{2}-\d{2}(?=T|$)/)?.[0];
-  return day && Number.isFinite(Date.parse(day)) ? day : null;
+  if (typeof value !== 'string' || !/^\d{4}-\d{2}-\d{2}(?=T|$)/.test(value)) return null;
+  const time = new Date(value);
+  return Number.isFinite(time.getTime()) ? time.toISOString().slice(0, 10) : null;
 }
 
 export function displayDate(day, compact = false) {
@@ -27,7 +28,7 @@ export function formatTimestamp(ms) {
 export function mediaGroups(assets) {
   const groups = new Map();
   for (const asset of assets) {
-    const day = captureDay(asset.captured_at);
+    const day = captureDay(asset.captured_at ?? asset.created_at);
     if (!groups.has(day)) groups.set(day, []);
     groups.get(day).push(asset);
   }

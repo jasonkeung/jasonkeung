@@ -1,6 +1,10 @@
 from pathlib import Path
 
-MIGRATION = Path(__file__).resolve().parents[1] / "migrations" / "0083_media_people_and_speaker_decisions.sql"
+MIGRATION_DIR = Path(__file__).resolve().parents[1] / "migrations"
+MIGRATIONS = (
+    "0083_media_people_and_speaker_decisions.sql",
+    "0084_media_living_notes_and_multimodal_search.sql",
+)
 
 
 def ensure_media_schema(pool):
@@ -10,4 +14,5 @@ def ensure_media_schema(pool):
 
     with checkout() as conn, conn.transaction():
         conn.execute("SELECT pg_advisory_xact_lock(73241891)")
-        conn.execute(MIGRATION.read_text(encoding="utf-8"))
+        for migration in MIGRATIONS:
+            conn.execute((MIGRATION_DIR / migration).read_text(encoding="utf-8"))

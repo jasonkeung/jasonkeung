@@ -13,6 +13,7 @@ from .metadata import extract_metadata
 from .proxy import JPEG, MP4, M4A, photo_preview, video_derivatives
 from .source import download
 from .transcribe import index_transcript, transcribe
+from .understand import refresh_day_note, synthesize_clip
 
 Handler = Callable[[MediaQueue, BlobStore, Job, dict, Path], None]
 
@@ -22,6 +23,7 @@ def metadata(
 ) -> None:
     source = download(store, asset, scratch)
     queue.update_asset(job, extract_metadata(source, asset))
+    queue.request_clip_understanding(job)
 
 
 def generate_proxy(
@@ -67,6 +69,8 @@ HANDLERS: dict[str, Handler] = {
     "index_transcript": index_transcript,
     "describe_keyframes": describe_keyframes,
     "render_edit": render_edit,
+    "synthesize_clip": synthesize_clip,
+    "refresh_day_note": refresh_day_note,
 }
 
 

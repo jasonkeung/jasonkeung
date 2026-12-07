@@ -32,6 +32,42 @@ def enqueue_asset_job(
     )
 
 
+def day_asset_anchor(db, owner_id, day):
+    return db.execute(
+        """
+        SELECT id FROM media_assets
+        WHERE owner_id = %s
+          AND coalesce(captured_at, created_at) >= (%s::date::timestamp AT TIME ZONE 'UTC')
+          AND coalesce(captured_at, created_at) < ((%s::date + 1)::timestamp AT TIME ZONE 'UTC')
+        ORDER BY coalesce(captured_at, created_at), id
+        LIMIT 1
+        """,
+        (str(owner_id), day, day),
+    ).fetchone()
+
+
+def request_note_job(db, owner_id, asset_id, job_type, payload=None):
+    db.execute(
+        f"""
+        INSERT INTO media_jobs (owner_id, asset_id, job_type, payload)
+        VALUES (%s, %s, %s, %s)
+        ON CONFLICT (owner_id, asset_id, job_type) WHERE asset_id IS NOT NULL
+        DO UPDATE SET {RESET_JOB}, payload = EXCLUDED.payload
+        WHERE media_jobs.status IN ('succeeded', 'failed')
+        """,
+        (str(owner_id), str(asset_id), job_type, Jsonb(payload or {})),
+    )
+    db.execute(
+        """
+        UPDATE media_jobs
+        SET payload = payload || %s || CASE WHEN status = 'running'
+            THEN '{"refresh_requested": true}'::jsonb ELSE '{}'::jsonb END
+        WHERE owner_id = %s AND asset_id = %s AND job_type = %s AND status IN ('queued', 'running')
+        """,
+        (Jsonb(payload or {}), str(owner_id), str(asset_id), job_type),
+    )
+
+
 def refresh_transcript_index(db, owner_id, asset_id):
     enqueue_asset_job(db, owner_id, asset_id, "index_transcript", requeue=True)
     # The upsert locks the job even when it is running. Finish will queue another pass.

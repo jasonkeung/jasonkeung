@@ -38,10 +38,11 @@ export function selectJobs(changedFiles, { eventName, forceAll = false } = {}) {
       add(['lint', 'web', 'image_web']);
     } else if (file.startsWith('projects/personal-agent/')) {
       add(['lint', 'personal_agent', 'image_personal_agent']);
+    } else if (file.startsWith('projects/media/backend/migrations/')) {
+      add(['lint', 'media', 'image_api', 'image_worker']);
     } else if (file.startsWith('projects/media/backend/')) {
       add(['lint', 'media', 'image_api']);
-      if (file.startsWith('projects/media/backend/migrations/') ||
-          /^projects\/media\/backend\/media\/(__init__|captions|config|indexing|languages|providers|schema|storage)\.py$/.test(file)) {
+      if (/^projects\/media\/backend\/media\/(__init__|captions|config|indexing|languages|providers|schema|storage)\.py$/.test(file)) {
         selected.add('image_worker');
       }
     } else if (file.startsWith('projects/media/worker/')) {

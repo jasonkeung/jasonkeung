@@ -1,3 +1,4 @@
+import os
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
@@ -12,10 +13,12 @@ from psycopg_pool import ConnectionPool
 from backend.media.captions import cached_track_stale
 from backend.media.indexing import (
     RESET_JOB,
+    day_asset_anchor,
     enqueue_asset_job,
     invalidate_captions,
     lock_asset_for_transcript,
     refresh_transcript_index,
+    request_note_job,
     speaker_decision_matches,
     speaker_decisions,
 )
@@ -27,6 +30,31 @@ ASSET_UTTERANCES_WITH_SPEAKERS = """
     LEFT JOIN media_speakers s ON s.owner_id = u.owner_id AND s.id = u.speaker_id
     WHERE u.owner_id = %s AND u.asset_id = %s AND NOT u.is_background
     ORDER BY u.start_ms, u.end_ms, u.id
+"""
+
+
+NOTE_TIME = "coalesce(a.captured_at, a.created_at)"
+CLIP_NOTE_FIELDS = f"""
+    a.id, a.filename, {NOTE_TIME} AS captured_at, a.metadata->>'location_label' AS location_label,
+    n.title, n.auto_summary, n.user_note, speech.transcript,
+    coalesce(speech.people_ids, '{{}}') AS people_ids, coalesce(speech.speakers, '{{}}') AS speakers
+"""
+CLIP_NOTE_JOINS = """
+    LEFT JOIN media_asset_notes n ON n.owner_id = a.owner_id AND n.asset_id = a.id
+    LEFT JOIN LATERAL (
+        SELECT
+            (SELECT left(string_agg(first.text, ' ' ORDER BY first.start_ms, first.id), 400)
+             FROM (
+                 SELECT u.id, u.start_ms, u.text FROM media_utterances u
+                 WHERE u.owner_id = a.owner_id AND u.asset_id = a.id AND NOT u.is_background
+                 ORDER BY u.start_ms, u.id LIMIT 4
+             ) first) AS transcript,
+            array_agg(DISTINCT s.id ORDER BY s.id) AS people_ids,
+            array_agg(DISTINCT s.name ORDER BY s.name) AS speakers
+        FROM media_utterances u
+        JOIN media_speakers s ON s.owner_id = u.owner_id AND s.id = u.speaker_id
+        WHERE u.owner_id = a.owner_id AND u.asset_id = a.id AND NOT u.is_background
+    ) speech ON true
 """
 
 
@@ -348,6 +376,175 @@ class MediaQueue:
                 requeue_failed=requeue_failed,
             )
 
+    def request_clip_understanding(self, job: Job) -> None:
+        if os.getenv("MEDIA_ENABLE_UNDERSTAND", "1") != "0":
+            with self._conn() as conn, conn.transaction():
+                request_note_job(conn, job.owner_id, job.asset_id, "synthesize_clip")
+
+    def enqueue_missing_notes(self, owner_id: UUID) -> int:
+        with self._conn() as conn, conn.transaction():
+            rows = conn.execute(
+                """
+                SELECT a.id FROM media_assets a
+                LEFT JOIN media_asset_notes n ON n.owner_id = a.owner_id AND n.asset_id = a.id
+                WHERE a.owner_id = %s AND (n.asset_id IS NULL OR EXISTS (
+                    SELECT 1 FROM media_moments m
+                    WHERE m.owner_id = a.owner_id AND m.asset_id = a.id
+                      AND m.source_kind IN ('transcript', 'visual') AND m.search_document IS NULL
+                ))
+                ORDER BY a.id
+                """,
+                (str(owner_id),),
+            ).fetchall()
+            for row in rows:
+                request_note_job(conn, owner_id, row["id"], "synthesize_clip")
+        return len(rows)
+
+    def clip_note_inputs(self, job: Job, instant: datetime, day) -> dict:
+        key = (job.owner_id, job.asset_id)
+        midnight = datetime.combine(day, datetime.min.time(), UTC)
+        early = max(midnight, instant - timedelta(minutes=45))
+        late = min(midnight + timedelta(days=1, microseconds=-1), instant + timedelta(minutes=45))
+        with self._conn() as conn:
+            notes = conn.execute(
+                "SELECT * FROM media_asset_notes WHERE owner_id = %s AND asset_id = %s", key,
+            ).fetchone() or {}
+            moments = conn.execute(
+                """
+                SELECT id, start_ms, end_ms, source_kind, description, metadata, search_document,
+                       embedding::text AS embedding
+                FROM media_moments WHERE owner_id = %s AND asset_id = %s
+                  AND source_kind IN ('transcript', 'visual')
+                ORDER BY source_kind, start_ms, end_ms, id
+                """,
+                key,
+            ).fetchall()
+            neighbors = conn.execute(
+                f"""
+                WITH nearby AS (
+                    (SELECT a.* FROM media_assets a
+                     WHERE a.owner_id = %s AND {NOTE_TIME} >= %s AND ({NOTE_TIME}, a.id) < (%s, %s)
+                     ORDER BY {NOTE_TIME} DESC, a.id DESC LIMIT 2)
+                    UNION ALL
+                    (SELECT a.* FROM media_assets a
+                     WHERE a.owner_id = %s AND {NOTE_TIME} <= %s AND ({NOTE_TIME}, a.id) > (%s, %s)
+                     ORDER BY {NOTE_TIME}, a.id LIMIT 2)
+                )
+                SELECT {CLIP_NOTE_FIELDS} FROM nearby a {CLIP_NOTE_JOINS}
+                ORDER BY {NOTE_TIME}, a.id
+                """,
+                (job.owner_id, early, instant, job.asset_id, job.owner_id, late, instant, job.asset_id),
+            ).fetchall()
+            adjacent = self._day_notes_near(conn, job.owner_id, day)
+            seed = next((moment["embedding"] for moment in moments if moment["embedding"]), None)
+            past = conn.execute(
+                """
+                SELECT day_date, locations, people_ids, auto_summary, user_note, source_hash
+                FROM media_day_notes WHERE owner_id = %s AND day_date < %s::date - 3 AND embedding IS NOT NULL
+                ORDER BY embedding <=> %s::vector, day_date DESC
+                LIMIT 2
+                """,
+                (job.owner_id, day, seed),
+            ).fetchall() if seed else []
+            return {
+                "note": notes, "moments": moments, "neighbors": neighbors,
+                "current_day": next((row for row in adjacent if row["day_date"] == day), {}),
+                "adjacent_days": [row for row in adjacent if row["day_date"] != day],
+                "past_days": past, "people": self._people_directory(conn, job.owner_id),
+            }
+
+    def day_note_inputs(self, owner_id: str, day) -> dict:
+        with self._conn() as conn:
+            notes = self._day_notes_near(conn, owner_id, day)
+            clips = conn.execute(
+                f"""
+                SELECT {CLIP_NOTE_FIELDS}, n.day_note_hash,
+                       n.context_json->>'day_user_note_hash' AS day_user_note_hash
+                FROM media_assets a {CLIP_NOTE_JOINS}
+                WHERE a.owner_id = %s
+                  AND {NOTE_TIME} >= (%s::date::timestamp AT TIME ZONE 'UTC')
+                  AND {NOTE_TIME} < ((%s::date + 1)::timestamp AT TIME ZONE 'UTC')
+                ORDER BY {NOTE_TIME}, a.id
+                """,
+                (owner_id, day, day),
+            ).fetchall()
+            return {
+                "note": next((row for row in notes if row["day_date"] == day), {}),
+                "adjacent_days": [row for row in notes if row["day_date"] != day],
+                "clips": clips, "people": self._people_directory(conn, owner_id),
+            }
+
+    @staticmethod
+    def _day_notes_near(conn, owner_id, day):
+        return conn.execute(
+            """
+            SELECT day_date, locations, people_ids, auto_summary, user_note, source_hash
+            FROM media_day_notes WHERE owner_id = %s AND day_date BETWEEN %s::date - 3 AND %s::date + 3
+            ORDER BY day_date
+            """,
+            (owner_id, day, day),
+        ).fetchall()
+
+    @staticmethod
+    def _people_directory(conn, owner_id):
+        return conn.execute(
+            """
+            SELECT id, name, aliases, relationship, notes
+            FROM media_speakers WHERE owner_id = %s ORDER BY name, id
+            """,
+            (owner_id,),
+        ).fetchall()
+
+    def save_clip_understanding(self, job: Job, day, note: dict, moments: list[dict]) -> None:
+        with self._conn() as conn, conn.transaction():
+            conn.execute(
+                """
+                INSERT INTO media_asset_notes (
+                    owner_id, asset_id, title, auto_summary, context_json, context_hash, day_note_hash
+                )
+                VALUES (%s, %s, %s, %s, %s, %s, %s)
+                ON CONFLICT (owner_id, asset_id) DO UPDATE SET
+                    title = EXCLUDED.title, auto_summary = EXCLUDED.auto_summary,
+                    context_json = EXCLUDED.context_json, context_hash = EXCLUDED.context_hash,
+                    day_note_hash = EXCLUDED.day_note_hash, updated_at = now()
+                """,
+                (job.owner_id, job.asset_id, note["title"], note["auto_summary"],
+                 Jsonb(note["context_json"]), note["context_hash"], note["day_note_hash"]),
+            )
+            for moment in moments:
+                conn.execute(
+                    """
+                    UPDATE media_moments
+                    SET description = %s, search_document = %s, metadata = %s,
+                        embedding = coalesce(%s::vector, embedding)
+                    WHERE owner_id = %s AND asset_id = %s AND id = %s
+                    """,
+                    (moment["description"], moment["search_document"], Jsonb(moment["metadata"]),
+                     _vector_literal(moment.get("new_embedding")), job.owner_id, job.asset_id, moment["id"]),
+                )
+            anchor = day_asset_anchor(conn, job.owner_id, day)
+            if anchor:
+                request_note_job(conn, job.owner_id, anchor["id"], "refresh_day_note", {"day_date": day.isoformat()})
+
+    def save_day_understanding(self, job: Job, day, note: dict, clips_to_refresh: list) -> None:
+        with self._conn() as conn, conn.transaction():
+            conn.execute(
+                """
+                INSERT INTO media_day_notes (
+                    owner_id, day_date, locations, people_ids, auto_summary, embedding, source_hash
+                )
+                VALUES (%s, %s, %s, %s::uuid[], %s, %s::vector, %s)
+                ON CONFLICT (owner_id, day_date) DO UPDATE SET
+                    locations = EXCLUDED.locations, people_ids = EXCLUDED.people_ids,
+                    auto_summary = EXCLUDED.auto_summary, embedding = EXCLUDED.embedding,
+                    source_hash = EXCLUDED.source_hash, updated_at = now()
+                """,
+                (job.owner_id, day, note["locations"], note["people_ids"], note["auto_summary"],
+                 _vector_literal(note["embedding"]), note["source_hash"]),
+            )
+            for asset_id in clips_to_refresh:
+                request_note_job(conn, job.owner_id, asset_id, "synthesize_clip")
+
     def speech_utterances(self, job: Job) -> list[dict]:
         return self.asset_utterances_with_speakers(job.owner_id, job.asset_id)
 
@@ -596,7 +793,10 @@ class MediaQueue:
             finished_at = None
 
         with self._conn() as conn:
-            refreshed = "job_type = 'index_transcript' AND payload ? 'refresh_requested'"
+            refreshed = (
+                "job_type IN ('index_transcript', 'synthesize_clip', 'refresh_day_note') "
+                "AND payload ? 'refresh_requested'"
+            )
             row = conn.execute(
                 f"""
                 UPDATE media_jobs
@@ -607,7 +807,10 @@ class MediaQueue:
                     claimed_at = CASE WHEN {refreshed} THEN NULL ELSE %s::timestamptz END,
                     finished_at = CASE WHEN {refreshed} THEN NULL ELSE %s::timestamptz END,
                     attempts = CASE WHEN {refreshed} THEN 0 ELSE attempts END,
-                    payload = CASE WHEN {refreshed} THEN payload - 'refresh_requested' ELSE payload END
+                    payload = CASE WHEN {refreshed} THEN payload - 'refresh_requested'
+                                   WHEN job_type = 'refresh_day_note' AND %s::text = 'succeeded'
+                                       THEN payload - 'user_note_updated'
+                                   ELSE payload END
                 WHERE id = %s
                   AND owner_id = %s
                   AND status = 'running'
@@ -622,6 +825,7 @@ class MediaQueue:
                     worker_id,
                     claimed_at,
                     finished_at,
+                    status,
                     job.id,
                     job.owner_id,
                     job.worker_id,

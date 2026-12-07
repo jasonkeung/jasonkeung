@@ -1424,3 +1424,89 @@ def test_clip_clusters_protect_line_assignments_and_invalidate_captions(setup):
         if d["scope"] == "line" and d["start_ms"] == first["start_ms"]
     ]
     assert first_line_decisions == [("assign", mom), ("clear", None), ("assign", dad)]
+
+
+def test_clip_note_get_patch_preserves_summary_and_refreshes_in_flight_job(setup):
+    client, _, tables, _, _ = setup
+    request_headers = bearer("owner-jwt")
+    path = f"assets/{ASSET_A}/note"
+    empty = client.get(path, headers=request_headers)
+    assert empty.json() == {"asset_id": ASSET_A, "title": "", "auto_summary": "", "user_note": "", "updated_at": None}
+    assert client.get(f"assets/{FOREIGN}/note", headers=request_headers).status_code == 404
+    assert client.patch(path, json={"user_note": "x" * 2001}, headers=request_headers).status_code == 422
+    assert client.patch(
+        path, json={"user_note": "Too little access"},
+        headers=bearer(new_token(client, "catalog:read")["token"]),
+    ).status_code == 403
+    response = client.patch(path, json={"user_note": "Lunch with Maya"}, headers=request_headers)
+    assert response.status_code == 200
+    assert response.json()["user_note"] == "Lunch with Maya"
+    note, = tables["media_asset_notes"]
+    note.update(title="Lunch", auto_summary="Maya orders dumplings.")
+    job, = [job for job in tables["media_jobs"] if job["job_type"] == "synthesize_clip"]
+    assert job["asset_id"] == ASSET_A
+    job["status"] = "running"
+    edited = client.patch(path, json={"user_note": "Afternoon lunch"}, headers=request_headers).json()
+    assert edited["title"] == "Lunch"
+    assert edited["auto_summary"] == "Maya orders dumplings."
+    assert edited["user_note"] == "Afternoon lunch"
+    assert job["payload"] == {"refresh_requested": True}
+    assert client.get(path, headers=request_headers).json() == edited
+
+
+def test_day_notes_list_and_patch_anchor_uses_utc_and_capture_fallback(setup):
+    client, _, tables, _, _ = setup
+    request_headers = bearer("owner-jwt")
+    assert client.get("days/notes", headers=request_headers).json() == {"notes": []}
+    tables["media_assets"][0]["captured_at"] = "2026-04-30T18:00:00-07:00"
+    tables["media_assets"][1]["captured_at"] = None
+    path = "days/2026-05-01/note"
+    first = client.patch(path, json={"user_note": "First morning"}, headers=request_headers)
+    assert first.status_code == 200
+    note, = tables["media_day_notes"]
+    note.update(auto_summary="Visited the harbor.", locations=["Harbor"])
+    edited = client.patch(path, json={"user_note": "First afternoon"}, headers=request_headers).json()
+    assert edited["auto_summary"] == "Visited the harbor."
+    assert edited["locations"] == ["Harbor"]
+    job, = [job for job in tables["media_jobs"] if job["job_type"] == "refresh_day_note"]
+    assert job["asset_id"] == ASSET_A
+    assert job["payload"] == {"day_date": "2026-05-01", "user_note_updated": True}
+    later = client.patch("days/2026-05-02/note", json={"user_note": "Next day"}, headers=request_headers).json()
+    assert len([job for job in tables["media_jobs"] if job["job_type"] == "refresh_day_note"]) == 1
+    assert client.get("days/notes", headers=request_headers).json()["notes"] == [later, edited]
+
+
+def test_visual_search_reranks_adjacent_candidates_with_fused_context(setup):
+    client, _, tables, _, app = setup
+    asset = tables["media_assets"][0]
+    asset.update(captured_at=CREATED, metadata={"location_label": "Harbor Cafe"})
+    tables["media_asset_notes"].append({
+        "owner_id": OWNER, "asset_id": ASSET_A, "auto_summary": "Maya orders dim sum.",
+    })
+    heard = {"start_ms": 2000, "text": "呢個係蝦餃", "english_text": "Shrimp dumplings"}
+    tables["media_moments"].extend([
+        {"id": str(uuid4()), "owner_id": OWNER, "asset_id": ASSET_A, "source_kind": "visual",
+         "start_ms": start, "end_ms": start + 4500, "description": text,
+         "search_document": f"{text}\nShrimp dumplings\nHarbor Cafe",
+         "metadata": {"visible": text, "context": "", "heard_context": heard}}
+        for start, text in [(1000, "Menu at counter"), (6000, "Basket on table")]
+    ])
+
+    def respond(request):
+        candidates = json.loads(json.loads(request.content)["state"])["candidates"]
+        assert [row["start"] for row in candidates] == ["00:01", "00:06"]
+        assert candidates[1]["location_label"] == "Harbor Cafe"
+        assert candidates[1]["heard_context"] == heard
+        assert candidates[1]["clip_summary"] == "Maya orders dim sum."
+        assert candidates[1]["captured_at"] == CREATED
+        assert candidates[1]["visible"] == "Basket on table"
+        return httpx.Response(200, json={"answers": {"m0": {"noul": 0.4}, "m1": {"noul": 0.95}}})
+
+    with httpx.Client(transport=httpx.MockTransport(respond)) as http:
+        app.state.media_decision_reranker = DecisionReranker(api_key="key", client=http)
+        result = client.get("search", params={"q": "shrimp dumplings", "source_kind": "visual"},
+                            headers=bearer("owner-jwt")).json()["results"]
+    best, = result
+    assert best["start_ms"] == 6000
+    assert best["clip_summary"] == "Maya orders dim sum."
+    assert best["metadata"]["heard_context"] == heard

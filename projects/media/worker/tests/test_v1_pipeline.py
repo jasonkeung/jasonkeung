@@ -128,6 +128,9 @@ class FakeQueue:
                 "status": "ready",
             }
 
+    def request_clip_understanding(self, job):
+        self.enqueue_asset_job(job, "synthesize_clip", requeue=True)
+
     def enqueue_asset_job(self, job, job_type, payload=None, *, requeue=False):
         self.enqueued.append((job_type, requeue if requeue else payload))
 
@@ -434,7 +437,7 @@ class TranscribeTest(TestCase):
         self.assertEqual(len(transcriber.calls), 1)
         self.assertEqual(transcriber.calls[0], f"https://presigned.test/{audio_key}")
         self.assertEqual(len(queue.utterances[ASSET_ID_1]), 2)
-        self.assertEqual(queue.enqueued, [("index_transcript", True), ("generate_captions", True)])
+        self.assertEqual(queue.enqueued, [("index_transcript", True), ("generate_captions", True), ("synthesize_clip", True)])
         self.assertFalse(queue.moments)
         queue.utterances[ASSET_ID_1].append({**queue.utterances[ASSET_ID_1][0], "is_background": True})
         index_transcript(queue, store, make_job("index_transcript"), {}, self.scratch, embedder=embedder)

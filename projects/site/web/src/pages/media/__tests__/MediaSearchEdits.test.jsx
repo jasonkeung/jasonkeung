@@ -106,6 +106,8 @@ function endpoints(handle = () => undefined) {
     const override = handle(route, request.searchParams, options);
     if (override) return override;
     if (route === '/devices') return reply({ devices: [device] });
+    if (route === '/days/notes') return reply({ notes: [] });
+    if (/^\/assets\/[^/]+\/note$/.test(route)) return reply({ title: '', auto_summary: '', user_note: '' });
     if (route === '/assets') return reply({ assets: [video, photo], next_offset: null });
     if (route === '/assets/clip') return reply(video);
     if (route === '/assets/photo') return reply(photo);
@@ -158,6 +160,19 @@ afterEach(() => {
 });
 
 describe('Media search', () => {
+  it('shows the timed speech behind a visual result', async () => {
+    const user = userEvent.setup();
+    endpoints((route) => route === '/search' && reply({
+      mode: 'keyword', results: [{
+        ...moments[1], metadata: { heard_context: { start_ms: 2000, text: 'Look at the gull.' } },
+      }],
+    }));
+    await start();
+    await user.type(screen.getByRole('searchbox'), 'gull{Enter}');
+    const visual = await screen.findByRole('button', { name: /Play moment, a bird flies past/ });
+    expect(within(visual).getByText('Heard at 0:02 · “Look at the gull.”')).toBeVisible();
+  });
+
   it('shows keyframes, metadata, highlights, and opens an exact moment', async () => {
     const user = userEvent.setup();
     await start();

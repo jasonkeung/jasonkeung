@@ -165,6 +165,7 @@ def main() -> int:
             and (
                 os.getenv("MEDIA_BACKFILL_ON_START") == "1"
                 or os.getenv("MEDIA_PRETRANSLATE_CAPTIONS_ON_START") == "1"
+                or os.getenv("MEDIA_SYNTHESIZE_NOTES_ON_START") == "1"
             )
         ):
             Thread(

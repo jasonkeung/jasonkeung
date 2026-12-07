@@ -76,6 +76,8 @@ function endpoints(handle = () => undefined) {
     const override = handle(route, request.searchParams, options);
     if (override) return override;
     if (route === '/devices') return reply({ devices: [device] });
+    if (route === '/days/notes') return reply({ notes: [] });
+    if (/^\/assets\/[^/]+\/note$/.test(route)) return reply({ title: '', auto_summary: '', user_note: '' });
     if (route === '/assets') return reply({ assets: [video], next_offset: null });
     if (route === '/assets/clip') return reply(video);
     if (route === '/assets/clip/url') return reply({ url: `${storage}/original.mp4` });

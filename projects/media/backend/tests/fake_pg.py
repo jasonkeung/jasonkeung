@@ -6,6 +6,7 @@ import json
 import re
 from collections import defaultdict
 from contextlib import contextmanager
+from datetime import UTC, datetime
 from itertools import count
 from math import hypot
 from uuid import uuid4
@@ -63,7 +64,10 @@ class FakePostgres:
 
     def execute(self, query, params=()):
         sql = " ".join(_render_sql(query).split())
-        if sql.startswith(("SELECT pg_advisory_xact_lock(", "alter table public.media_speakers ")):
+        if sql.startswith((
+            "SELECT pg_advisory_xact_lock(", "alter table public.media_speakers ",
+            "create table if not exists public.media_asset_notes ",
+        )):
             return FakeCursor([])
         if sql.startswith("WITH vector_candidates AS"):
             return FakeCursor(self._search_moments(params))
@@ -93,6 +97,30 @@ class FakePostgres:
                 if row["owner_id"] != owner_id
                 or (row.get("asset_id") not in asset_ids and row.get("edit_id") not in edits)
             ]
+            return FakeCursor([])
+
+        if sql.startswith("SELECT id FROM media_assets WHERE owner_id = %s AND coalesce"):
+            owner_id, day, _ = args
+            candidates = []
+            for asset in self.tables["media_assets"]:
+                if asset["owner_id"] != owner_id:
+                    continue
+                value = asset.get("captured_at") or asset["created_at"]
+                captured = datetime.fromisoformat(value) if isinstance(value, str) else value
+                if captured.astimezone(UTC).date() == day:
+                    candidates.append((captured, asset["id"]))
+            return FakeCursor([{"id": min(candidates)[1]}] if candidates else [])
+
+        if sql.startswith("UPDATE media_jobs SET payload = payload || %s"):
+            payload, owner_id, asset_id, job_type = args
+            for job in self.tables["media_jobs"]:
+                if (
+                    (job["owner_id"], job.get("asset_id"), job["job_type"]) == (owner_id, asset_id, job_type)
+                    and job["status"] in ("queued", "running")
+                ):
+                    job["payload"].update(payload)
+                    if job["status"] == "running":
+                        job["payload"]["refresh_requested"] = True
             return FakeCursor([])
 
         if sql.startswith("UPDATE media_jobs SET payload = payload ||"):
@@ -191,9 +219,17 @@ class FakePostgres:
             and (params["asset_id"] is None or row["asset_id"] == params["asset_id"])
             and (params["source_kind"] is None or row["source_kind"] == params["source_kind"])
         ]
+        summaries = {
+            (row["owner_id"], row["asset_id"]): row["auto_summary"] for row in self.tables["media_asset_notes"]
+        }
+
+        def searchable(row):
+            document = row.get("search_document")
+            return (row["description"] if document is None else document).lower()
+
         terms = re.findall(r"\w+", params["query"].lower())
         lexical = sorted(
-            (row for row in rows if terms and set(terms) <= set(re.findall(r"\w+", row["description"].lower()))),
+            (row for row in rows if terms and set(terms) <= set(re.findall(r"\w+", searchable(row)))),
             key=lambda row: (row["start_ms"], row["id"]),
         )[: params["limit"]]
         lexical_rank = {row["id"]: rank for rank, row in enumerate(lexical, 1)}
@@ -222,10 +258,12 @@ class FakePostgres:
             asset = assets[row["asset_id"]]
             hits.append(
                 {
-                    **{k: v for k, v in row.items() if k != "embedding"},
+                    **{k: v for k, v in row.items() if k not in {"embedding", "search_document"}},
                     "filename": asset["filename"],
                     "captured_at": asset.get("captured_at"),
-                    "exact_lexical": bool(lex and " ".join(terms) in row["description"].lower()),
+                    "location_label": (asset.get("metadata") or {}).get("location_label"),
+                    "clip_summary": summaries.get((row["owner_id"], row["asset_id"])),
+                    "exact_lexical": bool(lex and " ".join(terms) in searchable(row)),
                     "score": (1 / (60 + lex) if lex else 0) + (1 / (60 + vec) if vec else 0),
                 }
             )
@@ -256,6 +294,17 @@ class FakePostgres:
                 row[col] = token[1:-1]
             else:
                 raise NotImplementedError(f"Unsupported value token: {token}")
+        if table_name in {"media_asset_notes", "media_day_notes"}:
+            _, _, returning = conflict.partition(" RETURNING ")
+            date_or_asset = "day_date" if table_name == "media_day_notes" else "asset_id"
+            for existing in self.tables[table_name]:
+                if (existing["owner_id"], existing[date_or_asset]) == (row["owner_id"], row[date_or_asset]):
+                    existing.update(user_note=row["user_note"], updated_at=self.created)
+                    return [self._project(existing, returning)]
+            defaults = {"locations": [], "people_ids": []} if table_name == "media_day_notes" else {"title": ""}
+            row.update(defaults, auto_summary="", updated_at=self.created)
+            self.tables[table_name].append(row)
+            return [self._project(row, returning)]
         if conflict:
             keys = (
                 ("owner_id", "asset_id", "job_type")
@@ -268,6 +317,8 @@ class FakePostgres:
                         existing.update(
                             status="queued", attempts=0, error=None, claimed_at=None, worker_id=None, finished_at=None
                         )
+                        if "payload = EXCLUDED.payload" in conflict:
+                            existing["payload"] = row["payload"]
                     elif table_name == "media_caption_tracks" and "DO UPDATE SET content = EXCLUDED.content" in conflict:
                         existing["content"] = row["content"]
                     return []

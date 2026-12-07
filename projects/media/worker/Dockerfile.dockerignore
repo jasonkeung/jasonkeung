@@ -13,3 +13,4 @@
 !backend/media/providers.py
 !backend/media/schema.py
 !backend/migrations/0083_media_people_and_speaker_decisions.sql
+!backend/migrations/0084_media_living_notes_and_multimodal_search.sql

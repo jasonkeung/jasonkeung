@@ -60,6 +60,7 @@ def test_generate_captions_caches_source_and_translations(queue, job, tmp_path, 
     assert [payload["target_language"] for payload in requests] == ["zh-Hant", "vi"]
     assert all([cue["text"] for cue in payload["cues"]] == ["Good morning", "Good night"] for payload in requests)
     assert client.is_closed
+    queue.request_clip_understanding.assert_called_once_with(job)
     expected = [
         ("en", "Good morning", "Good night"),
         ("zh-Hant", "早晨", "晚安"),
@@ -139,6 +140,7 @@ def test_transcribe_enqueues_captions_after_saving(queue, job, tmp_path, monkeyp
     expected = [call.replace_utterances(job, rows, refresh_index=True)]
     if should_enqueue:
         expected.append(call.enqueue_asset_job(job, "generate_captions", requeue=True))
+    expected.append(call.request_clip_understanding(job))
     assert queue.mock_calls == expected
 
 
@@ -160,3 +162,22 @@ def test_startup_caption_backfill_toggle(queue, job, tmp_path, monkeypatch, enab
         log.assert_called_with("caption_backfill_enqueued", owner=job.owner_id, enqueued=4)
     else:
         queue.enqueue_missing_captions.assert_not_called()
+
+
+@pytest.mark.parametrize(("backfill", "understand", "expected"), [
+    ("0", "1", False), ("1", "0", False), ("1", "1", True),
+])
+def test_startup_notes_backfill_runs_independently_of_audio(queue, job, tmp_path, monkeypatch, backfill, understand, expected):
+    monkeypatch.setenv("MEDIA_SYNTHESIZE_NOTES_ON_START", backfill)
+    monkeypatch.setenv("MEDIA_ENABLE_UNDERSTAND", understand)
+    monkeypatch.setenv("MEDIA_PRETRANSLATE_CAPTIONS_ON_START", "0")
+    queue.library_stats.return_value = {}
+    queue.enqueue_missing_notes.return_value = 3
+    log = Mock()
+
+    assert run_startup_backfill(queue, None, job.owner_id, tmp_path, log, include_audio=False) == {}
+    if expected:
+        queue.enqueue_missing_notes.assert_called_once_with(job.owner_id)
+        log.assert_called_with("notes_backfill_enqueued", owner=job.owner_id, enqueued=3)
+    else:
+        queue.enqueue_missing_notes.assert_not_called()

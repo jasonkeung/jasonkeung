@@ -870,6 +870,7 @@ def transcribe(
     queue.replace_utterances(job, utterances, refresh_index=True)
     if utterances and os.getenv("MEDIA_PRETRANSLATE_CAPTIONS", "1") != "0":
         queue.enqueue_asset_job(job, "generate_captions", requeue=True)
+    queue.request_clip_understanding(job)
 
 
 def index_transcript(
@@ -891,3 +892,4 @@ def index_transcript(
     for moment, embedding in zip(moments, embeddings, strict=True):
         moment["embedding"] = embedding
     queue.replace_moments(job, "transcript", moments)
+    queue.request_clip_understanding(job)

@@ -18,10 +18,10 @@ KEYFRAME_MAX_FRAMES = 20
 KEYFRAME_MAX_WIDTH = 512
 
 VISION_PROMPT = (
-    "You are shown a sequence of video keyframes. Describe each keyframe in order "
-    "with one concise, searchable sentence covering people, setting, objects, "
-    "actions, and mood. Respond with a JSON object of the form "
-    '{"descriptions": ["...", "..."]} with exactly one entry per keyframe, in order.'
+    "Describe each labeled video frame in one searchable sentence grounded only in what is visible. "
+    "Name specific dishes, readable signs, venue details, held objects, actions, and facial expressions "
+    "when visible. Avoid generic captions and do not infer identities, speech, or unseen events. "
+    'Return {"frames": [{"frame": 0, "description": "..."}]} with one entry per supplied frame ID.'
 )
 
 
@@ -108,13 +108,27 @@ class OpenAIVisionDescriber:
         self.client = client or httpx.Client(timeout=120)
 
     def describe(self, frames: list[tuple[int, Path]]) -> list[dict]:
-        if not frames:
-            return []
+        descriptions = {}
+        missing = list(range(len(frames)))
+        for _ in range(2):
+            if not missing:
+                break
+            descriptions.update(self._describe_frames(frames, missing))
+            missing = [index for index in missing if index not in descriptions]
+        if missing:
+            raise MediaError("Vision provider omitted keyframe descriptions")
+        return [
+            {"timestamp_ms": timestamp, "description": descriptions[index]}
+            for index, (timestamp, _) in enumerate(frames)
+        ]
+
+    def _describe_frames(self, frames: list[tuple[int, Path]], indices: list[int]) -> dict[int, str]:
         content: list[dict] = [{"type": "text", "text": VISION_PROMPT}]
-        for _, path in frames:
-            content.append(
-                {"type": "image_url", "image_url": {"url": _jpeg_data_url(path)}}
-            )
+        for index in indices:
+            content.extend([
+                {"type": "text", "text": f"Frame {index}"},
+                {"type": "image_url", "image_url": {"url": _jpeg_data_url(frames[index][1])}},
+            ])
         response = self.client.post(
             f"{self.base_url}/chat/completions",
             headers={"Authorization": f"Bearer {self.api_key}"},
@@ -125,13 +139,30 @@ class OpenAIVisionDescriber:
             },
         )
         response.raise_for_status()
-        payload = response.json()
-        text = payload["choices"][0]["message"]["content"]
-        descriptions = json.loads(text)["descriptions"]
-        return [
-            {"timestamp_ms": timestamp, "description": description}
-            for (timestamp, _), description in zip(frames, descriptions)
-        ]
+        try:
+            result = json.loads(response.json()["choices"][0]["message"]["content"])
+        except (ValueError, KeyError, TypeError, IndexError) as exc:
+            raise MediaError("Vision provider returned invalid JSON") from exc
+        if not isinstance(result, dict):
+            return {}
+        keyed = result.get("frames")
+        legacy = result.get("descriptions")
+        if isinstance(keyed, list):
+            items = [(item.get("frame"), item.get("description")) for item in keyed if isinstance(item, dict)]
+        elif isinstance(legacy, list) and len(legacy) == len(frames) == len(indices):
+            items = zip(indices, legacy, strict=True)
+        else:
+            return {}
+        descriptions = {}
+        duplicates = set()
+        for index, description in items:
+            if type(index) is not int or index not in indices:
+                continue
+            if index in descriptions:
+                duplicates.add(index)
+            if isinstance(description, str) and description.strip():
+                descriptions[index] = description.strip()
+        return {index: text for index, text in descriptions.items() if index not in duplicates}
 
 
 def configured_describer() -> OpenAIVisionDescriber | None:
@@ -186,6 +217,7 @@ def describe_keyframes(
     frames = extract_keyframes(proxy_path, scratch / "keyframes")
     if not frames:
         queue.replace_moments(job, "visual", [])
+        queue.request_clip_understanding(job)
         return
     if describer is None:
         describer = configured_describer()
@@ -212,7 +244,7 @@ def describe_keyframes(
                 "end_ms": max(start_ms + 1, min(start_ms + interval_ms, duration_ms)),
                 "description": description,
                 "embedding": None,
-                "metadata": {"frame_key": frame_keys[start_ms]},
+                "metadata": {"frame_key": frame_keys[start_ms], "visible": description},
             }
         )
     embedder = embedder or configured_embedder()
@@ -221,3 +253,4 @@ def describe_keyframes(
         for moment, embedding in zip(moments, embeddings, strict=True):
             moment["embedding"] = embedding
     queue.replace_moments(job, "visual", moments)
+    queue.request_clip_understanding(job)
