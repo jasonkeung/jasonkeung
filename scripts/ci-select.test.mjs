@@ -42,7 +42,7 @@ test('shared UI and either workspace manifest select both Node workspaces', () =
 });
 
 test('shared Python modules and backend migrations select both Media images', () => {
-  for (const file of ['media/__init__.py', 'media/config.py', 'media/storage.py', 'migrations/standalone_schema.sql']) {
+  for (const file of ['media/__init__.py', 'media/config.py', 'media/indexing.py', 'media/storage.py', 'migrations/standalone_schema.sql']) {
     check([`projects/media/backend/${file}`],
       ['lint', 'media', 'image_api', 'image_worker', 'images'], ['api', 'worker']);
   }

@@ -10,6 +10,7 @@ from worker.jobs.keyframes import (
     OpenAIVisionDescriber,
     describe_keyframes,
     extract_keyframes,
+    _keyframe_timestamps,
 )
 from worker.jobs.transcribe import (
     OpenAITranscriber,
@@ -91,14 +92,16 @@ class FakeQueue:
         self.moments = {}
         self.enqueued = []
 
-    def replace_utterances(self, job, utterances):
+    def replace_utterances(self, job, utterances, *, refresh_index=False):
         self.utterances[job.asset_id] = utterances
+        if refresh_index:
+            self.enqueue_asset_job(job, "index_transcript", requeue=True)
 
     def replace_moments(self, job, source_kind, moments):
         self.moments[(job.asset_id, source_kind)] = moments
 
-    def enqueue_asset_job(self, job, job_type, payload=None):
-        self.enqueued.append((job_type, payload))
+    def enqueue_asset_job(self, job, job_type, payload=None, *, requeue=False):
+        self.enqueued.append((job_type, requeue))
 
 
 class FakeResponse:
@@ -187,16 +190,109 @@ class OpenAITranscriberTest(TestCase):
     def test_auto_selection_falls_back_to_openai(self):
         with patch.dict(
             "os.environ",
-            {
-                "OPENAI_API_KEY": "openai-key",
-                "MEDIA_STT_PROVIDER": "",
-                "MEDIA_STT_API_KEY": "",
-                "DEEPGRAM_API_KEY": "",
-            },
+            {"OPENAI_API_KEY": "openai-key"},
+            clear=True,
         ):
             transcriber = _select_transcriber()
         self.assertIsInstance(transcriber, OpenAITranscriber)
         self.assertEqual(transcriber.api_key, "openai-key")
+
+    def test_auto_selection_prefers_gemini_or_openrouter_over_openai(self):
+        from worker.jobs.transcribe import GeminiTranscriber
+
+        with patch.dict(
+            "os.environ",
+            {
+                "OPENAI_API_KEY": "openai-key",
+                "MEDIA_EMBEDDING_API_KEY": "or-key",
+                "MEDIA_EMBEDDING_BASE_URL": "https://openrouter.ai/api/v1",
+            },
+            clear=True,
+        ):
+            transcriber = _select_transcriber()
+        self.assertIsInstance(transcriber, GeminiTranscriber)
+        self.assertFalse(transcriber.google)
+        self.assertEqual(transcriber.api_key, "or-key")
+        self.assertEqual(transcriber.model, "google/gemini-3.1-flash-lite")
+
+        with patch.dict(
+            "os.environ",
+            {"OPENAI_API_KEY": "openai-key", "GEMINI_API_KEY": "gem-key"},
+            clear=True,
+        ):
+            direct = _select_transcriber()
+        self.assertIsInstance(direct, GeminiTranscriber)
+        self.assertTrue(direct.google)
+        self.assertEqual(direct.api_key, "gem-key")
+        self.assertEqual(direct.model, "gemini-3.1-flash-lite")
+
+    def test_gemini_transcriber_openrouter_and_google_direct(self):
+        from worker.jobs.transcribe import DEFAULT_GEMINI_STT_BASE_URL, GeminiTranscriber
+
+        store = FakeBlobStore()
+        audio_key = f"derivatives/{ASSET_ID_1}/audio.m4a"
+        store.add(audio_key, b"fake-m4a-bytes", "audio/mp4")
+
+        or_client = FakeClient(
+            {
+                "choices": [
+                    {
+                        "message": {
+                            "content": (
+                                '{"language":"en","utterances":['
+                                '{"start_ms":1200,"end_ms":4500,"speaker":"SPEAKER_00","is_background":false,"text":"Hiking trail."},'
+                                '{"start_ms":"00:05.500","end_ms":"00:08","speaker":"SPEAKER_01","is_background":true,"text":"TV chatter"}'
+                                "]}"
+                            )
+                        }
+                    }
+                ]
+            }
+        )
+        with TemporaryDirectory() as scratch:
+            utterances = GeminiTranscriber("or-key", client=or_client).transcribe(
+                store, audio_key, Path(scratch)
+            )
+        self.assertEqual(len(utterances), 2)
+        self.assertEqual(utterances[0]["start_ms"], 1200)
+        self.assertEqual(utterances[0]["end_ms"], 4500)
+        self.assertEqual(utterances[0]["diarization_label"], "SPEAKER_00")
+        self.assertFalse(utterances[0]["is_background"])
+        self.assertEqual(utterances[1]["start_ms"], 5500)
+        self.assertEqual(utterances[1]["end_ms"], 8000)
+        self.assertTrue(utterances[1]["is_background"])
+        url, kwargs = or_client.calls[0]
+        self.assertEqual(url, "https://openrouter.ai/api/v1/chat/completions")
+        self.assertEqual(kwargs["headers"]["Authorization"], "Bearer or-key")
+        self.assertEqual(kwargs["json"]["model"], "google/gemini-3.1-flash-lite")
+
+        google_client = FakeClient(
+            {
+                "candidates": [
+                    {
+                        "content": {
+                            "parts": [
+                                {
+                                    "text": '{"language":"en","utterances":[{"start_ms":0,"end_ms":900,"speaker":"SPEAKER_00","text":"Hello"}]}'
+                                }
+                            ]
+                        }
+                    }
+                ]
+            }
+        )
+        with TemporaryDirectory() as scratch:
+            direct_utterances = GeminiTranscriber(
+                "gem-key", base_url=DEFAULT_GEMINI_STT_BASE_URL, client=google_client
+            ).transcribe(store, audio_key, Path(scratch))
+        self.assertEqual(len(direct_utterances), 1)
+        self.assertEqual(direct_utterances[0]["text"], "Hello")
+        g_url, g_kwargs = google_client.calls[0]
+        self.assertEqual(
+            g_url,
+            "https://generativelanguage.googleapis.com/v1beta/models/gemini-3.1-flash-lite:generateContent",
+        )
+        self.assertEqual(g_kwargs["headers"]["x-goog-api-key"], "gem-key")
 
     def test_auto_selection_prefers_deepgram_when_key_present(self):
         with patch.dict(
@@ -235,10 +331,21 @@ class OpenAITranscriberTest(TestCase):
             )
 
         self.assertEqual(len(queue.utterances[ASSET_ID_1]), 2)
-        moments = queue.moments[(ASSET_ID_1, "transcript")]
-        self.assertEqual(len(moments), 1)
-        self.assertEqual(moments[0]["description"], "Hello world How are you")
-        self.assertIsNone(moments[0]["embedding"])
+        self.assertEqual(queue.enqueued, [("index_transcript", True)])
+        self.assertFalse(queue.moments)
+
+    def test_whisper_normalizes_segment_and_filters_words(self):
+        utterances = OpenAITranscriber._parse(
+            {
+                "language": " ",
+                "segments": [{"start": 1, "end": 0, "text": " kept "}, {"text": " "}],
+                "words": [{"word": "bad", "start": None}],
+            }
+        )
+        self.assertEqual(len(utterances), 1)
+        row = utterances[0]
+        self.assertEqual((row["start_ms"], row["end_ms"], row["text"], row["language"]), (1000, 1001, "kept", "en"))
+        self.assertEqual(row["words"], [])
 
 
 class OpenAIVisionDescriberTest(TestCase):
@@ -325,14 +432,33 @@ class FakeEmbedder:
     def __init__(self):
         self.calls = []
 
-    def embed(self, text):
-        self.calls.append(text)
-        return [0.5] * 1536
+    def embed_batch(self, texts):
+        self.calls.append(texts)
+        return [[0.5] * 1536 for _ in texts]
 
 
 class DescribeKeyframesTest(TestCase):
     def setUp(self):
         self.scratch = Path(self.enterContext(TemporaryDirectory()))
+
+    def test_long_video_spreads_frames_across_duration(self):
+        times = _keyframe_timestamps(630)
+        self.assertEqual(times, [30 * i for i in range(1, 21)])
+        self.assertEqual(_keyframe_timestamps(12), [5, 10])
+
+    def test_no_frame_files_replaces_moments_without_a_vision_provider(self):
+        store = FakeBlobStore()
+        proxy_key = f"derivatives/{ASSET_ID_1}/proxy_720p.mp4"
+        store.add(proxy_key, b"proxy", "video/mp4")
+        queue = FakeQueue()
+        with (
+            patch("worker.jobs.keyframes.probe", return_value={"format": {"duration": "0.5"}}),
+            patch("worker.jobs.keyframes.run_media"),
+            patch("worker.jobs.keyframes.configured_describer") as configure,
+        ):
+            describe_keyframes(queue, store, make_job("describe_keyframes"), {}, self.scratch)
+        self.assertEqual(queue.moments[(ASSET_ID_1, "visual")], [])
+        configure.assert_not_called()
 
     def test_describe_keyframes_end_to_end(self):
         with TemporaryDirectory() as directory:
@@ -368,7 +494,7 @@ class DescribeKeyframesTest(TestCase):
         self.assertGreaterEqual(moments[1]["end_ms"], 10000)
         self.assertLessEqual(moments[1]["end_ms"], 15000)
         self.assertEqual(moments[1]["description"], "scene at 10000")
-        self.assertEqual(embedder.calls, ["scene at 5000", "scene at 10000"])
+        self.assertEqual(embedder.calls, [["scene at 5000", "scene at 10000"]])
 
     def test_describe_keyframes_returns_cleanly_without_proxy(self):
         store = FakeBlobStore()

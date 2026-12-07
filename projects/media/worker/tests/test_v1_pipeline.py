@@ -6,11 +6,15 @@ from unittest import TestCase
 from unittest.mock import patch
 from uuid import UUID
 
+import httpx
+
 from backend.media.storage import Blob
 from worker.jobs.edit_render import render_edit
 from worker.jobs.handlers import generate_proxy
 from worker.jobs.transcribe import (
     DeepgramTranscriber,
+    OpenAIEmbedder,
+    index_transcript,
     chunk_utterances_for_moments,
     transcribe,
 )
@@ -122,11 +126,16 @@ class FakeQueue:
                 "status": "ready",
             }
 
-    def enqueue_asset_job(self, job, job_type, payload=None):
-        self.enqueued.append((job_type, payload))
+    def enqueue_asset_job(self, job, job_type, payload=None, *, requeue=False):
+        self.enqueued.append((job_type, requeue if requeue else payload))
 
-    def replace_utterances(self, job, utterances):
+    def speech_utterances(self, job):
+        return [row for row in self.utterances[job.asset_id] if not row["is_background"]]
+
+    def replace_utterances(self, job, utterances, *, refresh_index=False):
         self.utterances[job.asset_id] = utterances
+        if refresh_index:
+            self.enqueue_asset_job(job, "index_transcript", requeue=True)
 
     def replace_moments(self, job, source_kind, moments):
         self.moments[(job.asset_id, source_kind)] = moments
@@ -164,9 +173,9 @@ class FakeEmbedder:
     def __init__(self):
         self.calls = []
 
-    def embed(self, text):
-        self.calls.append(text)
-        return [0.1] * 1536
+    def embed_batch(self, texts):
+        self.calls.append(texts)
+        return [[0.1] * 1536 for _ in texts]
 
 
 DEEPGRAM_RESPONSE = {
@@ -298,6 +307,64 @@ class TranscribeTest(TestCase):
         )
         self.assertEqual(second["diarization_label"], "SPEAKER_01")
 
+    def test_deepgram_normalizes_language_utterances_and_words(self):
+        rows = DeepgramTranscriber._parse(
+            {
+                "results": {
+                    "channels": [{"detected_language": " "}],
+                    "utterances": [
+                        {
+                            "start": 2,
+                            "end": 1,
+                            "transcript": " keep ",
+                            "words": [
+                                {"word": "bad", "start": None, "end": 2},
+                                {"word": " keep ", "start": 1.99, "end": 2.01},
+                                {"word": " ", "start": 2, "end": 2.01},
+                            ],
+                        },
+                        {"transcript": " "},
+                    ],
+                }
+            }
+        )
+        self.assertEqual(len(rows), 1)
+        self.assertEqual((rows[0]["text"], rows[0]["language"], rows[0]["end_ms"]), ("keep", "en", 2001))
+        self.assertEqual(rows[0]["words"], [{"w": "keep", "start_ms": 2000, "end_ms": 2001}])
+
+    def test_overlap_and_long_utterance_split(self):
+        rows = [{"start_ms": i * 5000, "end_ms": (i + 1) * 5000, "text": str(i)} for i in range(8)]
+        moments = chunk_utterances_for_moments(rows)
+        self.assertEqual([(m["start_ms"], m["end_ms"]) for m in moments], [(0, 25000), (20000, 40000)])
+        words = [{"w": f"word{i}", "start_ms": i * 5000} for i in range(12)]
+        long = {"start_ms": 0, "end_ms": 60000, "text": " ".join(w["w"] for w in words)}
+        for timestamps in (words, []):
+            windows = chunk_utterances_for_moments([{**long, "words": timestamps}])
+            self.assertEqual(
+                [(m["start_ms"], m["end_ms"]) for m in windows], [(0, 30000), (25000, 55000), (50000, 60000)]
+            )
+            self.assertIn("word11", windows[-1]["description"])
+
+    def test_embedding_batches_restore_response_index_order(self):
+        def respond(url, **kwargs):
+            batch = kwargs["json"]["input"]
+            return httpx.Response(
+                200,
+                request=httpx.Request("POST", url),
+                json={
+                    "data": [
+                        {"index": index, "embedding": [int(item)]} for index, item in reversed(list(enumerate(batch)))
+                    ],
+                },
+            )
+
+        with patch("worker.jobs.transcribe.httpx.post", side_effect=respond) as post:
+            embedder = OpenAIEmbedder("key")
+            self.assertEqual(embedder.embed_batch(["0", "1", "2"], batch_size=2), [[0], [1], [2]])
+            self.assertEqual(embedder.embed("3"), [3])
+            self.assertEqual(embedder.embed_batch([]), [])
+        self.assertEqual(post.call_count, 3)
+
     def test_chunk_utterances_splits_on_gap(self):
         utterances = [
             {"start_ms": 0, "end_ms": 1000, "diarization_label": "SPEAKER_00", "text": "a"},
@@ -312,7 +379,7 @@ class TranscribeTest(TestCase):
         self.assertEqual(moments[1]["start_ms"], 9000)
         self.assertEqual(moments[1]["metadata"]["speakers"], ["SPEAKER_01"])
 
-    def test_transcribe_with_embeddings(self):
+    def test_transcribe_enqueues_separate_batched_index_job(self):
         queue = FakeQueue()
         store = FakeBlobStore()
         audio_key = f"derivatives/{ASSET_ID_1}/audio.m4a"
@@ -328,20 +395,24 @@ class TranscribeTest(TestCase):
             queue.assets.get(ASSET_ID_1, {}),
             self.scratch,
             transcriber=transcriber,
-            embedder=embedder,
         )
 
         self.assertEqual(len(transcriber.calls), 1)
         self.assertEqual(transcriber.calls[0], f"https://presigned.test/{audio_key}")
         self.assertEqual(len(queue.utterances[ASSET_ID_1]), 2)
+        self.assertEqual(queue.enqueued, [("index_transcript", True)])
+        self.assertFalse(queue.moments)
+        queue.utterances[ASSET_ID_1].append({**queue.utterances[ASSET_ID_1][0], "is_background": True})
+        index_transcript(queue, store, make_job("index_transcript"), {}, self.scratch, embedder=embedder)
+
         moments = queue.moments[(ASSET_ID_1, "transcript")]
         self.assertEqual(len(moments), 1)
         self.assertEqual(moments[0]["description"], "Hello world How are you")
         self.assertEqual(moments[0]["metadata"]["utterance_count"], 2)
         self.assertEqual(moments[0]["embedding"], [0.1] * 1536)
-        self.assertEqual(embedder.calls, ["Hello world How are you"])
+        self.assertEqual(embedder.calls, [["Hello world How are you"]])
 
-    def test_transcribe_without_embeddings(self):
+    def test_index_transcript_without_embeddings(self):
         queue = FakeQueue()
         store = FakeBlobStore()
         audio_key = f"derivatives/{ASSET_ID_1}/audio.m4a"
@@ -358,6 +429,8 @@ class TranscribeTest(TestCase):
                 self.scratch,
                 transcriber=transcriber,
             )
+
+            index_transcript(queue, store, make_job("index_transcript"), {}, self.scratch)
 
         moments = queue.moments[(ASSET_ID_1, "transcript")]
         self.assertEqual(len(moments), 1)

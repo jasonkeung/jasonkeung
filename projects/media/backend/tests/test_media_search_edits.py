@@ -10,7 +10,10 @@ from fastapi.testclient import TestClient
 from media import auth as media_auth
 from media.captions import format_srt, format_vtt, rebase_utterances_for_clips
 from media.providers import (
+    DecisionReranker,
     EmbeddingProvider,
+    GOOGLE_DECISIONS_URL,
+    OPENROUTER_DECISIONS_URL,
     ProviderNotConfiguredError,
     TranslationProvider,
 )
@@ -94,6 +97,7 @@ class FakeTranslationProvider:
 def setup(monkeypatch):
     monkeypatch.setenv("MEDIA_OWNER_ID", OWNER)
     monkeypatch.delenv("MEDIA_EMBEDDING_API_KEY", raising=False)
+    monkeypatch.setenv("MEDIA_RERANK_ENABLED", "0")
     monkeypatch.delenv("MEDIA_TRANSLATE_API_KEY", raising=False)
     monkeypatch.setattr(media_auth, "verify_supabase_token", _fake_verify)
     db = FakePostgres(created=CREATED)
@@ -121,8 +125,9 @@ def setup(monkeypatch):
                 "asset_id": ASSET_A,
                 "start_ms": 0,
                 "end_ms": 2000,
-                "description": "first words",
+                "description": "hello first words",
                 "source_kind": "transcript",
+                "embedding": VECTOR,
             },
             {
                 "id": str(uuid4()),
@@ -141,6 +146,7 @@ def setup(monkeypatch):
                 "end_ms": 1500,
                 "description": "clip b start",
                 "source_kind": "visual",
+                "embedding": VECTOR,
             },
         ]
     )
@@ -285,13 +291,15 @@ def test_embedding_provider_unconfigured_returns_none(monkeypatch):
 
 
 def test_embedding_provider_embeds():
+    vector = VECTOR * 512
+
     def handler(request):
         assert "/embeddings" in request.url.path
-        return httpx.Response(200, json={"data": [{"embedding": VECTOR}]})
+        return httpx.Response(200, json={"data": [{"embedding": vector}]})
 
     with httpx.Client(transport=httpx.MockTransport(handler)) as http:
         provider = EmbeddingProvider(api_key="k", client=http)
-        assert provider.embed("hello") == VECTOR
+        assert provider.embed("hello") == vector
 
 
 def test_translation_provider_unconfigured_raises(monkeypatch):
@@ -370,6 +378,155 @@ def test_search_scope_enforced_and_query_validated(setup):
     assert client.get("search", params={"q": "x" * 501}, headers=bearer(read)).status_code == 422
 
 
+@pytest.mark.parametrize(
+    ("url", "auth_header", "auth_value", "state_key", "model"),
+    [
+        (OPENROUTER_DECISIONS_URL, "authorization", "Bearer key", "state", "google/gemini-decision-1"),
+        (GOOGLE_DECISIONS_URL, "x-goog-api-key", "key", "input", "gemini-decision-1"),
+    ],
+)
+def test_decision_reranker_uses_noul_and_one_request(url, auth_header, auth_value, state_key, model):
+    calls = []
+
+    def handle(request):
+        calls.append(request)
+        assert str(request.url) == url
+        assert request.headers[auth_header] == auth_value
+        data = json.loads(request.content)
+        assert set(data) == {"model", state_key, "questions"}
+        assert data["model"] == model
+        encoded = json.loads(data[state_key])
+        assert encoded["query"] == "hello"
+        assert encoded["candidates"][0]["id"] == "m0"
+        assert encoded["candidates"][0]["source_kind"] == "transcript"
+        assert encoded["candidates"][0]["filename"] == "clip.mp4"
+        assert encoded["candidates"][0]["start"] == "01:05"
+        assert encoded["candidates"][0]["end"] == "01:10"
+        assert len(encoded["candidates"][0]["text"]) == 600
+        assert all(
+            question["type"] == "noul" and f"'{key}'" in question["instructions"]
+            for key, question in data["questions"].items()
+        )
+        return httpx.Response(
+            200,
+            json={
+                "answers": {
+                    f"m{i}": {"noul": score, "confidence": max(score, 1 - score)}
+                    for i, score in enumerate([0.01, 0.25, 0.7, 0.7, 0.25, 0.19])
+                }
+            },
+        )
+
+    candidates = [
+        {
+            "id": i,
+            "filename": "clip.mp4",
+            "source_kind": "transcript",
+            "start_ms": 65000,
+            "end_ms": 70000,
+            "description": "x" * 800,
+            "score": i / 100,
+            "exact_lexical": i in (0, 4, 5),
+        }
+        for i in range(6)
+    ]
+    with httpx.Client(transport=httpx.MockTransport(handle)) as client:
+        rows = DecisionReranker(api_key="key", base_url=url, client=client).rerank("hello", candidates)
+    assert [(row["id"], row["score"]) for row in rows] == [(3, 0.7), (2, 0.7), (4, 0.25)]
+    assert len(calls) == 1
+
+
+def test_decision_reranker_key_discovery(monkeypatch):
+    for name in (
+        "MEDIA_RERANK_ENABLED",
+        "MEDIA_RERANK_API_KEY",
+        "MEDIA_RERANK_MODEL",
+        "MEDIA_RERANK_BASE_URL",
+        "MEDIA_RERANK_MIN_SCORE",
+        "MEDIA_EMBEDDING_API_KEY",
+        "MEDIA_EMBEDDING_BASE_URL",
+        "OPENROUTER_API_KEY",
+        "GEMINI_API_KEY",
+    ):
+        monkeypatch.delenv(name, raising=False)
+    assert DecisionReranker.from_env() is None
+    monkeypatch.setenv("GEMINI_API_KEY", "google")
+    assert DecisionReranker.from_env().url == GOOGLE_DECISIONS_URL
+    monkeypatch.setenv("OPENROUTER_API_KEY", "router")
+    assert DecisionReranker.from_env().api_key == "router"
+    monkeypatch.setenv("MEDIA_EMBEDDING_API_KEY", "embedding")
+    monkeypatch.setenv("MEDIA_EMBEDDING_BASE_URL", "https://openrouter.ai/api/v1")
+    assert DecisionReranker.from_env().api_key == "embedding"
+    monkeypatch.setenv("MEDIA_RERANK_API_KEY", "explicit")
+    monkeypatch.setenv("MEDIA_RERANK_BASE_URL", GOOGLE_DECISIONS_URL)
+    monkeypatch.setenv("MEDIA_RERANK_MODEL", "custom")
+    provider = DecisionReranker.from_env()
+    assert (provider.api_key, provider.url, provider.model) == ("explicit", GOOGLE_DECISIONS_URL, "custom")
+    monkeypatch.setenv("MEDIA_RERANK_ENABLED", "0")
+    assert DecisionReranker.from_env() is None
+
+
+def test_search_rrf_filters_and_enriches_results(setup):
+    client, _, tables, _, app = setup
+    app.state.media_embedding_provider = FakeEmbeddingProvider([1, 0, 0])
+    rows = tables["media_moments"]
+    rows[0]["embedding"] = [1, 0, 0]
+    rows[1]["embedding"] = [0, 1, 0]
+    rows[2]["embedding"] = [0, 1, 0]
+    token = new_token(client, "catalog:read")["token"]
+    result = client.get("search", params={"q": "hello", "rerank": False}, headers=bearer(token)).json()
+    assert [row["id"] for row in result["results"]] == [rows[0]["id"]]
+    assert result["results"][0]["score"] == pytest.approx(2 / 61)
+    assert result["results"][0]["filename"] == "a.mp4"
+    for params in ({"asset_id": ASSET_B}, {"source_kind": "visual"}):
+        result = client.get("search", params={"q": "hello", **params}, headers=bearer(token)).json()
+        assert result["results"] == []
+
+
+@pytest.mark.parametrize("embedding_fails", [False, True])
+def test_search_reranks_and_falls_back(setup, embedding_fails):
+    client, _, _, _, app = setup
+
+    class Embedding:
+        def embed(self, query):
+            if embedding_fails:
+                raise httpx.ConnectError("unavailable")
+            return VECTOR
+
+    app.state.media_embedding_provider = Embedding()
+    token = new_token(client, "catalog:read")["token"]
+    params = {"q": "hello", "limit": 1}
+    calls = []
+
+    def handle(request):
+        calls.append(request)
+        assert len(json.loads(request.content)["questions"]) == (1 if embedding_fails else 2)
+        return httpx.Response(
+            200,
+            json={
+                "answers": {key: {"noul": 0.05, "confidence": 0.95} for key in json.loads(request.content)["questions"]}
+            },
+        )
+
+    with httpx.Client(transport=httpx.MockTransport(handle)) as http:
+        app.state.media_decision_reranker = DecisionReranker(api_key="key", client=http)
+        body = client.get("search", params=params, headers=bearer(token)).json()
+        mode = "keyword" if embedding_fails else "hybrid"
+        assert body == {"query": "hello", "mode": f"{mode}+rerank", "results": []}
+        assert client.get("search", params={**params, "rerank": False}, headers=bearer(token)).json()["mode"] == mode
+    assert len(calls) == 1
+
+    def timeout(request):
+        raise httpx.ReadTimeout("decisions unavailable")
+
+    for handler in (timeout, lambda request: httpx.Response(200, json={"answers": {}})):
+        with httpx.Client(transport=httpx.MockTransport(handler)) as http:
+            app.state.media_decision_reranker = DecisionReranker(api_key="key", client=http)
+            body = client.get("search", params=params, headers=bearer(token)).json()
+            assert body["mode"] == mode
+            assert len(body["results"]) == 1
+
+
 # --- transcript + asset captions --------------------------------------------
 
 
@@ -390,6 +547,44 @@ def test_transcript_ownership_ordering_and_background_flags(setup):
         f"assets/{ASSET_A}/transcript", params={"include_background": True}, headers=bearer(read)
     ).json()
     assert len(with_background["utterances"]) == 3
+
+
+def test_empty_asset_and_edit_captions_skip_cache_and_translation(setup):
+    client, _, tables, _, _ = setup
+    tables["media_utterances"].clear()
+    edit = create_edit(client, new_token(client, "edits:write")["token"]).json()
+    read = new_token(client, "catalog:read")["token"]
+    for path in (f"assets/{ASSET_A}/captions", f"edits/{edit['id']}/captions"):
+        for format, expected in (("vtt", format_vtt([])), ("srt", format_srt([]))):
+            response = client.get(path, params={"format": format, "language": "es"}, headers=bearer(read))
+            assert response.status_code == 200
+            assert response.json()["content"] == expected
+    assert tables["media_caption_tracks"] == []
+
+
+def test_utterance_updates_invalidate_edit_captions_and_requeue_index(setup):
+    client, _, tables, _, _ = setup
+    edit = create_edit(client, new_token(client, "edits:write")["token"]).json()
+    read = new_token(client, "catalog:read")["token"]
+    write = new_token(client, "annotations:write")["token"]
+    for path in (f"assets/{ASSET_A}/captions", f"edits/{edit['id']}/captions"):
+        assert client.get(path, headers=bearer(read)).status_code == 200
+    assert len(tables["media_caption_tracks"]) == 2
+    utterance_id = tables["media_utterances"][0]["id"]
+    existing = {
+        "owner_id": OWNER,
+        "asset_id": ASSET_A,
+        "job_type": "index_transcript",
+        "status": "succeeded",
+        "attempts": 2,
+    }
+    tables["media_jobs"].append(existing)
+    assert (
+        client.patch(f"utterances/{utterance_id}", json={"is_background": True}, headers=bearer(write)).status_code
+        == 200
+    )
+    assert tables["media_caption_tracks"] == []
+    assert (existing["status"], existing["attempts"]) == ("queued", 0)
 
 
 def test_asset_captions_original_formats_and_cache(setup):

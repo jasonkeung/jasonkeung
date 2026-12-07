@@ -1,9 +1,11 @@
+import logging
 import re
 import secrets
 from base64 import b64decode
 from typing import Annotated, Literal
 from uuid import UUID
 
+import httpx
 import psycopg
 from fastapi import APIRouter, Depends, HTTPException, Path, Query, Request, Response
 from fastapi.routing import APIRoute
@@ -33,7 +35,9 @@ from .auth import (
 from .captions import format_srt, format_vtt, rebase_utterances_for_clips
 from .catalog import AssetRegistration, AssetStatus, MediaType, media_format
 from .config import configured_blob_store
+from .indexing import invalidate_captions, refresh_transcript_index
 from .providers import (
+    DecisionReranker,
     EmbeddingProvider,
     ProviderNotConfiguredError,
     TranslationProvider,
@@ -47,6 +51,7 @@ from .storage import (
     original_key,
 )
 
+LOGGER = logging.getLogger(__name__)
 GET_TTL = 300
 PUT_TTL = 3600
 MAX_UPLOAD_BYTES = 5 * 1024**3 - 5 * 1024**2
@@ -713,6 +718,69 @@ def _attach_moment_proxy_urls(
     return results
 
 
+def _search_moments(db, owner_id, query, vector, source_kind, asset_id, limit):
+    filters = "m.owner_id = %(owner_id)s"
+    if source_kind is not None:
+        filters += " AND m.source_kind = %(source_kind)s"
+    if asset_id is not None:
+        filters += " AND m.asset_id = %(asset_id)s"
+
+    vector_candidates = "SELECT NULL::uuid AS id, NULL::double precision AS distance WHERE false"
+    if vector is not None:
+        vector_candidates = f"""
+            SELECT m.id, m.embedding <=> %(embedding)s::vector AS distance
+            FROM public.media_moments m
+            WHERE {filters} AND m.embedding IS NOT NULL
+            ORDER BY m.embedding <=> %(embedding)s::vector
+            LIMIT %(limit)s
+        """
+    return [
+        dict(row)
+        for row in db.execute(
+            f"""
+            WITH vector_candidates AS ({vector_candidates}),
+            vector_hits AS (
+                SELECT id, 1.0 - distance AS cosine_sim,
+                       row_number() OVER (ORDER BY distance, id) AS rn
+                FROM vector_candidates
+            ),
+            lexical_candidates AS (
+                SELECT m.id, m.start_ms,
+                       ts_rank_cd(m.search_text, websearch_to_tsquery('simple'::regconfig, %(query)s)) AS relevance
+                FROM public.media_moments m
+                WHERE {filters} AND m.search_text @@ websearch_to_tsquery('simple'::regconfig, %(query)s)
+                ORDER BY relevance DESC, m.start_ms, m.id
+                LIMIT %(limit)s
+            ),
+            lexical_hits AS (
+                SELECT id, row_number() OVER (ORDER BY relevance DESC, start_ms, id) AS rn
+                FROM lexical_candidates
+            )
+            SELECT m.id, m.asset_id, m.start_ms, m.end_ms, m.source_kind, m.description, m.metadata,
+                   a.filename, a.captured_at,
+                   l.id IS NOT NULL AND m.search_text @@ phraseto_tsquery('simple'::regconfig, %(query)s)
+                       AS exact_lexical,
+                   (coalesce(1.0 / (60.0 + v.rn), 0.0) + coalesce(1.0 / (60.0 + l.rn), 0.0))
+                       ::double precision AS score
+            FROM vector_hits v FULL JOIN lexical_hits l ON v.id = l.id
+            JOIN public.media_moments m ON m.id = coalesce(v.id, l.id)
+            JOIN public.media_assets a ON a.id = m.asset_id AND a.owner_id = m.owner_id
+            WHERE v.cosine_sim >= 0.20 OR l.id IS NOT NULL
+            ORDER BY score DESC, m.start_ms, m.id
+            LIMIT %(limit)s
+            """,
+            {
+                "owner_id": str(owner_id),
+                "query": query,
+                "embedding": _vector_literal(vector),
+                "source_kind": source_kind,
+                "asset_id": str(asset_id) if asset_id else None,
+                "limit": limit,
+            },
+        ).fetchall()
+    ]
+
+
 @router.get("/search")
 def search_media(
     request: Request,
@@ -722,30 +790,40 @@ def search_media(
     source_kind: Literal["transcript", "visual", "annotation"] | None = None,
     asset_id: UUID | None = None,
     limit: Annotated[int, Query(ge=1, le=50)] = 20,
+    rerank: bool = True,
 ):
+    query = q.strip()
+    if not query:
+        raise HTTPException(422, "Search query must not be empty")
     provider = _embedding_provider(request)
-    vector = provider.embed(q) if provider is not None else None
-    results = [
-        dict(row)
-        for row in db.execute(
-            """
-            SELECT * FROM public.search_media_moments(
-                %s::uuid, %s, %s::vector, %s, %s::uuid, %s
-            )
-            """,
-            (
-                str(principal.owner_id),
-                q,
-                _vector_literal(vector),
-                source_kind,
-                str(asset_id) if asset_id else None,
-                limit,
-            ),
-        ).fetchall()
-    ]
+    try:
+        vector = provider.embed(query) if provider is not None else None
+    except (httpx.HTTPError, httpx.InvalidURL, ValueError) as exc:
+        LOGGER.warning("Media query embedding failed (%s)", type(exc).__name__)
+        vector = None
+    mode = "hybrid" if vector is not None else "keyword"
+    reranker = None
+    if rerank:
+        try:
+            reranker = getattr(request.app.state, "media_decision_reranker", None) or DecisionReranker.from_env()
+        except (httpx.InvalidURL, ValueError) as exc:
+            LOGGER.warning("Media reranker configuration invalid (%s)", type(exc).__name__)
+    stage1_limit = max(limit, 50)
+    results = _search_moments(db, principal.owner_id, query, vector, source_kind, asset_id, stage1_limit)
+    if reranker and results:
+        try:
+            reranked = reranker.rerank(query, results[:40])
+        except (httpx.HTTPError, httpx.InvalidURL, ValueError) as exc:
+            LOGGER.warning("Media reranking failed (%s)", type(exc).__name__)
+        else:
+            results = reranked
+            mode += "+rerank"
+    results = results[:limit]
+    for row in results:
+        row.pop("exact_lexical", None)
     return {
-        "query": q,
-        "mode": "hybrid" if vector is not None else "keyword",
+        "query": query,
+        "mode": mode,
         "results": _attach_moment_proxy_urls(request, principal, db, results),
     }
 
@@ -763,6 +841,58 @@ def get_asset_transcript(
     return {"asset_id": str(asset_id), "utterances": utterances}
 
 
+def _render_caption_track(
+    request,
+    db,
+    principal,
+    *,
+    target,
+    target_id,
+    language,
+    source_language,
+    format,
+    include_background,
+    cues,
+    current_cues=None,
+):
+    resolved_language = language or source_language
+    content = format_vtt([]) if format == "vtt" else format_srt([])
+    if cues:
+        cached = _caption_track(
+            db,
+            principal,
+            asset_id=target_id if target == "asset_id" else None,
+            edit_id=target_id if target == "edit_id" else None,
+            language=resolved_language,
+            format=format,
+            include_background=include_background,
+        )
+        if cached is not None:
+            content = cached["content"]
+        else:
+            source_cues = cues
+            should_cache = True
+            if resolved_language != source_language:
+                cues = _translated_cues(request, _translation_provider(request), cues, resolved_language)
+                if current_cues is not None and current_cues() != source_cues:
+                    should_cache = False
+            content = format_vtt(cues) if format == "vtt" else format_srt(cues)
+            if should_cache:
+                db.execute(
+                    SQL(
+                        """
+                        INSERT INTO media_caption_tracks (
+                            owner_id, {}, language, format, include_background, content
+                        )
+                        VALUES (%s, %s, %s, %s, %s, %s)
+                        ON CONFLICT DO NOTHING
+                        """
+                    ).format(Identifier(target)),
+                    (str(principal.owner_id), str(target_id), resolved_language, format, include_background, content),
+                )
+    return {target: str(target_id), "language": resolved_language, "format": format, "content": content}
+
+
 @router.get("/assets/{asset_id}/captions")
 def get_asset_captions(
     request: Request,
@@ -774,54 +904,25 @@ def get_asset_captions(
     include_background: bool = False,
 ):
     _asset(db, principal, asset_id)
-    utterances = _attach_speakers(db, principal, _utterances(db, principal, asset_id))
-    utterances = _speech(utterances, include_background)
-    source_language = _source_language(utterances)
-    resolved_language = language or source_language
 
-    cached = _caption_track(
+    def _load_asset_cues():
+        rows = _attach_speakers(db, principal, _utterances(db, principal, asset_id))
+        return _speech(rows, include_background)
+
+    utterances = _load_asset_cues()
+    return _render_caption_track(
+        request,
         db,
         principal,
-        asset_id=asset_id,
-        edit_id=None,
-        language=resolved_language,
+        target="asset_id",
+        target_id=asset_id,
+        language=language,
+        source_language=_source_language(utterances),
         format=format,
         include_background=include_background,
+        cues=_cues_from_utterances(utterances),
+        current_cues=lambda: _cues_from_utterances(_load_asset_cues()),
     )
-    if cached is not None:
-        return {
-            "asset_id": str(asset_id),
-            "language": resolved_language,
-            "format": format,
-            "content": cached["content"],
-        }
-
-    cues = _cues_from_utterances(utterances)
-    if resolved_language != source_language:
-        cues = _translated_cues(request, _translation_provider(request), cues, resolved_language)
-    content = format_vtt(cues) if format == "vtt" else format_srt(cues)
-    db.execute(
-        """
-        INSERT INTO media_caption_tracks (
-            owner_id, asset_id, edit_id, language, format, include_background, content
-        )
-        VALUES (%s, %s, NULL, %s, %s, %s, %s)
-        """,
-        (
-            str(principal.owner_id),
-            str(asset_id),
-            resolved_language,
-            format,
-            include_background,
-            content,
-        ),
-    )
-    return {
-        "asset_id": str(asset_id),
-        "language": resolved_language,
-        "format": format,
-        "content": content,
-    }
 
 
 @router.get("/speakers")
@@ -851,6 +952,16 @@ def create_speaker(data: SpeakerCreate, principal: AnnotationWriter, db: Catalog
     return dict(row)
 
 
+def _speaker_asset_ids(db, owner_id, speaker_id):
+    return [
+        str(row["asset_id"])
+        for row in db.execute(
+            "SELECT DISTINCT asset_id FROM media_utterances WHERE owner_id = %s AND speaker_id = %s",
+            (str(owner_id), str(speaker_id)),
+        ).fetchall()
+    ]
+
+
 @router.patch("/speakers/{speaker_id}")
 def update_speaker(
     speaker_id: UUID, data: SpeakerUpdate, principal: AnnotationWriter, db: CatalogDB
@@ -858,29 +969,32 @@ def update_speaker(
     changes = data.model_dump(exclude_unset=True)
     if not changes:
         raise HTTPException(422, "At least one speaker field is required")
-    assignments = SQL(", ").join(
-        SQL("{} = %s").format(Identifier(column)) for column in changes
-    )
-    query = SQL(
-        "UPDATE media_speakers SET {} WHERE owner_id = %s AND id = %s RETURNING *"
-    ).format(assignments)
-    row = db.execute(
-        query,
-        (*changes.values(), str(principal.owner_id), str(speaker_id)),
-    ).fetchone()
-    if row is None:
-        raise HTTPException(404, "Speaker not found")
+    assignments = SQL(", ").join(SQL("{} = %s").format(Identifier(column)) for column in changes)
+    query = SQL("UPDATE media_speakers SET {} WHERE owner_id = %s AND id = %s RETURNING *").format(assignments)
+    with db.transaction():
+        row = db.execute(
+            query,
+            (*changes.values(), str(principal.owner_id), str(speaker_id)),
+        ).fetchone()
+        if row is None:
+            raise HTTPException(404, "Speaker not found")
+        if "name" in changes:
+            asset_ids = _speaker_asset_ids(db, principal.owner_id, speaker_id)
+            invalidate_captions(db, principal.owner_id, asset_ids)
     return dict(row)
 
 
 @router.delete("/speakers/{speaker_id}", status_code=204)
 def delete_speaker(speaker_id: UUID, principal: AnnotationWriter, db: CatalogDB):
-    row = db.execute(
-        "DELETE FROM media_speakers WHERE owner_id = %s AND id = %s RETURNING id",
-        (str(principal.owner_id), str(speaker_id)),
-    ).fetchone()
-    if row is None:
-        raise HTTPException(404, "Speaker not found")
+    with db.transaction():
+        asset_ids = _speaker_asset_ids(db, principal.owner_id, speaker_id)
+        row = db.execute(
+            "DELETE FROM media_speakers WHERE owner_id = %s AND id = %s RETURNING id",
+            (str(principal.owner_id), str(speaker_id)),
+        ).fetchone()
+        if row is None:
+            raise HTTPException(404, "Speaker not found")
+        invalidate_captions(db, principal.owner_id, asset_ids)
 
 
 @router.patch("/utterances/{utterance_id}")
@@ -899,23 +1013,19 @@ def update_utterance(
         if speaker is None:
             raise HTTPException(404, "Speaker not found")
         changes["speaker_id"] = str(speaker_id)
-    assignments = SQL(", ").join(
-        SQL("{} = %s").format(Identifier(column)) for column in changes
-    )
-    query = SQL(
-        "UPDATE media_utterances SET {} WHERE owner_id = %s AND id = %s RETURNING *"
-    ).format(assignments)
-    row = db.execute(
-        query,
-        (*changes.values(), str(principal.owner_id), str(utterance_id)),
-    ).fetchone()
-    if row is None:
-        raise HTTPException(404, "Utterance not found")
-    utterance = dict(row)
-    db.execute(
-        "DELETE FROM media_caption_tracks WHERE owner_id = %s AND asset_id = %s",
-        (str(principal.owner_id), str(utterance["asset_id"])),
-    )
+    assignments = SQL(", ").join(SQL("{} = %s").format(Identifier(column)) for column in changes)
+    query = SQL("UPDATE media_utterances SET {} WHERE owner_id = %s AND id = %s RETURNING *").format(assignments)
+    with db.transaction():
+        row = db.execute(
+            query,
+            (*changes.values(), str(principal.owner_id), str(utterance_id)),
+        ).fetchone()
+        if row is None:
+            raise HTTPException(404, "Utterance not found")
+        utterance = dict(row)
+        asset_id = str(utterance["asset_id"])
+        invalidate_captions(db, principal.owner_id, [asset_id])
+        refresh_transcript_index(db, principal.owner_id, asset_id)
     return utterance
 
 
@@ -1043,62 +1153,34 @@ def get_edit_captions(
     edit = dict(row)
 
     clips = (edit.get("instructions") or {}).get("clips", [])
-    utterances_by_asset: dict[str, list[dict]] = {}
-    all_utterances: list[dict] = []
-    for clip in clips:
-        asset_id = clip["asset_id"]
-        utterances = _utterances(db, principal, UUID(asset_id))
-        utterances_by_asset[asset_id] = utterances
-        all_utterances.extend(utterances)
-    _attach_speakers(db, principal, all_utterances)
-    source_language = _source_language(all_utterances)
-    resolved_language = language or source_language
 
-    cached = _caption_track(
+    def _load_edit_utterances():
+        by_asset: dict[str, list[dict]] = {}
+        combined: list[dict] = []
+        for clip in clips:
+            clip_asset_id = clip["asset_id"]
+            rows = _utterances(db, principal, UUID(clip_asset_id))
+            by_asset[clip_asset_id] = rows
+            combined.extend(rows)
+        _attach_speakers(db, principal, combined)
+        return by_asset, combined
+
+    utterances_by_asset, all_utterances = _load_edit_utterances()
+    return _render_caption_track(
+        request,
         db,
         principal,
-        asset_id=None,
-        edit_id=edit_id,
-        language=resolved_language,
+        target="edit_id",
+        target_id=edit_id,
+        language=language,
+        source_language=_source_language(all_utterances),
         format=format,
         include_background=include_background,
-    )
-    if cached is not None:
-        return {
-            "edit_id": str(edit_id),
-            "language": resolved_language,
-            "format": format,
-            "content": cached["content"],
-        }
-
-    cues = rebase_utterances_for_clips(
-        clips, utterances_by_asset, exclude_background=(not include_background)
-    )
-    if resolved_language != source_language:
-        cues = _translated_cues(request, _translation_provider(request), cues, resolved_language)
-    content = format_vtt(cues) if format == "vtt" else format_srt(cues)
-    db.execute(
-        """
-        INSERT INTO media_caption_tracks (
-            owner_id, asset_id, edit_id, language, format, include_background, content
-        )
-        VALUES (%s, NULL, %s, %s, %s, %s, %s)
-        """,
-        (
-            str(principal.owner_id),
-            str(edit_id),
-            resolved_language,
-            format,
-            include_background,
-            content,
+        cues=rebase_utterances_for_clips(clips, utterances_by_asset, exclude_background=not include_background),
+        current_cues=lambda: rebase_utterances_for_clips(
+            clips, _load_edit_utterances()[0], exclude_background=not include_background
         ),
     )
-    return {
-        "edit_id": str(edit_id),
-        "language": resolved_language,
-        "format": format,
-        "content": content,
-    }
 
 
 # Hosted Streamable HTTP MCP endpoint (POST /mcp). Imported last so that

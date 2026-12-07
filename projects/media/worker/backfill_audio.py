@@ -16,6 +16,7 @@ Dry-run (the default) only reports how many videos are eligible.
 from __future__ import annotations
 
 import argparse
+import json
 import os
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -28,6 +29,7 @@ from backend.media.config import configured_blob_store
 from backend.media.storage import BlobStore, StorageError, derivative_key
 from worker.jobs.proxy import M4A, video_derivatives
 from worker.jobs.source import RANGE_BYTES, MediaError, ensure_space
+from worker.jobs.transcribe import configured_embedder
 from worker.queue import Job, MediaQueue
 
 
@@ -111,11 +113,15 @@ def backfill(
     apply: bool = False,
     scratch: Path,
     on_error=None,
+    retry_failed: bool = False,
 ) -> dict[str, int]:
     eligible = eligible_assets(queue, owner_id, limit=limit)
     processed = silent = failed = 0
+    retried_failed = 0
     if apply:
         assert store is not None
+        if retry_failed:
+            retried_failed = queue.retry_failed_indexing_jobs(owner_id)
         for asset_id, proxy_key in eligible:
             with TemporaryDirectory(dir=scratch) as workdir:
                 try:
@@ -132,11 +138,28 @@ def backfill(
                     processed += 1
                 else:
                     silent += 1
+        for kind, job_type, flag in (
+            ("audio", "transcribe", "MEDIA_ENABLE_TRANSCRIBE"),
+            ("proxy", "describe_keyframes", "MEDIA_ENABLE_KEYFRAMES"),
+        ):
+            if os.getenv(flag, "1") != "0":
+                for asset_id in queue.assets_missing_job(owner_id, kind, job_type):
+                    queue.enqueue_asset_job(_job(owner_id, asset_id), job_type)
+        for asset_id in queue.assets_missing_transcript_index(
+            owner_id, require_embeddings=configured_embedder() is not None
+        ):
+            queue.enqueue_asset_job(
+                _job(owner_id, asset_id),
+                "index_transcript",
+                requeue=True,
+                requeue_failed=retry_failed,
+            )
     return {
         "eligible": len(eligible),
         "processed": processed,
         "silent": silent,
         "failed": failed,
+        "retried_failed": retried_failed,
     }
 
 
@@ -148,6 +171,7 @@ def run_startup_backfill(
     logger,
 ) -> dict[str, int]:
     """Run one apply backfill, logging structured events and surviving failures."""
+    logger("library_stats", owner=str(owner_id), **queue.library_stats(owner_id))
     logger("backfill_started", owner=str(owner_id))
     summary = backfill(
         queue,
@@ -155,9 +179,8 @@ def run_startup_backfill(
         owner_id,
         apply=True,
         scratch=scratch,
-        on_error=lambda asset_id, error: logger(
-            "backfill_asset_failed", asset_id=str(asset_id), error=error
-        ),
+        retry_failed=os.getenv("MEDIA_RETRY_FAILED_ON_START") == "1",
+        on_error=lambda asset_id, error: logger("backfill_asset_failed", asset_id=str(asset_id), error=error),
     )
     logger("backfill_complete", **summary)
     return summary
@@ -179,8 +202,9 @@ def main() -> int:
         "--limit",
         type=int,
         default=100,
-        help="Maximum number of videos to consider (default: 100)",
+        help="Maximum number of audio extractions (default: 100)",
     )
+    parser.add_argument("--retry-failed", action="store_true", help="Reset failed indexing jobs with --apply")
     args = parser.parse_args()
 
     try:
@@ -200,6 +224,7 @@ def main() -> int:
             TemporaryDirectory(prefix="media-backfill-audio-") as scratch_root,
         ):
             queue = MediaQueue(conn)
+            print(json.dumps({"event": "library_stats", **queue.library_stats(args.owner_id)}), flush=True)
             store = configured_blob_store() if args.apply else None
             summary = backfill(
                 queue,
@@ -207,6 +232,7 @@ def main() -> int:
                 args.owner_id,
                 limit=args.limit,
                 apply=args.apply,
+                retry_failed=args.retry_failed,
                 scratch=Path(scratch_root),
             )
     except (psycopg.Error, StorageError, MediaError) as exc:
@@ -218,7 +244,7 @@ def main() -> int:
     if args.apply:
         print(
             f"Eligible: {summary['eligible']}  processed: {summary['processed']}"
-            f"  silent-skipped: {summary['silent']}  failed: {summary['failed']}"
+            f"  silent-skipped: {summary['silent']}  failed: {summary['failed']}  retried-failed: {summary['retried_failed']}"
         )
     else:
         print(f"Eligible videos: {summary['eligible']}")

@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
+import json
 import re
 from collections import defaultdict
 from contextlib import contextmanager
+from math import hypot
 from uuid import uuid4
 
 from psycopg.sql import Composable, Identifier, SQL
@@ -55,15 +57,45 @@ class FakePostgres:
     def connection(self):
         yield self
 
+    transaction = connection
+
     def execute(self, query, params=()):
         sql = " ".join(_render_sql(query).split())
+        if sql.startswith("WITH vector_candidates AS"):
+            return FakeCursor(self._search_moments(params))
         args = [_unwrap(p) for p in (params or ())]
 
         if "register_media_asset(" in sql:
             return FakeCursor([self._register_media_asset(args)])
 
-        if "search_media_moments(" in sql:
-            return FakeCursor(self._search_media_moments(args))
+        if sql.startswith("DELETE FROM media_caption_tracks c"):
+            owner_id, asset_ids, _, _ = args
+            edits = {
+                row["id"]
+                for row in self.tables["media_edits"]
+                if row["owner_id"] == owner_id
+                and (
+                    row.get("asset_id") in asset_ids
+                    or any(clip["asset_id"] in asset_ids for clip in row["instructions"].get("clips", []))
+                )
+            }
+            self.tables["media_caption_tracks"][:] = [
+                row
+                for row in self.tables["media_caption_tracks"]
+                if row["owner_id"] != owner_id
+                or (row.get("asset_id") not in asset_ids and row.get("edit_id") not in edits)
+            ]
+            return FakeCursor([])
+
+        if sql.startswith("UPDATE media_jobs SET payload = payload ||"):
+            for job in self.tables["media_jobs"]:
+                if (
+                    [job["owner_id"], job.get("asset_id")] == args
+                    and job.get("job_type") == "index_transcript"
+                    and job.get("status") == "running"
+                ):
+                    job["payload"]["refresh_requested"] = True
+            return FakeCursor([])
 
         if sql.startswith("INSERT INTO "):
             return FakeCursor(self._insert(sql, args))
@@ -125,20 +157,57 @@ class FakePostgres:
         )
         return asset
 
-    def _search_media_moments(self, args: list) -> list[dict]:
-        owner_id, _q, _embedding, source_kind, asset_id, limit = args
+    def _search_moments(self, params: dict) -> list[dict]:
+        assets = {row["id"]: row for row in self.tables["media_assets"]}
         rows = [
             row
             for row in self.tables["media_moments"]
-            if row.get("owner_id") == owner_id
+            if row["owner_id"] == params["owner_id"]
+            and (params["asset_id"] is None or row["asset_id"] == params["asset_id"])
+            and (params["source_kind"] is None or row["source_kind"] == params["source_kind"])
         ]
-        if asset_id is not None:
-            rows = [row for row in rows if row.get("asset_id") == asset_id]
-        if source_kind is not None:
-            rows = [row for row in rows if row.get("source_kind") == source_kind]
-        return rows[:limit]
+        terms = re.findall(r"\w+", params["query"].lower())
+        lexical = sorted(
+            (row for row in rows if terms and set(terms) <= set(re.findall(r"\w+", row["description"].lower()))),
+            key=lambda row: (row["start_ms"], row["id"]),
+        )[: params["limit"]]
+        lexical_rank = {row["id"]: rank for rank, row in enumerate(lexical, 1)}
+        vector_rank = {}
+        if params["embedding"]:
+            vector = json.loads(params["embedding"])
+            vector_hits = sorted(
+                (
+                    (
+                        sum(a * b for a, b in zip(vector, row["embedding"], strict=True))
+                        / (hypot(*vector) * hypot(*row["embedding"])),
+                        row["id"],
+                    )
+                    for row in rows
+                    if row.get("embedding")
+                ),
+                reverse=True,
+            )[: params["limit"]]
+            vector_rank = {hit_id: (rank, similarity) for rank, (similarity, hit_id) in enumerate(vector_hits, 1)}
+        hits = []
+        for row in rows:
+            lex = lexical_rank.get(row["id"])
+            vec, similarity = vector_rank.get(row["id"], (None, 0))
+            if lex is None and similarity < 0.20:
+                continue
+            asset = assets[row["asset_id"]]
+            hits.append(
+                {
+                    **{k: v for k, v in row.items() if k != "embedding"},
+                    "filename": asset["filename"],
+                    "captured_at": asset.get("captured_at"),
+                    "exact_lexical": bool(lex and " ".join(terms) in row["description"].lower()),
+                    "score": (1 / (60 + lex) if lex else 0) + (1 / (60 + vec) if vec else 0),
+                }
+            )
+        return sorted(hits, key=lambda row: (-row["score"], row["start_ms"], row["id"]))[: params["limit"]]
 
     def _insert(self, sql: str, args: list) -> list[dict]:
+        sql, _, conflict = sql.partition(" ON CONFLICT ")
         match = re.match(
             r"INSERT INTO (\w+) \(([^)]+)\) VALUES \(([^)]+)\)(?: RETURNING (.+))?$",
             sql,
@@ -159,6 +228,21 @@ class FakePostgres:
                 row[col] = token[1:-1]
             else:
                 raise NotImplementedError(f"Unsupported value token: {token}")
+        if conflict:
+            keys = (
+                ("owner_id", "asset_id", "job_type")
+                if table_name == "media_jobs"
+                else ("owner_id", "asset_id", "edit_id", "language", "format", "include_background")
+            )
+            for existing in self.tables[table_name]:
+                if all(existing.get(key) == row.get(key) for key in keys):
+                    if table_name == "media_jobs" and existing.get("status") in ("succeeded", "failed"):
+                        existing.update(
+                            status="queued", attempts=0, error=None, claimed_at=None, worker_id=None, finished_at=None
+                        )
+                    return []
+        if table_name == "media_jobs":
+            row.setdefault("status", "queued")
         self.tables[table_name].append(row)
         if not returning:
             return []
@@ -263,7 +347,7 @@ class FakePostgres:
 
     @staticmethod
     def _project(row: dict, cols_raw: str) -> dict:
-        cols_raw = cols_raw.strip()
+        cols_raw = cols_raw.strip().removeprefix("DISTINCT ")
         if cols_raw == "*":
             return dict(row)
         cols = [c.strip() for c in cols_raw.split(",")]

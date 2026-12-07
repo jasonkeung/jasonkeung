@@ -101,6 +101,7 @@ def utterance(
 
 @pytest.fixture
 def setup(monkeypatch):
+    monkeypatch.setenv("MEDIA_RERANK_ENABLED", "0")
     monkeypatch.setenv("MEDIA_OWNER_ID", OWNER)
     monkeypatch.delenv("MEDIA_EMBEDDING_API_KEY", raising=False)
     monkeypatch.delenv("MEDIA_TRANSLATE_API_KEY", raising=False)
@@ -277,8 +278,8 @@ def test_tools_list_lists_all_ten_tools(setup):
 def test_tools_call_search_media(setup):
     client, _, _, _, _ = setup
     read = new_token(client, "catalog:read")["token"]
-    data = tool_data(tool_call(client, read, "search_media", {"query": "hello"}))
-    assert data["query"] == "hello"
+    data = tool_data(tool_call(client, read, "search_media", {"query": "first", "rerank": False}))
+    assert data["query"] == "first"
     assert data["mode"] in ("keyword", "hybrid")
     assert len(data["results"]) >= 1
 

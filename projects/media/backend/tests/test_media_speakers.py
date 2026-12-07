@@ -416,3 +416,26 @@ def test_edit_captions_use_resolved_speaker_names(setup):
     response = client.get(f"edits/{edit['id']}/captions", headers=bearer(read))
     assert response.status_code == 200, response.text
     assert "Alex: clip b start" in response.json()["content"]
+
+
+def test_speaker_changes_invalidate_asset_and_edit_captions(setup):
+    client, _, tables, _, _ = setup
+    write = new_token(client, "edits:write", "annotations:write")["token"]
+    read = new_token(client, "catalog:read")["token"]
+    edit = client.post(
+        "edits",
+        headers=bearer(write),
+        json={"title": "Cut", "clips": [{"asset_id": ASSET_B, "start_ms": 0, "end_ms": 1500}]},
+    ).json()
+    targets = (f"assets/{ASSET_B}/captions", f"edits/{edit['id']}/captions")
+    for path in targets:
+        assert client.get(path, headers=bearer(read)).status_code == 200
+    assert len(tables["media_caption_tracks"]) == 2
+    assert (
+        client.patch(f"speakers/{SPEAKER_ALEX}", json={"name": "Alexandra"}, headers=bearer(write)).status_code == 200
+    )
+    assert tables["media_caption_tracks"] == []
+    for path in targets:
+        assert "Alexandra:" in client.get(path, headers=bearer(read)).json()["content"]
+    assert client.delete(f"speakers/{SPEAKER_ALEX}", headers=bearer(write)).status_code == 204
+    assert tables["media_caption_tracks"] == []
