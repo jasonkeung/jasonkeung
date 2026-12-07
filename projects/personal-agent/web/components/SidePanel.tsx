@@ -19,9 +19,9 @@ const RunTranscript = lazy(() => import('./RunsPanel.js'));
 export type SurfaceTab = 'transcript' | 'whiteboard' | 'apps' | 'computer';
 export type PanelSelection = { tab: SurfaceTab; runId?: string; widget?: { title: string; render: ReactNode } };
 
-export function SidePanel({ channelId, client, selection, select, close, revision, agents, ownerId, workspaceOwner, theme, docked }: {
+export function SidePanel({ channelId, client, selection, select, close, revision, agents, ownerId, workspaceOwner, theme, docked, focusToken }: {
   channelId: string; client: Client; selection: PanelSelection; select: (next: PanelSelection) => void; close: () => void;
-  revision: number; agents: Agent[]; ownerId?: string; workspaceOwner?: boolean; theme: Theme; docked: boolean;
+  revision: number; agents: Agent[]; ownerId?: string; workspaceOwner?: boolean; theme: Theme; docked: boolean; focusToken?: number;
 }) {
   const [surfaces, setSurfaces] = useState<ChannelSurface[]>();
   const [error, setError] = useState('');
@@ -30,6 +30,7 @@ export function SidePanel({ channelId, client, selection, select, close, revisio
   const path = `/channels/${channelId}/surfaces`;
   const tab = selection.tab;
   const title = selection.widget?.title ?? (selection.runId && tab === 'transcript' ? 'Run transcript' : 'Channel surfaces');
+  const drawerCloseLabel = selection.widget ? 'Close dialog' : selection.runId && tab === 'transcript' ? 'Close transcript' : 'Close side panel';
   useEffect(() => {
     const controller = new AbortController();
     client.request<ChannelSurface[]>(path, 'GET', undefined, controller.signal).then(result => {
@@ -42,7 +43,7 @@ export function SidePanel({ channelId, client, selection, select, close, revisio
     });
     return () => controller.abort();
   }, [client, path, revision, reload]);
-  useEffect(() => { if (docked) titleRef.current?.focus(); }, [docked]);
+  useEffect(() => { if (docked) titleRef.current?.focus(); }, [docked, focusToken]);
 
   async function write(method: string, input: unknown, id?: string) {
     const result = await client.request<ChannelSurface>(id ? `${path}/${id}` : path, method, input);
@@ -98,16 +99,16 @@ export function SidePanel({ channelId, client, selection, select, close, revisio
   if (docked) return <aside className="surface-dock" aria-label={title} onKeyDown={event => {
     if (event.key === 'Escape' && !event.defaultPrevented) close();
   }}>
-    <header className="runs-heading"><h2 ref={titleRef} tabIndex={-1}>{title}</h2>
-      <Button size="icon" variant="ghost" aria-label="Close side panel" onClick={close}><X aria-hidden="true" /></Button>
+    <header className="surface-heading"><h2 ref={titleRef} tabIndex={-1}>{title}</h2>
+      <Button size="icon" variant="ghost" aria-label="Close side panel" title="Close side panel" onClick={close}><X aria-hidden="true" /></Button>
     </header>
     {body}
   </aside>;
 
   return <Dialog open onOpenChange={open => { if (!open) close(); }}>
     <DialogContent className="transcript-drawer surface-drawer" showCloseButton={false} initialFocus="content">
-      <header className="runs-heading"><DialogTitle>{title}</DialogTitle>
-        <DialogClose className="surface-close" aria-label={selection.widget ? 'Close dialog' : selection.runId && tab === 'transcript' ? 'Close transcript' : 'Close side panel'}
+      <header className="surface-heading"><DialogTitle>{title}</DialogTitle>
+        <DialogClose className="surface-close" aria-label={drawerCloseLabel} title={drawerCloseLabel}
           variant="ghost" size="icon"><X aria-hidden="true" /></DialogClose>
       </header>
       {body}
