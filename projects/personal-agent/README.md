@@ -31,7 +31,7 @@ docker run --rm -p 127.0.0.1:3030:3030 -v personal-agent-data:/app/.data \
   -e PERSONAL_AGENT_ALLOW_INSECURE_LOCAL_AUTH=1 personal-agent
 ```
 
-Open http://localhost:3030 for the PWA. The Docker image runs with `NODE_ENV=production` and requires a non-blank `PERSONAL_AGENT_AUTH_TOKEN`. Use `-e PERSONAL_AGENT_AUTH_TOKEN` with an exported token for authenticated deployments. The opt-out shown above is for unauthenticated local Docker runs bound to loopback. The PWA prompts for the token and keeps it in local storage until you sign out. Open `/#token=<URL-encoded-token>` for one-tap sign-in. The PWA clears the fragment as soon as it reads it. API clients use the `Authorization: Bearer …` header.
+Open http://localhost:3030 for the PWA. The Docker image runs with `NODE_ENV=production` and requires either a non-blank `PERSONAL_AGENT_AUTH_TOKEN` or the Supabase Auth configuration below. Use `-e PERSONAL_AGENT_AUTH_TOKEN` with an exported token for authenticated deployments. The opt-out shown above is for unauthenticated local Docker runs bound to loopback. In token mode, the PWA prompts for the token and keeps it in local storage until you sign out. Open `/#token=<URL-encoded-token>` for one-tap sign-in. The PWA clears the fragment as soon as it reads it. API clients use the `Authorization: Bearer …` header.
 
 ## Scripts
 
@@ -49,7 +49,11 @@ npm run typecheck -w @jasonkeung/personal-agent
 | --- | --- | --- |
 | `PORT` | `3030` | HTTP server port |
 | `HOST` | `0.0.0.0` | HTTP bind host |
-| `PERSONAL_AGENT_AUTH_TOKEN` | _(unset in dev)_ | Bearer token gating `/api/*`. Required when `NODE_ENV=production`. |
+| `PERSONAL_AGENT_AUTH_TOKEN` | _(unset in dev)_ | Bearer token gating `/api/*`. Required in production when Supabase Auth is unconfigured. |
+| `SUPABASE_URL` | _(unset)_ | Supabase project URL for Google Sign-In. |
+| `SUPABASE_ANON_KEY` | _(unset)_ | Browser-visible legacy anon key. Falls back to `SUPABASE_PUBLISHABLE_KEY`. |
+| `PERSONAL_AGENT_OWNER_ID` | _(unset)_ | Workspace owner's Supabase Auth user UUID. Falls back to `SUPABASE_OWNER_ID`. |
+| `SUPABASE_JWT_SECRET` | _(unset)_ | Optional server-only secret for local HS256 verification. When unset, legacy HS256 tokens are validated by Supabase Auth. |
 | `PERSONAL_AGENT_ALLOW_INSECURE_LOCAL_AUTH` | _(unset)_ | Set to `1` to allow a local production-mode Docker run without a token. |
 | `PERSONAL_AGENT_DATA_DIR` | `./.data` | Local JSON persistence path when `DATABASE_URL` is unset |
 | `DATABASE_URL` | _(unset)_ | PostgreSQL connection string for runtime storage and migrations |
@@ -67,6 +71,8 @@ npm run typecheck -w @jasonkeung/personal-agent
 | `BOAT_DEV_HARNESS` | `codex` | Initial harness for Main Dev |
 | `BOAT_DEFAULT_MODEL` | _(unset)_ | Optional model override for Boat prompts |
 | `BOAT_DEFAULT_REASONING_EFFORT` | _(unset)_ | Optional reasoning effort override for Boat prompts |
+
+Enable the Google provider in Supabase Auth and add `https://agent.jasonkeung.com/` to **Authentication → URL Configuration → Redirect URLs**. Set the project URL, public key and owner UUID at runtime to enable browser Google Sign-In. Keep `PERSONAL_AGENT_AUTH_TOKEN` configured for CLI, MCP and automation clients that use it. Invited members continue to use their workspace credentials.
 
 ## Agents
 

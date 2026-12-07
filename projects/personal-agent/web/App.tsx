@@ -1,5 +1,8 @@
 import { lazy, Suspense, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type FormEvent } from 'react';
 import { Button } from '@jasonkeung/design-system/button';
+import { Card, CardContent } from '@jasonkeung/design-system/card';
+import type { Session } from '@supabase/supabase-js';
+import { createBrowserAuth, loadAuthConfig, readOAuthError, type BrowserAuth } from './auth.js';
 import { Input } from '@jasonkeung/design-system/input';
 import { ChevronLeft, Hash, PanelLeft, Sparkles } from 'lucide-react';
 import type { Agent, AgentCreation, AgentUpdate, Channel, VoiceConfig } from '../shared/domain.js';
@@ -27,6 +30,42 @@ function TokenForm({ onToken }: { onToken: (token: string) => void }) {
       </form>
     </main>
   );
+}
+
+const accessDenied = 'This Google account does not have access to this workspace.';
+
+function AuthGate({ auth, deniedEmail, denied, initialError, onSignOut }: {
+  auth: BrowserAuth; deniedEmail?: string; denied: boolean; initialError: string; onSignOut: () => Promise<void>;
+}) {
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState(initialError);
+
+  async function submit() {
+    setBusy(true);
+    setError('');
+    try {
+      if (denied) await onSignOut();
+      else await auth.signInWithGoogle();
+    } catch (failure) {
+      setError(errorMessage(failure));
+      setBusy(false);
+    }
+  }
+
+  return <main className="workspace-gate">
+    <Card className="w-full max-w-sm">
+      <CardContent className="form-stack">
+        <Brand />
+        <h1>{denied ? 'Access denied' : 'Sign in'}</h1>
+        <p>{denied ? accessDenied : 'Sign in with Google to open your workspace.'}</p>
+        {deniedEmail && <p className="break-all text-muted-foreground">{deniedEmail}</p>}
+        <Button size="lg" className="mt-2 min-h-11" disabled={busy} onClick={submit}>
+          {denied ? (busy ? 'Signing out…' : 'Sign out') : (busy ? 'Opening Google…' : 'Sign in with Google')}
+        </Button>
+        {error && <p role="alert">{error}</p>}
+      </CardContent>
+    </Card>
+  </main>;
 }
 
 function JoinForm({ code, onJoin }: { code: string; onJoin: (result: { token: string; channelId: string }) => void }) {
@@ -98,22 +137,55 @@ function readDestination() {
   return { channel: params.get('channel') ?? '', thread: params.get('thread') ?? undefined };
 }
 
+function cleanupPushSubscription(activeClient?: ReturnType<typeof createClient>) {
+  if (!('serviceWorker' in navigator) || !('PushManager' in window)) return;
+  void navigator.serviceWorker.ready
+    .then(registration => registration.pushManager.getSubscription())
+    .then(async subscription => {
+      if (!subscription) return;
+      if (activeClient) {
+        await activeClient.request('/push/subscriptions', 'DELETE', { endpoint: subscription.endpoint }).catch(() => undefined);
+      }
+      await subscription.unsubscribe().catch(() => undefined);
+    })
+    .catch(() => undefined);
+}
+
 export function App() {
   const [theme, changeTheme] = useTheme();
-  const [token, setToken] = useState<string>();
+  const [storedToken, setToken] = useState<string>();
+  const [auth, setAuth] = useState<{ mode: 'token' } | { mode: 'supabase'; browser: BrowserAuth }>();
+  const [authRetry, setAuthRetry] = useState(0);
+  const [session, setSession] = useState<Session | null>(null);
+  const [oauthError, setOAuthError] = useState('');
+  const [authError, setAuthError] = useState('');
+  const [denied, setDenied] = useState(false);
+  const browser = auth?.mode === 'supabase' ? auth.browser : undefined;
+  const supabaseSession = browser && !storedToken ? session : null;
+  const token = storedToken || supabaseSession?.access_token || '';
+  const sessionUserId = supabaseSession?.user.id;
+  const authReady = !!auth && storedToken !== undefined;
+  const ready = authReady && (!browser || !!token);
   useLayoutEffect(() => {
     setToken(readToken());
+    const signInError = readOAuthError();
+    if (signInError) setOAuthError(signInError);
+  }, []);
+  useEffect(() => {
+    if (!ready) return;
     const url = new URL(window.location.href);
     if (!url.searchParams.has('channel') && !url.searchParams.has('thread')) return;
     url.searchParams.delete('channel');
     url.searchParams.delete('thread');
     window.history.replaceState(window.history.state, '', url.pathname + url.search + url.hash);
-  }, []);
+  }, [ready]);
   const [invite, setInvite] = useState(() => new URLSearchParams(window.location.search).get('invite'));
-  const joining = !!invite && token === '';
+  const joining = !!invite && authReady && (!token || denied);
   const [locked, setLocked] = useState(false);
   const [error, setError] = useState('');
   const [data, setData] = useState(emptyWorkspace);
+  const openingWorkspace = !authReady || (!!supabaseSession && !denied && data === emptyWorkspace && !error);
+  const workspaceVisible = !openingWorkspace && !joining && !locked && !denied && (!browser || !!token);
   const [destination, setDestination] = useState(readDestination);
   const [revision, setRevision] = useState(0);
   const [sidebar, setSidebar] = useState(true);
@@ -126,8 +198,36 @@ export function App() {
   const workspace = useRef<HTMLDivElement>(null);
   const mobileHeading = useRef<HTMLHeadingElement>(null);
   const previousView = useRef(showChannels);
-  const client = useMemo(() => createClient(token ?? ''), [token]);
+  const previousSessionUserId = useRef<string | undefined>(undefined);
+  const client = useMemo(() => createClient(storedToken ?? '', storedToken ? undefined : browser), [browser, storedToken]);
   const refresh = useCallback(() => setRevision(value => value + 1), []);
+
+  useEffect(() => {
+    const controller = new AbortController();
+    const { signal } = controller;
+    setAuthError('');
+    void loadAuthConfig(signal).then(async config => {
+      if (signal.aborted) return;
+      if (config.mode === 'token') {
+        setAuth(config);
+        return;
+      }
+      const browser = await createBrowserAuth(config.supabaseUrl, config.supabaseAnonKey, setSession, signal);
+      if (!signal.aborted) setAuth({ mode: 'supabase', browser });
+    }).catch(failure => {
+      if (signal.aborted) return;
+      setAuthError(errorMessage(failure));
+      controller.abort();
+    });
+    return () => controller.abort();
+  }, [authRetry]);
+
+  useEffect(() => {
+    if (previousSessionUserId.current && !sessionUserId) cleanupPushSubscription();
+    previousSessionUserId.current = sessionUserId;
+    setDenied(false);
+    setData(emptyWorkspace);
+  }, [sessionUserId, storedToken]);
 
   useEffect(() => {
     const query = window.matchMedia?.(mobileQuery);
@@ -151,36 +251,30 @@ export function App() {
       viewport.removeEventListener('resize', resize);
       shell.style.removeProperty('--visible-height');
     };
-  }, [locked, mobile]);
+  }, [mobile, workspaceVisible]);
 
   useLayoutEffect(() => {
     if (mobile && previousView.current !== showChannels) mobileHeading.current?.focus({ preventScroll: true });
     previousView.current = showChannels;
   }, [mobile, showChannels]);
 
-  const signOut = useCallback((preserveDestination = false) => {
-    const activeClient = client;
-    if ('serviceWorker' in navigator && 'PushManager' in window) {
-      void navigator.serviceWorker.ready
-        .then(registration => registration.pushManager.getSubscription())
-        .then(async subscription => {
-          if (!subscription) return;
-          await activeClient.request('/push/subscriptions', 'DELETE', { endpoint: subscription.endpoint }).catch(() => undefined);
-          await subscription.unsubscribe().catch(() => undefined);
-        })
-        .catch(() => undefined);
-    }
+  const signOut = useCallback(async (preserveDestination = false) => {
+    const activeToken = storedToken || browser?.session()?.access_token || '';
+    cleanupPushSubscription(activeToken ? createClient(activeToken) : undefined);
+    if (browser && (!preserveDestination || !storedToken)) await browser.signOutSupabase();
     localStorage.removeItem(tokenKey);
     setToken('');
     setData(emptyWorkspace);
     if (!preserveDestination) setDestination({ channel: '', thread: undefined });
     setError('');
-    setLocked(true);
+    setOAuthError('');
+    setDenied(false);
+    setLocked(!browser);
     setShowChannels(false);
-  }, [client]);
+  }, [browser, storedToken]);
 
   useEffect(() => {
-    if (!invite || !token || locked) return;
+    if (!invite || !token || !authReady || locked || denied || (supabaseSession && data === emptyWorkspace)) return;
     let active = true;
     void client.request<{ channelId: string }>('/invites/accept', 'POST', { code: invite }).then(
       ({ channelId }) => {
@@ -199,10 +293,10 @@ export function App() {
       },
     );
     return () => { active = false; };
-  }, [client, invite, locked, refresh, token]);
+  }, [authReady, client, data, denied, invite, locked, refresh, supabaseSession, token]);
 
   useEffect(() => {
-    if (locked || joining || token === undefined) return;
+    if (locked || joining || !ready || denied) return;
     const controller = new AbortController();
     const signal = controller.signal;
     Promise.all([
@@ -215,23 +309,24 @@ export function App() {
       }
     }, failure => {
       if (signal.aborted) return;
-      if (failure instanceof ApiError && failure.status === 401) signOut(true);
+      if (failure instanceof ApiError && failure.status === 403 && sessionUserId) setDenied(true);
+      else if (failure instanceof ApiError && failure.status === 401 && !sessionUserId) void signOut(true);
       else setError(errorMessage(failure));
     });
     return () => controller.abort();
-  }, [client, locked, joining, revision, signOut, token]);
+  }, [client, denied, locked, joining, ready, revision, sessionUserId, signOut]);
 
   useEffect(() => {
-    if (locked || joining || token === undefined) return;
+    if (locked || joining || !ready || denied) return;
     const controller = new AbortController();
     client.request<VoiceConfig>('/voice/config', 'GET', undefined, controller.signal).then(result => {
       if (!controller.signal.aborted) setVoiceConfig(result);
     }, () => { if (!controller.signal.aborted) setVoiceConfig(undefined); });
     return () => controller.abort();
-  }, [client, joining, locked, token]);
+  }, [client, denied, joining, locked, ready, sessionUserId]);
 
   useEffect(() => {
-    if (locked || joining || token === undefined) return;
+    if (locked || joining || !ready || denied) return;
     const controller = new AbortController();
     const signal = controller.signal;
     let lastId: string | undefined;
@@ -267,7 +362,7 @@ export function App() {
         await client.boardEvents(lastId, signal, receive);
       } catch (failure) {
         if (!signal.aborted && failure instanceof ApiError && failure.status === 401) {
-          signOut(true);
+          if (!sessionUserId) void signOut(true);
           return;
         }
       }
@@ -280,9 +375,9 @@ export function App() {
       clearTimeout(retry);
       clearTimeout(batch);
     };
-  }, [client, locked, joining, refresh, signOut, token]);
+  }, [client, denied, locked, joining, ready, refresh, sessionUserId, signOut]);
 
-  const relock = useCallback(() => signOut(true), [signOut]);
+  const relock = useCallback(() => { if (!sessionUserId) void signOut(true); }, [sessionUserId, signOut]);
 
   function navigate(channel: string, thread?: string) {
     setDestination({ channel, thread });
@@ -296,10 +391,24 @@ export function App() {
     localStorage.setItem(tokenKey, next);
     setInvite(null);
     setToken(next);
+    setDenied(false);
     setLocked(false);
     navigate(channelId);
   }} />;
 
+  if (authError && !authReady) return <main className="workspace-gate">
+    <div className="form-stack">
+      <Brand />
+      <p role="alert">{authError}</p>
+      <Button type="button" variant="outline" onClick={() => setAuthRetry(value => value + 1)}>Try again</Button>
+    </div>
+  </main>;
+  if (openingWorkspace) {
+    return <main className="workspace-gate"><p role="status">Opening workspace…</p></main>;
+  }
+  if (browser && (!token || denied)) return <AuthGate key={denied ? 'denied' : 'sign-in'} auth={browser}
+    denied={denied} deniedEmail={denied ? supabaseSession?.user.email : undefined}
+    initialError={denied ? '' : oauthError} onSignOut={() => signOut()} />;
   if (locked) return <TokenForm onToken={next => {
     localStorage.setItem(tokenKey, next);
     setToken(next);
@@ -311,7 +420,7 @@ export function App() {
   const navigation = {
     channels: data.channels, ownerId: data.ownerId, canProvision: data.canProvision, client, current: channel?.id ?? '', agents: data.agents, boatMode: data.boatMode,
     onChannel: (id: string) => navigate(id),
-    onSignOut: token ? () => signOut() : undefined,
+    onSignOut: token ? () => { void signOut().catch(failure => setError(errorMessage(failure))); } : undefined,
     onCreateAgent: async (fields: AgentCreation) => {
       const created = await client.request<Agent>('/agents', 'POST', fields);
       setData(current => ({ ...current, agents: [...current.agents, created] }));
@@ -329,7 +438,7 @@ export function App() {
     },
   };
 
-  const bell = token === undefined ? null : <Suspense fallback={null}>
+  const bell = <Suspense fallback={null}>
     <NotificationsMenu client={client} revision={notificationRevision} navigate={navigate} />
   </Suspense>;
   return (

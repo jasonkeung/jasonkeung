@@ -11,6 +11,7 @@ import { hostPortInput, type ComputerService } from './computer.js';
 import { parseInput, surfaceCreate, surfaceUpdate, type SurfaceService } from './surfaces.js';
 import { sessionInput, type VoiceService } from './voice.js';
 import { principal } from './access.js';
+import type { SupabaseAuthConfig } from './supabase-auth.js';
 import type { AuthProvider } from './auth.js';
 import { body, choice, json, object, required, textField } from './http-io.js';
 import { inboxStatuses, type Multiplayer } from './multiplayer.js';
@@ -142,10 +143,15 @@ function boardStream(request: IncomingMessage, response: ServerResponse, board: 
 
 export function createApi(auth: AuthProvider, workspace: Workspace, runs: RunService, board: Board, notifications: NotificationService,
   multiplayer: Multiplayer, surfaces: SurfaceService, computer: ComputerService, voice: VoiceService,
-  workers: WorkerTaskService) {
+  workers: WorkerTaskService, supabase?: SupabaseAuthConfig) {
   const inviteAttempts = new Map<string, number>();
   let windowStart = Date.now();
   return async (request: IncomingMessage, response: ServerResponse, url: URL) => {
+    if (url.pathname === '/api/auth/config' && request.method === 'GET') {
+      return json(response, supabase
+        ? { mode: 'supabase', supabaseUrl: supabase.url, supabaseAnonKey: supabase.anonKey }
+        : { mode: 'token' });
+    }
     if (url.pathname === '/api/invites/accept' && request.method === 'POST') {
       if (Date.now() - windowStart >= 60_000) {
         inviteAttempts.clear();
@@ -159,7 +165,10 @@ export function createApi(auth: AuthProvider, workspace: Workspace, runs: RunSer
       }
       inviteAttempts.set(ip, attempts + 1);
       const data = await body(request);
-      const existing = request.headers.authorization ? await auth.authenticate(request) : null;
+      const existing = request.headers.authorization ? await auth.authenticate(request).catch(error => {
+        if (error instanceof HttpError && error.statusCode === 403) return null;
+        throw error;
+      }) : null;
       const code = required(data, 'code', 128);
       const name = existing ? textField(data, 'name', { max: 100 }) : required(data, 'name', 100);
       return json(response, await multiplayer.acceptInvite(code, name, existing ?? undefined), 201);

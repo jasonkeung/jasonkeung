@@ -47,9 +47,16 @@ apply the migration before starting the dependent containers.
   optional `MEDIA_EMBEDDING_*` and `MEDIA_TRANSLATE_*` settings at runtime.
   [API environment template](../projects/media/backend/.env.example)
 - **Personal Agent** uses its own `DATABASE_URL`, `PERSONAL_AGENT_HARNESS`,
-  and the `BOAT_*` settings for Boat mode. Set a non-blank
-  `PERSONAL_AGENT_AUTH_TOKEN` for production startup. If you override 3030,
-  set `PORT` to match Coolify's exposed port and probe.
+  and the `BOAT_*` settings for Boat mode. For Google Sign-In, set
+  `SUPABASE_URL`, `SUPABASE_ANON_KEY` (or `SUPABASE_PUBLISHABLE_KEY`) and
+  `PERSONAL_AGENT_OWNER_ID` (the owner's Supabase Auth user UUID, with
+  `SUPABASE_OWNER_ID` as a fallback). Optionally set the server-only
+  `SUPABASE_JWT_SECRET` for local HS256 verification. Enable the Google
+  provider and add `https://agent.jasonkeung.com/` to Supabase Auth **Redirect URLs**.
+  Keep `PERSONAL_AGENT_AUTH_TOKEN` available for CLI, MCP, and automation.
+  Production startup requires either the complete Supabase configuration
+  or a non-blank workspace token. If you override 3030, set `PORT` to match
+  Coolify's exposed port and probe.
   If using the JSON store, mount a persistent volume at `/app/.data`.
   [Personal Agent environment reference](../projects/personal-agent/README.md#environment-variables)
 - **Worker** uses the same Media `DATABASE_URL` as the API on the `coolify`

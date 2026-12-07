@@ -13,6 +13,7 @@ import { SurfaceService } from './surfaces.js';
 import { VoiceService, type VoiceOptions } from './voice.js';
 import { Board } from './board.js';
 import { BoatHarnessAdapter, FakeHarnessAdapter, type HarnessAdapter } from './boat.js';
+import { readSupabaseAuthConfig } from './supabase-auth.js';
 import { bearerAuth, type AuthProvider } from './auth.js';
 import { createApi } from './http.js';
 import { json } from './http-io.js';
@@ -74,9 +75,10 @@ export async function createApp(options: {
 } = {}) {
   const env = options.env ?? process.env;
   const token = env.PERSONAL_AGENT_AUTH_TOKEN;
-  if (!options.auth && env.NODE_ENV === 'production' && !token?.trim() &&
+  const supabase = readSupabaseAuthConfig(env);
+  if (!options.auth && env.NODE_ENV === 'production' && !token?.trim() && !supabase &&
       env.PERSONAL_AGENT_ALLOW_INSECURE_LOCAL_AUTH !== '1') {
-    throw new Error('PERSONAL_AGENT_AUTH_TOKEN is required when NODE_ENV=production. Set PERSONAL_AGENT_ALLOW_INSECURE_LOCAL_AUTH=1 only for local unauthenticated runs.');
+    throw new Error('Production requires PERSONAL_AGENT_AUTH_TOKEN or Supabase Auth (SUPABASE_URL, SUPABASE_ANON_KEY or SUPABASE_PUBLISHABLE_KEY, and PERSONAL_AGENT_OWNER_ID or SUPABASE_OWNER_ID). Set PERSONAL_AGENT_ALLOW_INSECURE_LOCAL_AUTH=1 only for local unauthenticated runs.');
   }
   const harness = env.PERSONAL_AGENT_HARNESS ?? 'fake';
   if (harness !== 'fake' && harness !== 'boat') throw new Error('PERSONAL_AGENT_HARNESS must be fake or boat.');
@@ -99,14 +101,14 @@ export async function createApp(options: {
     if (!options.store) await store.close?.();
     throw error;
   }
-  const auth = options.auth ?? bearerAuth(token, store);
+  const auth = options.auth ?? bearerAuth(token, store, supabase);
   const workspace = new Workspace(store, harness, boat);
   const board = new Board(store);
   const multiplayer = new Multiplayer(store, harness);
   const surfaces = new SurfaceService(store);
   const computer = new ComputerService(store, surfaces, adapters, harness);
   const voice = new VoiceService(store, runs, surfaces, harness, env, options.voice);
-  const api = createApi(auth, workspace, runs, board, notifications, multiplayer, surfaces, computer, voice, workers);
+  const api = createApi(auth, workspace, runs, board, notifications, multiplayer, surfaces, computer, voice, workers, supabase);
   const mcp = createMcp(auth, workspace, board, runs, multiplayer, surfaces, store, workers, env.PERSONAL_AGENT_PUBLIC_ORIGIN);
 
   const server = createServer(async (request, response) => {
