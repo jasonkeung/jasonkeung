@@ -267,7 +267,7 @@ describe('Media search', () => {
     expect(sources.getByRole('button', { name: 'All' })).toHaveAttribute('aria-pressed', 'true');
   });
 
-  it('shows the search mode and filters results by source', async () => {
+  it('filters results by source without showing internal search mode labels', async () => {
     const user = userEvent.setup();
     endpoints((route, params) => {
       if (route !== '/search') return;
@@ -281,11 +281,13 @@ describe('Media search', () => {
 
     await user.type(screen.getByRole('searchbox', { name: 'Search library' }), 'wave');
     await user.click(screen.getByRole('button', { name: 'Search' }));
-    expect(await screen.findByText('Keyword')).toBeVisible();
+    expect(await screen.findByText('3 moments')).toBeVisible();
+    expect(screen.queryByText('Keyword')).not.toBeInTheDocument();
 
     const sources = within(screen.getByRole('group', { name: 'Search result source' }));
     await user.click(sources.getByRole('button', { name: 'Visual' }));
-    expect(await screen.findByText('AI Reranked')).toBeVisible();
+    expect(await screen.findByText('2 moments')).toBeVisible();
+    expect(screen.queryByText('AI Reranked')).not.toBeInTheDocument();
     expect(sources.getByRole('button', { name: 'Visual' })).toHaveAttribute('aria-pressed', 'true');
     expect(screen.getByText('a bird flies past')).toBeVisible();
     expect(screen.queryByRole('button', { name: /Play moment, a wave crashes/ })).not.toBeInTheDocument();

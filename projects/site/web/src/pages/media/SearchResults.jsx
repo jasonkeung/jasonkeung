@@ -1,6 +1,5 @@
 import { useEffect, useRef, useState } from 'react';
 import { Eye, Film, MessageSquareText, Play, Search } from 'lucide-react';
-import { Badge } from '@jasonkeung/design-system/badge';
 import { Button } from '@jasonkeung/design-system/button';
 import { Card } from '@jasonkeung/design-system/card';
 import { presignedUrl } from './api';
@@ -11,12 +10,6 @@ const sourceDetails = {
   transcript: { label: 'Transcript', Icon: MessageSquareText },
   visual: { label: 'Visual', Icon: Eye },
   annotation: { label: 'Annotation', Icon: MessageSquareText },
-};
-const modes = {
-  'hybrid+rerank': 'AI Reranked',
-  'keyword+rerank': 'AI Reranked',
-  hybrid: 'Hybrid',
-  keyword: 'Keyword',
 };
 const grid = 'mt-4 grid grid-cols-1 gap-4 sm:grid-cols-2 lg:grid-cols-3';
 
@@ -142,7 +135,7 @@ function MomentCard({ item, highlight, open }) {
 }
 
 export default function SearchResults({ search, onSearch, openMoment, momentBusy, openingError }) {
-  const { query, results, mode, source, loading, error } = search;
+  const { query, results, source, loading, error } = search;
   const words = query.match(/[\p{L}\p{N}\p{M}]+/gu);
   const highlight = words && new RegExp('(' + words.sort((a, b) => b.length - a.length).join('|') + ')', 'giu');
 
@@ -156,7 +149,6 @@ export default function SearchResults({ search, onSearch, openMoment, momentBusy
           {results && (
             <div role="status" className="flex flex-wrap items-center gap-2 font-mono text-xs text-muted-foreground tabular-nums">
               <span>{results.length} moment{results.length === 1 ? '' : 's'}</span>
-              {modes[mode] && <Badge>{modes[mode]}</Badge>}
             </div>
           )}
         </div>
