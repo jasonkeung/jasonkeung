@@ -33,29 +33,26 @@ from .auth import (
     token_hash,
 )
 from .captions import (
+    cached_track_has_language_leak,
+    cached_track_stale,
+    cues_from_utterances,
     format_srt,
     format_vtt,
-    has_oversized_cue,
+    needs_translation,
     rebase_utterances_for_clips,
     split_long_cues,
-    split_utterance_into_cues,
+    strip_single_unnamed_speaker,
 )
 from .catalog import AssetRegistration, AssetStatus, MediaType, media_format
 from .config import configured_blob_store
 from .indexing import invalidate_captions, refresh_transcript_index
-from .languages import (
-    HAN_RE,
-    LATIN_WORD_RE,
-    NON_ASCII_LATIN_RE,
-    VIETNAMESE_RE,
-    has_simplified_chinese,
-    normalize_language,
-)
+from .languages import normalize_language
 from .providers import (
     DecisionReranker,
     EmbeddingProvider,
     ProviderNotConfiguredError,
     TranslationProvider,
+    translate_caption_cues,
 )
 from .storage import (
     DERIVATIVE_FILENAMES,
@@ -602,7 +599,7 @@ def _utterances(db, principal: Principal, asset_id: UUID) -> list[dict]:
         SELECT *
         FROM media_utterances
         WHERE owner_id = %s AND asset_id = %s
-        ORDER BY start_ms
+        ORDER BY start_ms, end_ms, id
         """,
         (str(principal.owner_id), str(asset_id)),
     ).fetchall()
@@ -649,22 +646,6 @@ def _source_language(utterances: list[dict]) -> str:
     return "en"
 
 
-def _strip_single_unnamed_speaker(cues: list[dict]) -> list[dict]:
-    speakers = {cue["speaker"] for cue in cues if cue.get("speaker")}
-    if len(speakers) == 1 and re.fullmatch(r"SPEAKER_\d+", next(iter(speakers))):
-        return [{key: value for key, value in cue.items() if key != "speaker"} for cue in cues]
-    return cues
-
-
-def _cues_from_utterances(utterances: list[dict]) -> list[dict]:
-    cues = []
-    for utterance in utterances:
-        speaker = utterance.get("speaker") or utterance.get("diarization_label")
-        source = {**utterance, "speaker": speaker} if speaker else utterance
-        cues.extend(split_utterance_into_cues(source))
-    return _strip_single_unnamed_speaker(cues)
-
-
 def _caption_track(
     db,
     principal: Principal,
@@ -693,15 +674,6 @@ def _caption_track(
         params,
     ).fetchone()
     return dict(row) if row is not None else None
-
-
-def _translated_cues(
-    provider: TranslationProvider, cues: list[dict], language: str
-) -> list[dict]:
-    try:
-        return provider.translate_cues(cues, language)
-    except ProviderNotConfiguredError:
-        raise HTTPException(503, "Translation provider is not configured") from None
 
 
 def _attach_moment_proxy_urls(
@@ -896,71 +868,6 @@ def get_asset_transcript(
     return {"asset_id": str(asset_id), "utterances": utterances}
 
 
-_SPEAKER_PREFIX = re.compile(r"^[^:\n]{1,60}:\s+")
-_CUE_TIME_LINE = re.compile(r"^\d{2}:\d{2}:\d{2}[.,]\d{3}\s+-->\s+")
-_VIET_ENGLISH_HINT = re.compile(
-    r"(?:'(?:s|t|re|ve|ll|m|d)\b|\b(?:the|and|let's|lets|go|going|this|that|with|from|for|you|are|was|were|have|what|when|where|okay|yeah|right|just)\b)",
-    re.IGNORECASE,
-)
-
-
-def _extract_caption_cue_texts(content: str) -> list[str]:
-    texts: list[str] = []
-    for raw_line in content.splitlines():
-        line = raw_line.strip()
-        if not line or line == "WEBVTT" or line.isdigit() or _CUE_TIME_LINE.match(line):
-            continue
-        texts.append(_SPEAKER_PREFIX.sub("", line))
-    return texts
-
-
-def _needs_translation(utterances: list[dict], cues: list[dict], target_language: str) -> bool:
-    if any(normalize_language(row.get("language")) != target_language for row in utterances):
-        return True
-    if target_language == "en":
-        return any(
-            HAN_RE.search(cue["text"])
-            or VIETNAMESE_RE.search(cue["text"])
-            or NON_ASCII_LATIN_RE.search(cue["text"])
-            for cue in cues
-        )
-    if target_language == "zh-Hant":
-        return any(
-            has_simplified_chinese(cue["text"])
-            or LATIN_WORD_RE.search(cue["text"])
-            or not HAN_RE.search(cue["text"])
-            for cue in cues
-        )
-    if target_language == "vi":
-        return any(
-            HAN_RE.search(cue["text"]) or _VIET_ENGLISH_HINT.search(cue["text"])
-            for cue in cues
-        )
-    return False
-
-
-def _cached_track_has_language_leak(content: str, target_language: str) -> bool:
-    cue_texts = _extract_caption_cue_texts(content)
-    if target_language == "en":
-        return any(
-            HAN_RE.search(text) or VIETNAMESE_RE.search(text) or NON_ASCII_LATIN_RE.search(text)
-            for text in cue_texts
-        )
-    if target_language == "zh-Hant":
-        return any(has_simplified_chinese(text) or LATIN_WORD_RE.search(text) for text in cue_texts)
-    if target_language == "vi":
-        return any(HAN_RE.search(text) or _VIET_ENGLISH_HINT.search(text) for text in cue_texts)
-    return False
-
-
-def _cached_track_needs_resplit(content: str) -> bool:
-    return has_oversized_cue(_extract_caption_cue_texts(content))
-
-
-def _cached_track_stale(content: str, target_language: str) -> bool:
-    return _cached_track_has_language_leak(content, target_language) or _cached_track_needs_resplit(content)
-
-
 def _render_caption_track(
     request,
     db,
@@ -969,54 +876,64 @@ def _render_caption_track(
     target,
     target_id,
     language,
-    utterances,
     format,
     include_background,
-    cues,
-    current_cues=None,
+    load_utterances,
+    prepare_cues=cues_from_utterances,
 ):
-    resolved_language = normalize_language(language or _source_language(utterances))
-    content = format_vtt([]) if format == "vtt" else format_srt([])
-    if cues:
-        cached = _caption_track(
-            db,
-            principal,
-            asset_id=target_id if target == "asset_id" else None,
-            edit_id=target_id if target == "edit_id" else None,
-            language=resolved_language,
-            format=format,
-            include_background=include_background,
-        )
-        stale_cache = cached is not None and _cached_track_stale(cached["content"], resolved_language)
-        if cached is not None and not stale_cache:
-            content = cached["content"]
-        else:
-            source_cues = cues
-            should_cache = True
-            language_stale = cached is not None and _cached_track_has_language_leak(
-                cached["content"], resolved_language
+    utterances = None if language else load_utterances()
+    resolved_language = normalize_language(language if utterances is None else _source_language(utterances))
+    cached = _caption_track(
+        db,
+        principal,
+        asset_id=target_id if target == "asset_id" else None,
+        edit_id=target_id if target == "edit_id" else None,
+        language=resolved_language,
+        format=format,
+        include_background=include_background,
+    )
+    response = {target: str(target_id), "language": resolved_language, "format": format}
+    if cached is not None and not cached_track_stale(cached["content"], resolved_language):
+        return {**response, "content": cached["content"]}
+
+    if utterances is None:
+        utterances = load_utterances()
+    cues = prepare_cues(utterances)
+    formatter = format_vtt if format == "vtt" else format_srt
+    if not cues:
+        return {**response, "content": formatter([])}
+
+    should_cache = True
+    language_stale = cached is not None and cached_track_has_language_leak(
+        cached["content"], resolved_language
+    )
+    if language_stale or needs_translation(utterances, cues, resolved_language):
+        source_cues = cues
+        try:
+            cues = translate_caption_cues(
+                _translation_provider(request), utterances, cues, resolved_language,
+                force_all=language_stale,
             )
-            if language_stale or _needs_translation(utterances, cues, resolved_language):
-                cues = _translated_cues(_translation_provider(request), cues, resolved_language)
-                if current_cues is not None and current_cues() != source_cues:
-                    should_cache = False
-            cues = split_long_cues(cues)
-            content = format_vtt(cues) if format == "vtt" else format_srt(cues)
-            if should_cache:
-                db.execute(
-                    SQL(
-                        """
-                        INSERT INTO media_caption_tracks (
-                            owner_id, {target}, language, format, include_background, content
-                        )
-                        VALUES (%s, %s, %s, %s, %s, %s)
-                        ON CONFLICT (owner_id, {target}, language, format, include_background)
-                        WHERE {target} IS NOT NULL DO UPDATE SET content = EXCLUDED.content
-                        """
-                    ).format(target=Identifier(target)),
-                    (str(principal.owner_id), str(target_id), resolved_language, format, include_background, content),
+        except ProviderNotConfiguredError:
+            raise HTTPException(503, "Translation provider is not configured") from None
+        should_cache = prepare_cues(load_utterances()) == source_cues
+
+    content = formatter(split_long_cues(cues))
+    if should_cache:
+        db.execute(
+            SQL(
+                """
+                INSERT INTO media_caption_tracks (
+                    owner_id, {target}, language, format, include_background, content
                 )
-    return {target: str(target_id), "language": resolved_language, "format": format, "content": content}
+                VALUES (%s, %s, %s, %s, %s, %s)
+                ON CONFLICT (owner_id, {target}, language, format, include_background)
+                WHERE {target} IS NOT NULL DO UPDATE SET content = EXCLUDED.content
+                """
+            ).format(target=Identifier(target)),
+            (str(principal.owner_id), str(target_id), resolved_language, format, include_background, content),
+        )
+    return {**response, "content": content}
 
 
 @router.get("/assets/{asset_id}/captions")
@@ -1031,11 +948,10 @@ def get_asset_captions(
 ):
     _asset(db, principal, asset_id)
 
-    def _load_asset_cues():
+    def _load_asset_utterances():
         rows = _attach_speakers(db, principal, _utterances(db, principal, asset_id))
         return _speech(rows, include_background)
 
-    utterances = _load_asset_cues()
     return _render_caption_track(
         request,
         db,
@@ -1043,11 +959,9 @@ def get_asset_captions(
         target="asset_id",
         target_id=asset_id,
         language=language,
-        utterances=utterances,
         format=format,
         include_background=include_background,
-        cues=_cues_from_utterances(utterances),
-        current_cues=lambda: _cues_from_utterances(_load_asset_cues()),
+        load_utterances=_load_asset_utterances,
     )
 
 
@@ -1286,11 +1200,10 @@ def get_edit_captions(
             for asset_id in dict.fromkeys(clip["asset_id"] for clip in clips)
         }
         _attach_speakers(db, principal, [row for rows in by_asset.values() for row in rows])
-        return _strip_single_unnamed_speaker(
+        return strip_single_unnamed_speaker(
             rebase_utterances_for_clips(clips, by_asset, exclude_background=not include_background, split=True)
         )
 
-    cues = _load_edit_cues()
     return _render_caption_track(
         request,
         db,
@@ -1298,11 +1211,10 @@ def get_edit_captions(
         target="edit_id",
         target_id=edit_id,
         language=language,
-        utterances=cues,
         format=format,
         include_background=include_background,
-        cues=cues,
-        current_cues=_load_edit_cues,
+        load_utterances=_load_edit_cues,
+        prepare_cues=lambda cues: cues,
     )
 
 

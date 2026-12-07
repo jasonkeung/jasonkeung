@@ -119,7 +119,8 @@ def _run_startup_backfill(
         owner_id = UUID(os.environ["MEDIA_OWNER_ID"].strip())
         with TemporaryDirectory(dir=scratch_root) as workdir:
             run_startup_backfill(
-                MediaQueue(pool), store, owner_id, Path(workdir), log
+                MediaQueue(pool), store, owner_id, Path(workdir), log,
+                include_audio=os.getenv("MEDIA_BACKFILL_ON_START") == "1",
             )
     except Exception as exc:
         # Startup backfill must never crash the main worker poll loop.
@@ -158,8 +159,11 @@ def main() -> int:
     ):
         log("worker_started", concurrency=concurrency)
         if (
-            os.getenv("MEDIA_BACKFILL_ON_START") == "1"
-            and os.getenv("MEDIA_OWNER_ID")
+            os.getenv("MEDIA_OWNER_ID")
+            and (
+                os.getenv("MEDIA_BACKFILL_ON_START") == "1"
+                or os.getenv("MEDIA_PRETRANSLATE_CAPTIONS_ON_START") == "1"
+            )
         ):
             Thread(
                 target=_run_startup_backfill,

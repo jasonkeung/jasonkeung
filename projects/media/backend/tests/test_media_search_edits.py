@@ -10,10 +10,13 @@ from fastapi.testclient import TestClient
 
 from media import auth as media_auth
 from media.captions import (
+    cached_track_stale,
+    extract_caption_cue_texts,
     format_srt,
     format_vtt,
     has_oversized_cue,
     join_tokens,
+    needs_translation,
     rebase_utterances_for_clips,
     split_long_cues,
     split_utterance_into_cues,
@@ -27,7 +30,7 @@ from media.providers import (
     ProviderNotConfiguredError,
     TranslationProvider,
 )
-from media.router import _cached_track_stale, _extract_caption_cue_texts, _needs_translation, router
+from media.router import router
 from media.storage import BlobStore, derivative_key, edit_output_key, keyframe_key
 from supabase_auth import AuthVerificationError
 from tests.fake_pg import FakePostgres
@@ -456,6 +459,24 @@ def test_translation_provider_empty_cues_skip_request():
 def test_translation_provider_requires_positive_batch_options(option):
     with pytest.raises(ValueError, match=option):
         TranslationProvider(api_key="k", **{option: 0})
+
+
+def test_translation_provider_default_batch_options():
+    provider = TranslationProvider(api_key="k")
+    assert (provider.batch_size, provider.max_workers) == (16, 8)
+
+
+@pytest.mark.parametrize("fence_language", ["json", "JSON", ""])
+def test_translation_provider_accepts_fenced_json(fence_language):
+    def handler(request):
+        body = json.dumps({"translations": [{"index": 0, "text": "Hello"}]})
+        return httpx.Response(200, json={
+            "choices": [{"message": {"content": f"  ```{fence_language}\n{body}\n```\n"}}],
+        })
+
+    with httpx.Client(transport=httpx.MockTransport(handler)) as http:
+        provider = TranslationProvider(api_key="k", client=http)
+        assert provider.translate_cues([{"text": "你好"}], "en") == [{"text": "Hello"}]
 
 
 def translation_response(translations):
@@ -954,7 +975,7 @@ def test_oversized_cached_track_repairs_and_only_translates_when_needed(setup, t
         utterance(ASSET_A, 0, 4000, source, language="zh-Hant" if translate else "en"),
     ]
     oversized = format_vtt([{"start_ms": 0, "end_ms": 4000, "text": long_text}])
-    assert _cached_track_stale(oversized, "en")
+    assert cached_track_stale(oversized, "en")
     tables["media_caption_tracks"].append({
         "id": "stale-track", "owner_id": OWNER, "asset_id": ASSET_A,
         "language": "en", "format": "vtt", "include_background": False, "content": oversized,
@@ -968,11 +989,11 @@ def test_oversized_cached_track_repairs_and_only_translates_when_needed(setup, t
 
     assert response.status_code == 200, response.text
     content = response.json()["content"]
-    texts = _extract_caption_cue_texts(content)
+    texts = extract_caption_cue_texts(content)
     assert len(texts) > 1
     assert " ".join(texts) == long_text
     assert all(weighted_length(text) <= 48 for text in texts)
-    assert not _cached_track_stale(content, "en")
+    assert not cached_track_stale(content, "en")
     assert tables["media_caption_tracks"][0]["id"] == "stale-track"
     assert tables["media_caption_tracks"][0]["content"] == content
     assert client.get(path, params={"language": "en"}, headers=bearer(read)).json() == response.json()
@@ -995,6 +1016,42 @@ def test_asset_captions_translated_and_cached(setup):
 
     client.get(f"assets/{ASSET_A}/captions", params={"language": "es"}, headers=bearer(read))
     assert fake.calls == 1  # second call hit the cache
+
+
+def test_asset_captions_translate_only_stray_cues_for_matching_source(setup, monkeypatch):
+    client, _, tables, _, app = setup
+    tables["media_utterances"][:] = [
+        utterance(ASSET_A, 0, 1000, "你好", language="yue", speaker="Alice"),
+        utterance(ASSET_A, 1000, 2000, "Good morning", language="zh-HK", speaker="Bob"),
+        utterance(ASSET_A, 2000, 3000, "多謝", language="zh-Hant", speaker="Alice"),
+        utterance(ASSET_A, 3000, 4000, "Good night", language="yue", speaker="Bob"),
+    ]
+    provider = create_autospec(TranslationProvider, instance=True)
+    provider.translate_cues.side_effect = lambda cues, language: [
+        {**cue, "text": text} for cue, text in zip(cues, ["早晨", "晚安"], strict=True)
+    ]
+    app.state.media_translation_provider = provider
+    read = new_token(client, "catalog:read")["token"]
+    path = f"assets/{ASSET_A}/captions"
+    response = client.get(path, params={"language": "zh-Hant"}, headers=bearer(read))
+
+    assert response.status_code == 200, response.text
+    cues, language = provider.translate_cues.call_args.args
+    assert language == "zh-Hant"
+    assert [cue["text"] for cue in cues] == ["Good morning", "Good night"]
+    assert response.json()["content"] == (
+        "WEBVTT\n\n00:00:00.000 --> 00:00:01.000\nAlice: 你好"
+        "\n\n00:00:01.000 --> 00:00:02.000\nBob: 早晨"
+        "\n\n00:00:02.000 --> 00:00:03.000\nAlice: 多謝"
+        "\n\n00:00:03.000 --> 00:00:04.000\nBob: 晚安"
+    )
+
+    def unexpected_transcript_query(*args):
+        pytest.fail("A fresh explicit-language track should skip the transcript query")
+
+    monkeypatch.setattr("media.router._utterances", unexpected_transcript_query)
+    assert client.get(path, params={"language": "zh-Hant"}, headers=bearer(read)).json() == response.json()
+    assert provider.translate_cues.call_count == 1
 
 
 @pytest.mark.parametrize("target_id_field", ["asset_id", "edit_id"])
@@ -1071,15 +1128,15 @@ def test_mixed_language_captions_translate_every_cue_and_repair_english_cache(
     ],
 )
 def test_caption_content_checks_even_when_language_tag_matches(source, text, target, expected):
-    assert _needs_translation([{"language": source}], [{"text": text}], target) is expected
+    assert needs_translation([{"language": source}], [{"text": text}], target) is expected
 
 
 def test_cached_track_stale_ignores_speaker_names_and_catches_all_languages():
-    assert not _cached_track_stale("WEBVTT\n\n00:00:00.000 --> 00:00:02.000\n陳先生: Hello there", "en")
-    assert _cached_track_stale("WEBVTT\n\n00:00:00.000 --> 00:00:02.000\n陳先生: 你好", "en")
-    assert _cached_track_stale("WEBVTT\n\n00:00:00.000 --> 00:00:02.000\nAlice: 广东话", "zh-Hant")
-    assert not _cached_track_stale("WEBVTT\n\n00:00:00.000 --> 00:00:02.000\nAlice: 廣東話", "zh-Hant")
-    assert _cached_track_stale("WEBVTT\n\n00:00:00.000 --> 00:00:02.000\nAlice: Hôm nay let's go", "vi")
+    assert not cached_track_stale("WEBVTT\n\n00:00:00.000 --> 00:00:02.000\n陳先生: Hello there", "en")
+    assert cached_track_stale("WEBVTT\n\n00:00:00.000 --> 00:00:02.000\n陳先生: 你好", "en")
+    assert cached_track_stale("WEBVTT\n\n00:00:00.000 --> 00:00:02.000\nAlice: 广东话", "zh-Hant")
+    assert not cached_track_stale("WEBVTT\n\n00:00:00.000 --> 00:00:02.000\nAlice: 廣東話", "zh-Hant")
+    assert cached_track_stale("WEBVTT\n\n00:00:00.000 --> 00:00:02.000\nAlice: Hôm nay let's go", "vi")
 
 
 def test_asset_captions_unconfigured_translation_503(setup):

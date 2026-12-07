@@ -9,3 +9,5 @@
 !backend/media/storage.py
 !backend/media/indexing.py
 !backend/media/languages.py
+!backend/media/captions.py
+!backend/media/providers.py

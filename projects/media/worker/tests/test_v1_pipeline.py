@@ -415,19 +415,20 @@ class TranscribeTest(TestCase):
         transcriber = FakeTranscriber(DeepgramTranscriber._parse(DEEPGRAM_RESPONSE))
         embedder = FakeEmbedder()
 
-        transcribe(
-            queue,
-            store,
-            make_job("transcribe"),
-            queue.assets.get(ASSET_ID_1, {}),
-            self.scratch,
-            transcriber=transcriber,
-        )
+        with patch.dict("os.environ", {"MEDIA_PRETRANSLATE_CAPTIONS": "1"}):
+            transcribe(
+                queue,
+                store,
+                make_job("transcribe"),
+                queue.assets.get(ASSET_ID_1, {}),
+                self.scratch,
+                transcriber=transcriber,
+            )
 
         self.assertEqual(len(transcriber.calls), 1)
         self.assertEqual(transcriber.calls[0], f"https://presigned.test/{audio_key}")
         self.assertEqual(len(queue.utterances[ASSET_ID_1]), 2)
-        self.assertEqual(queue.enqueued, [("index_transcript", True)])
+        self.assertEqual(queue.enqueued, [("index_transcript", True), ("generate_captions", True)])
         self.assertFalse(queue.moments)
         queue.utterances[ASSET_ID_1].append({**queue.utterances[ASSET_ID_1][0], "is_background": True})
         index_transcript(queue, store, make_job("index_transcript"), {}, self.scratch, embedder=embedder)

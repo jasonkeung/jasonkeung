@@ -9,7 +9,17 @@ from psycopg.sql import SQL, Identifier
 from psycopg.types.json import Jsonb
 from psycopg_pool import ConnectionPool
 
+from backend.media.captions import cached_track_stale
 from backend.media.indexing import RESET_JOB, enqueue_asset_job, invalidate_captions, refresh_transcript_index
+
+ASSET_UTTERANCES_WITH_SPEAKERS = """
+    SELECT u.id, u.start_ms, u.end_ms, u.language, u.text, u.words, u.speaker_id,
+           COALESCE(s.name, u.diarization_label) AS speaker
+    FROM media_utterances u
+    LEFT JOIN media_speakers s ON s.owner_id = u.owner_id AND s.id = u.speaker_id
+    WHERE u.owner_id = %s AND u.asset_id = %s AND NOT u.is_background
+    ORDER BY u.start_ms, u.end_ms, u.id
+"""
 
 
 def _as_uuid(value: Any) -> UUID | None:
@@ -341,6 +351,102 @@ class MediaQueue:
                 """,
                 (job.owner_id, str(job.asset_id)),
             ).fetchall()
+
+    def asset_utterances_with_speakers(self, owner_id: str, asset_id: UUID) -> list[dict]:
+        with self._conn() as conn:
+            return conn.execute(ASSET_UTTERANCES_WITH_SPEAKERS, (owner_id, str(asset_id))).fetchall()
+
+    def cached_caption_tracks(self, owner_id: str, asset_id: UUID) -> dict[str, str]:
+        with self._conn() as conn:
+            rows = conn.execute(
+                """
+                SELECT language, content
+                FROM media_caption_tracks
+                WHERE owner_id = %s AND asset_id = %s AND format = 'vtt' AND NOT include_background
+                """,
+                (owner_id, str(asset_id)),
+            ).fetchall()
+        return {row["language"]: row["content"] for row in rows}
+
+    def upsert_caption_track(
+        self, owner_id: str, asset_id: UUID, language: str, content: str,
+        format: str = "vtt", include_background: bool = False,
+        *, expected_utterances: list[dict] | None = None,
+    ) -> bool:
+        asset_key = (owner_id, str(asset_id))
+        with self._conn() as conn, conn.transaction():
+            if expected_utterances is not None:
+                # Lock speakers before utterances, matching the order of speaker deletion.
+                conn.execute(
+                    """
+                    SELECT s.id
+                    FROM media_speakers s
+                    WHERE s.owner_id = %s AND EXISTS (
+                        SELECT 1 FROM media_utterances u
+                        WHERE u.owner_id = s.owner_id AND u.asset_id = %s AND u.speaker_id = s.id
+                    )
+                    ORDER BY s.id
+                    FOR SHARE OF s
+                    """,
+                    asset_key,
+                )
+                conn.execute(
+                    """
+                    SELECT id FROM media_utterances WHERE owner_id = %s AND asset_id = %s
+                    ORDER BY start_ms, end_ms, id
+                    FOR SHARE
+                    """,
+                    asset_key,
+                )
+                current = conn.execute(ASSET_UTTERANCES_WITH_SPEAKERS, asset_key).fetchall()
+                if current != expected_utterances:
+                    return False
+            conn.execute(
+                """
+                INSERT INTO media_caption_tracks (owner_id, asset_id, language, format, include_background, content)
+                VALUES (%s, %s, %s, %s, %s, %s)
+                ON CONFLICT (owner_id, asset_id, language, format, include_background)
+                WHERE asset_id IS NOT NULL DO UPDATE SET content = EXCLUDED.content
+                """,
+                (*asset_key, language, format, include_background, content),
+            )
+        return True
+
+    def enqueue_missing_captions(self, owner_id: UUID, languages: tuple[str, ...]) -> int:
+        if not languages:
+            return 0
+        with self._conn() as conn:
+            rows = conn.execute(
+                """
+                SELECT assets.asset_id, c.language, c.content
+                FROM (
+                    SELECT DISTINCT asset_id
+                    FROM media_utterances
+                    WHERE owner_id = %s AND NOT is_background
+                ) assets
+                LEFT JOIN media_caption_tracks c
+                    ON c.owner_id = %s AND c.asset_id = assets.asset_id
+                    AND c.format = 'vtt' AND NOT c.include_background AND c.language = ANY(%s)
+                """,
+                (str(owner_id), str(owner_id), list(languages)),
+            )
+            fresh_languages: dict[UUID, set[str]] = {}
+            for row in rows:
+                fresh = fresh_languages.setdefault(row["asset_id"], set())
+                if row["language"] is not None and not cached_track_stale(row["content"], row["language"]):
+                    fresh.add(row["language"])
+            assets = [asset_id for asset_id, fresh in fresh_languages.items() if not fresh.issuperset(languages)]
+            if not assets:
+                return 0
+            return conn.execute(
+                f"""
+                INSERT INTO media_jobs (owner_id, asset_id, job_type)
+                SELECT %s, asset_id, 'generate_captions' FROM unnest(%s::uuid[]) AS assets(asset_id)
+                ON CONFLICT (owner_id, asset_id, job_type) WHERE asset_id IS NOT NULL
+                DO UPDATE SET {RESET_JOB} WHERE media_jobs.status IN ('succeeded', 'failed')
+                """,
+                (str(owner_id), assets),
+            ).rowcount
 
     def replace_utterances(self, job: Job, utterances: list[dict], *, refresh_index: bool = False) -> None:
         with self._conn() as conn, conn.transaction():

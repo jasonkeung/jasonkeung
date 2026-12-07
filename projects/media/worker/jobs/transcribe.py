@@ -808,6 +808,8 @@ def transcribe(
         audio_url = store.presign_get(audio_key, expires_in=900)
         utterances = transcriber.transcribe(audio_url)
     queue.replace_utterances(job, utterances, refresh_index=True)
+    if utterances and os.getenv("MEDIA_PRETRANSLATE_CAPTIONS", "1") != "0":
+        queue.enqueue_asset_job(job, "generate_captions", requeue=True)
 
 
 def index_transcript(

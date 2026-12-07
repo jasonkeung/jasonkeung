@@ -6,6 +6,7 @@ from tempfile import TemporaryDirectory
 from backend.media.storage import BlobStore, derivative_key
 
 from ..queue import Job, MediaQueue
+from .captions import generate_captions
 from .edit_render import render_edit
 from .keyframes import describe_keyframes
 from .metadata import extract_metadata
@@ -62,6 +63,7 @@ HANDLERS: dict[str, Handler] = {
     "extract_metadata": metadata,
     "generate_proxy": generate_proxy,
     "transcribe": transcribe,
+    "generate_captions": generate_captions,
     "index_transcript": index_transcript,
     "describe_keyframes": describe_keyframes,
     "render_edit": render_edit,

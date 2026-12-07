@@ -417,7 +417,7 @@ class OpenAITranscriberTest(TestCase):
         client = FakeClient(OPENAI_RESPONSE)
         transcriber = OpenAITranscriber("test-key", client=client)
 
-        with patch.dict("os.environ", {"MEDIA_EMBEDDING_API_KEY": ""}):
+        with patch.dict("os.environ", {"MEDIA_EMBEDDING_API_KEY": "", "MEDIA_PRETRANSLATE_CAPTIONS": "1"}):
             transcribe(
                 queue,
                 store,
@@ -428,7 +428,7 @@ class OpenAITranscriberTest(TestCase):
             )
 
         self.assertEqual(len(queue.utterances[ASSET_ID_1]), 2)
-        self.assertEqual(queue.enqueued, [("index_transcript", True)])
+        self.assertEqual(queue.enqueued, [("index_transcript", True), ("generate_captions", True)])
         self.assertFalse(queue.moments)
 
     def test_whisper_normalizes_segment_and_filters_words(self):
