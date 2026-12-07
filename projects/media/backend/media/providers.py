@@ -3,11 +3,13 @@
 import json
 import math
 import os
+import re
 from concurrent.futures import ThreadPoolExecutor
 from typing import Any
 
 import httpx
 
+from .captions import cue_needs_translation, utterances_match_language
 from .languages import HAN_RE, VIETNAMESE_RE, to_traditional_chinese
 
 DEFAULT_EMBEDDING_BASE_URL = "https://api.openai.com/v1"
@@ -213,8 +215,8 @@ class TranslationProvider:
         base_url: str = DEFAULT_TRANSLATION_BASE_URL,
         model: str = DEFAULT_TRANSLATION_MODEL,
         client: httpx.Client | None = None,
-        batch_size: int = 40,
-        max_workers: int = 4,
+        batch_size: int = 16,
+        max_workers: int = 8,
     ):
         if batch_size < 1:
             raise ValueError("batch_size must be at least 1")
@@ -230,7 +232,7 @@ class TranslationProvider:
     @property
     def client(self) -> httpx.Client:
         if self._client is None:
-            self._client = httpx.Client()
+            self._client = httpx.Client(limits=httpx.Limits(max_connections=20, max_keepalive_connections=10))
         return self._client
 
     @property
@@ -274,6 +276,10 @@ class TranslationProvider:
         data = response.json()
         content = data["choices"][0]["message"]["content"]
         try:
+            if isinstance(content, str):
+                fenced = re.fullmatch(r"```(?:json)?\s*(.*?)\s*```", content.strip(), re.IGNORECASE | re.DOTALL)
+                if fenced:
+                    content = fenced[1]
             decoded: dict[str, Any] = json.loads(content)
             translations = decoded["translations"]
         except (KeyError, ValueError, TypeError) as exc:
@@ -363,3 +369,25 @@ class TranslationProvider:
             model=os.getenv("MEDIA_TRANSLATE_MODEL", model),
             client=client,
         )
+
+
+def translate_caption_cues(
+    provider: TranslationProvider,
+    utterances: list[dict],
+    cues: list[dict],
+    target_language: str,
+    *,
+    force_all: bool = False,
+) -> list[dict]:
+    if force_all or not utterances_match_language(utterances, target_language):
+        return provider.translate_cues(cues, target_language)
+
+    indices = [
+        index for index, cue in enumerate(cues)
+        if cue_needs_translation(cue["text"], target_language)
+    ]
+    translated = provider.translate_cues([cues[index] for index in indices], target_language)
+    result = cues.copy()
+    for index, cue in zip(indices, translated, strict=True):
+        result[index] = cue
+    return result

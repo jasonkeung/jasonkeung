@@ -15,7 +15,9 @@ from wordle.routes import router as wordle_router
 @asynccontextmanager
 async def lifespan(application: FastAPI):
     pool = create_pool()
-    http_client = httpx.Client(timeout=30.0)
+    http_client = httpx.Client(
+        timeout=30.0, limits=httpx.Limits(max_connections=32, max_keepalive_connections=16)
+    )
     application.state.db_pool = pool
     application.state.http_client = http_client
     try:
@@ -38,6 +40,7 @@ app.add_middleware(
     ],
     allow_methods=["GET", "POST", "DELETE", "PATCH", "PUT", "OPTIONS"],
     allow_headers=["Authorization", "Content-Type"],
+    max_age=86400,
 )
 app.include_router(router, prefix="/api/media")
 app.include_router(connections_router, prefix="/connections")

@@ -41,7 +41,7 @@ export function selectJobs(changedFiles, { eventName, forceAll = false } = {}) {
     } else if (file.startsWith('projects/media/backend/')) {
       add(['lint', 'media', 'image_api']);
       if (file.startsWith('projects/media/backend/migrations/') ||
-          /^projects\/media\/backend\/media\/(__init__|config|indexing|languages|storage)\.py$/.test(file)) {
+          /^projects\/media\/backend\/media\/(__init__|captions|config|indexing|languages|providers|storage)\.py$/.test(file)) {
         selected.add('image_worker');
       }
     } else if (file.startsWith('projects/media/worker/')) {

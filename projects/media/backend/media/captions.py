@@ -1,14 +1,21 @@
 """Pure, deterministic caption formatting and multi-clip timeline rebasing.
 
-These helpers never touch the network or the database. They accept plain
-dictionaries so the router can hand them rows straight from the Supabase
-client and tests can call them with tiny fixtures.
+These helpers never touch the network or the database. The API and worker
+pass in plain dictionaries for utterances and cues.
 """
 
 import re
 from math import ceil
 
-from .languages import HAN_RE, to_traditional_chinese
+from .languages import (
+    HAN_RE,
+    LATIN_WORD_RE,
+    NON_ASCII_LATIN_RE,
+    VIETNAMESE_RE,
+    has_simplified_chinese,
+    normalize_language,
+    to_traditional_chinese,
+)
 
 _CJK = re.compile(
     r"[\u1100-\u11ff\u2e80-\u30ff\u3130-\u318f\u31c0-\u31ff"
@@ -198,6 +205,22 @@ def split_utterance_into_cues(
     ]
 
 
+def strip_single_unnamed_speaker(cues: list[dict]) -> list[dict]:
+    speakers = {cue["speaker"] for cue in cues if cue.get("speaker")}
+    if len(speakers) == 1 and re.fullmatch(r"SPEAKER_\d+", next(iter(speakers))):
+        return [{key: value for key, value in cue.items() if key != "speaker"} for cue in cues]
+    return cues
+
+
+def cues_from_utterances(utterances: list[dict]) -> list[dict]:
+    cues = []
+    for utterance in utterances:
+        speaker = utterance.get("speaker") or utterance.get("diarization_label")
+        source = {**utterance, "speaker": speaker} if speaker else utterance
+        cues.extend(split_utterance_into_cues(source))
+    return strip_single_unnamed_speaker(cues)
+
+
 def _timestamp(ms: int, separator: str) -> str:
     """Render ``ms`` as ``HH:MM:SS{.mmm|,mmm}`` using the given separator."""
     millis = ms % 1000
@@ -323,3 +346,56 @@ def rebase_utterances_for_clips(
                 rebased.append(cue)
         offset += clip_end - clip_start
     return rebased
+
+
+_SPEAKER_PREFIX = re.compile(r"^[^:\n]{1,60}:\s+")
+_CUE_TIME_LINE = re.compile(r"^\d{2}:\d{2}:\d{2}[.,]\d{3}\s+-->\s+")
+_VIET_ENGLISH_HINT = re.compile(
+    r"(?:'(?:s|t|re|ve|ll|m|d)\b|\b(?:the|and|let's|lets|go|going|this|that|with|from|for|you|are|was|were|have|what|when|where|okay|yeah|right|just)\b)",
+    re.IGNORECASE,
+)
+
+
+def extract_caption_cue_texts(content: str) -> list[str]:
+    texts: list[str] = []
+    for raw_line in content.splitlines():
+        line = raw_line.strip()
+        if not line or line == "WEBVTT" or line.isdigit() or _CUE_TIME_LINE.match(line):
+            continue
+        texts.append(_SPEAKER_PREFIX.sub("", line))
+    return texts
+
+
+def _has_language_leak(text: str, target_language: str) -> bool:
+    if target_language == "en":
+        return bool(HAN_RE.search(text) or VIETNAMESE_RE.search(text) or NON_ASCII_LATIN_RE.search(text))
+    if target_language == "zh-Hant":
+        return bool(has_simplified_chinese(text) or LATIN_WORD_RE.search(text))
+    if target_language == "vi":
+        return bool(HAN_RE.search(text) or _VIET_ENGLISH_HINT.search(text))
+    return False
+
+
+def cue_needs_translation(text: str, target_language: str) -> bool:
+    return _has_language_leak(text, target_language) or (
+        target_language == "zh-Hant" and not HAN_RE.search(text)
+    )
+
+
+def utterances_match_language(utterances: list[dict], target_language: str) -> bool:
+    return all(normalize_language(row.get("language")) == target_language for row in utterances)
+
+
+def needs_translation(utterances: list[dict], cues: list[dict], target_language: str) -> bool:
+    return not utterances_match_language(utterances, target_language) or any(
+        cue_needs_translation(cue["text"], target_language) for cue in cues
+    )
+
+
+def cached_track_has_language_leak(content: str, target_language: str) -> bool:
+    return any(_has_language_leak(text, target_language) for text in extract_caption_cue_texts(content))
+
+
+def cached_track_stale(content: str, target_language: str) -> bool:
+    cue_texts = extract_caption_cue_texts(content)
+    return any(_has_language_leak(text, target_language) for text in cue_texts) or has_oversized_cue(cue_texts)
