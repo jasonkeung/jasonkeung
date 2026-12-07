@@ -462,6 +462,7 @@ export function App() {
       </header> : <header className="workspace-bar">
         <div className="workspace-brand">
           <Button className="desktop-toggle" variant="ghost" size="icon" aria-label={sidebar ? 'Hide navigation' : 'Show navigation'}
+            title={sidebar ? 'Hide navigation' : 'Show navigation'}
             aria-expanded={sidebar} aria-controls="workspace-sidebar" onClick={() => setSidebar(!sidebar)}>
             <PanelLeft aria-hidden="true" />
           </Button>

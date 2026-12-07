@@ -26,9 +26,9 @@ export function Composer({ label, action, agents, running = [], onPost, voice }:
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
   const fragment = /(?<![\p{L}\p{N}_.%+@-])@([a-z0-9_-]*)$/iu.exec(draft.slice(0, caret));
-  const options = fragment && !dismissed ? agents.filter(agent => agent.enabled &&
+  const options = fragment && !dismissed && !busy ? agents.filter(agent => agent.enabled &&
     agentHandle(agent).toLowerCase().startsWith(fragment[1].toLowerCase())).slice(0, 8) : [];
-  const selected = options[choice];
+  const selected = options[choice] ?? options[0];
   const mentions = mentionHandles(draft);
   const steering = agents.filter(agent => running.includes(agent.id) &&
     (mentions.has(agentHandle(agent).toLowerCase()) || mentions.has(agent.id.toLowerCase())));
@@ -46,14 +46,18 @@ export function Composer({ label, action, agents, running = [], onPost, voice }:
   }
 
   function keys(event: KeyboardEvent<HTMLTextAreaElement>) {
-    if (!options.length || event.nativeEvent.isComposing || event.shiftKey) return;
+    if (event.nativeEvent.isComposing || event.shiftKey || event.altKey || event.ctrlKey || event.metaKey) return;
+    if (event.key === 'Enter') {
+      event.preventDefault();
+      if (selected) choose(selected);
+      else if (!busy && draft.trim()) event.currentTarget.form?.requestSubmit();
+      return;
+    }
+    if (!options.length) return;
     if (event.key === 'ArrowDown' || event.key === 'ArrowUp') {
       event.preventDefault();
       const direction = event.key === 'ArrowDown' ? 1 : -1;
-      setChoice(index => (index + direction + options.length) % options.length);
-    } else if (event.key === 'Enter' && selected) {
-      event.preventDefault();
-      choose(selected);
+      setChoice(index => ((index < options.length ? index : 0) + direction + options.length) % options.length);
     } else if (event.key === 'Escape') {
       event.preventDefault();
       setDismissed(true);
@@ -77,10 +81,10 @@ export function Composer({ label, action, agents, running = [], onPost, voice }:
   }
 
   return <div className="composer-wrap">
-    <form className="composer board-composer" onSubmit={submit}>
+    <form className="composer" onSubmit={submit}>
       <label className="sr-only" htmlFor={id}>{label}</label>
-      <Textarea ref={input} id={id} name="content" className="composer-input" rows={2} maxLength={50000}
-        placeholder={label} value={draft} disabled={busy} aria-controls={options.length ? `${id}-mentions` : undefined}
+      <Textarea ref={input} id={id} name="content" className="composer-input" rows={1} autoResize maxLength={50000}
+        placeholder={label} value={draft} readOnly={busy} aria-controls={options.length ? `${id}-mentions` : undefined}
         onChange={event => {
           setDraft(event.currentTarget.value);
           setCaret(event.currentTarget.selectionStart);
@@ -102,10 +106,14 @@ export function Composer({ label, action, agents, running = [], onPost, voice }:
       </ul>}
       <div className="composer-bar">
         <div className="board-chips" aria-live="polite">
-          {steering.map(agent => <Badge key={agent.id} variant="info">Steer @{agentHandle(agent)}</Badge>)}
+          {steering.map(agent => <Badge key={agent.id}>Steer @{agentHandle(agent)}</Badge>)}
         </div>
-        <div className="board-controls"><CallPicker voice={voice} />
-        <Button type="submit" size="sm" disabled={busy || !draft.trim()}><ArrowUp aria-hidden="true" />{busy ? 'Posting…' : action}</Button></div>
+        <div className="composer-actions">
+          <CallPicker voice={voice} />
+          <Button type="submit" size="icon" aria-label={busy ? 'Sending…' : action} title={action} disabled={busy || !draft.trim()}>
+            <ArrowUp aria-hidden="true" />
+          </Button>
+        </div>
       </div>
     </form>
     {error && <p className="composer-error" role="alert">{error}</p>}
@@ -120,9 +128,9 @@ function CallPicker({ voice }: { voice: Parameters<typeof Composer>[0]['voice'] 
   return <Dialog open={open} onOpenChange={next => {
     if (!busy) { setOpen(next); setError(''); }
   }}>
-    <DialogTrigger render={<Button type="button" size="sm" variant="outline" aria-disabled={Boolean(voice.unavailable)}
-      aria-describedby={voice.unavailable ? hint : undefined} title={voice.unavailable} />}
-      onClick={event => { if (voice.unavailable) event.preventDefault(); }}><Phone aria-hidden="true" />Call</DialogTrigger>
+    <DialogTrigger render={<Button type="button" size="icon" variant="ghost" aria-label="Call" aria-disabled={Boolean(voice.unavailable)}
+      aria-describedby={voice.unavailable ? hint : undefined} title={voice.unavailable ?? 'Call an agent'} />}
+      onClick={event => { if (voice.unavailable) event.preventDefault(); }}><Phone aria-hidden="true" /></DialogTrigger>
     {voice.unavailable && <span id={hint} className="sr-only">{voice.unavailable}</span>}
     <DialogContent>
       <DialogTitle>Call an agent</DialogTitle>

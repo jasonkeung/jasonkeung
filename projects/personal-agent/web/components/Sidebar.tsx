@@ -113,7 +113,8 @@ export function Sidebar({
                     <span>{agent.name}<small className="technical">{caption}</small></span>
                   </div>
                   {(!ownerId || ownerId === agent.ownerUserId) && <Button type="button" className="edit-agent" variant="ghost" size="icon"
-                    aria-label={`Edit ${agent.name}`} aria-expanded={editor === agent.id} onClick={() => toggleEditor(agent.id)}>
+                    aria-label={`Edit ${agent.name}`} title={`Edit ${agent.name}`}
+                    aria-expanded={editor === agent.id} onClick={() => toggleEditor(agent.id)}>
                     <Pencil aria-hidden="true" />
                   </Button>}
                 </div>

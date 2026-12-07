@@ -243,9 +243,10 @@ function mockBoard(initialNotifications: { id: string; title: string; body: stri
         ...messages[0], id: `event-${index}`, kind: 'widget_event', content, uiBlocks: [], dispatchedAgents: [],
       })));
     },
-    appendReplies(first: number, last: number) {
+    appendReplies(first: number, last: number, minutesLater = 0) {
+      const createdAt = new Date(Date.parse(timestamp) + minutesLater * 60_000).toISOString();
       for (let index = first; index <= last; index++) {
-        messages.push({ ...messages[0], id: `reply-${index}`, content: `Reply ${index}`, dispatchedAgents: [] });
+        messages.push({ ...messages[0], id: `reply-${index}`, content: `Reply ${index}`, createdAt, dispatchedAgents: [] });
       }
       stream?.enqueue(new TextEncoder().encode(`id: test:${last}\nevent: message.created\ndata: {}\n\n`));
     },
@@ -266,12 +267,23 @@ it('starts a thread using keyboard autocomplete, steers in place, and opens the 
   render(<><style>{'[popover][data-open] { display: block !important }'}</style><App /></>);
   await screen.findByText('No open threads.');
   const composer = screen.getByRole('textbox', { name: 'Start a new thread…' });
+  const send = screen.getByRole('button', { name: 'Start thread' });
+  const call = screen.getByRole('button', { name: 'Call' });
+  expect(send.textContent).toBe('');
+  expect(call.textContent).toBe('');
   fireEvent.change(composer, { target: { value: 'Compare the sources @' } });
   expect(screen.getByRole('button', { name: '@main codex' })).toBeVisible();
   expect(screen.queryByRole('button', { name: '@offline claude' })).not.toBeInTheDocument();
   fireEvent.keyDown(composer, { key: 'Enter' });
   expect(composer).toHaveValue('Compare the sources @main ');
-  fireEvent.click(screen.getByRole('button', { name: 'Start thread' }));
+  const post = ['/api/channels/inbox/threads', expect.objectContaining({ method: 'POST' })];
+  expect(fetcher.mock.calls).not.toContainEqual(post);
+  expect(fireEvent.keyDown(composer, { key: 'Enter', shiftKey: true })).toBe(true);
+  expect(fireEvent.keyDown(composer, { key: 'Enter', isComposing: true })).toBe(true);
+  expect(fireEvent.keyDown(composer, { key: 'Enter', ctrlKey: true })).toBe(true);
+  expect(composer).toHaveValue('Compare the sources @main ');
+  expect(fetcher.mock.calls).not.toContainEqual(post);
+  fireEvent.keyDown(composer, { key: 'Enter' });
   expect(await screen.findByText('Received by @main')).toBeVisible();
   expect(screen.getByRole('button', { name: 'Stop @main' })).toBeVisible();
   expect(fetcher.mock.calls).toContainEqual(['/api/channels/inbox/threads', expect.objectContaining({
@@ -292,11 +304,46 @@ it('starts a thread using keyboard autocomplete, steers in place, and opens the 
   const transcript = screen.getByRole('button', { name: 'Transcript' });
   fireEvent.click(transcript);
   const drawer = await screen.findByRole('dialog', { name: 'Run transcript' });
+  expect(within(drawer).getAllByRole('button', { name: /^Close/ })).toHaveLength(1);
   expect(await within(drawer).findByText('Boat checked both sources')).toBeVisible();
   expect(fetcher.mock.calls.some(([path]) => path === '/api/runs/original/events')).toBe(true);
   fireEvent.click(within(drawer).getByRole('button', { name: 'Close transcript' }));
   await waitFor(() => expect(screen.queryByRole('dialog', { name: 'Run transcript' })).not.toBeInTheDocument());
   await waitFor(() => expect(transcript).toHaveFocus());
+});
+
+it('groups consecutive messages within five minutes and starts a fresh header after gaps or widget activity', async () => {
+  const board = mockBoard();
+  board.showThread();
+  board.appendReplies(1, 1, 5);
+  board.appendWidgetActivity();
+  board.appendReplies(2, 2, 5);
+  board.appendReplies(3, 3, 11);
+  render(<App />);
+  fireEvent.click(await screen.findByRole('button', { name: /Compare the sources/ }));
+  const stream = within(await screen.findByRole('list', { name: 'Thread messages' }));
+  const continuation = await stream.findByText('Reply 1');
+  expect(continuation.closest('li')).toHaveAttribute('data-continuation', 'true');
+  expect(continuation.closest('li')).not.toHaveTextContent('You');
+  expect((await stream.findByText('Reply 2')).closest('li')).toHaveTextContent('You');
+  expect((await stream.findByText('Reply 3')).closest('li')).toHaveTextContent('You');
+});
+
+it.each(['channel', 'thread'])('shows a single side panel close control in the docked %s view', async view => {
+  vi.stubGlobal('matchMedia', (media: string) => ({
+    media, matches: media === '(min-width: 1280px)', addEventListener: vi.fn(), removeEventListener: vi.fn(),
+  }));
+  mockBoard([], [], true).showThread();
+  render(<App />);
+  if (view === 'thread') fireEvent.click(await screen.findByRole('button', { name: /Compare the sources/ }));
+  fireEvent.click(await screen.findByRole('button', { name: 'Side panel' }));
+  const panel = await screen.findByRole('complementary', { name: 'Channel surfaces' });
+  expect(screen.queryByRole('button', { name: 'Side panel' })).not.toBeInTheDocument();
+  const buttons = within(panel).getAllByRole('button', { name: /^Close/ });
+  expect(buttons).toHaveLength(1);
+  fireEvent.click(buttons[0]);
+  const toggle = await screen.findByRole('button', { name: 'Side panel' });
+  await waitFor(() => expect(toggle).toHaveFocus());
 });
 
 it('switches between a channel, its thread, and the resolved filter on mobile', async () => {

@@ -2,7 +2,7 @@ import { lazy, Suspense, useCallback, useEffect, useRef, useState, type ReactNod
 import { Badge } from '@jasonkeung/design-system/badge';
 import { Button } from '@jasonkeung/design-system/button';
 import { SegmentedControl, SegmentedControlItem } from '@jasonkeung/design-system/segmented-control';
-import { Activity, ChevronLeft, FileText, PanelRight, Phone } from 'lucide-react';
+import { Activity, Check, ChevronLeft, FileText, PanelRight, Phone, RotateCcw, X } from 'lucide-react';
 import {
   isActive, type Agent, type Channel, type ChannelAccess, type ChannelPrefs, type Message, type MuteLevel,
   type Run, type ThreadMessagePage, type ThreadSummary, type WidgetStateSnapshot,
@@ -22,7 +22,8 @@ const MessageMarkdown = lazy(() => import('./MessageMarkdown.js'));
 const UiBlocks = lazy(() => import('./UiBlocks.js').then(module => ({ default: module.UiBlocks })));
 const WidgetCard = lazy(() => import('./UiBlocks.js').then(module => ({ default: module.WidgetCard })));
 const clock = new Intl.DateTimeFormat(undefined, { hour: 'numeric', minute: '2-digit' });
-const relative = new Intl.RelativeTimeFormat(undefined, { numeric: 'auto' });
+const gutterClock = new Intl.DateTimeFormat(undefined, { hour: '2-digit', minute: '2-digit', hourCycle: 'h23' });
+const relative = new Intl.RelativeTimeFormat(undefined, { numeric: 'auto', style: 'short' });
 const pageSize = 50;
 const muteOptions = [
   { value: 'all', label: 'All' }, { value: 'mentions', label: 'Mentions' }, { value: 'none', label: 'None' },
@@ -58,6 +59,13 @@ function groupActivity(messages: Message[]) {
   return groups;
 }
 
+function continuesMessage(previous: Message | Message[] | undefined, message: Message) {
+  if (!previous || Array.isArray(previous) || previous.kind === 'call' || message.kind === 'call') return false;
+  const elapsed = Date.parse(message.createdAt) - Date.parse(previous.createdAt);
+  return elapsed >= 0 && elapsed <= 5 * 60_000
+    && previous.authorType === message.authorType && previous.actorId === message.actorId && previous.authorName === message.authorName;
+}
+
 const dispatchLabels = {
   received: 'Received by',
   steered: 'Steered',
@@ -73,10 +81,12 @@ function authorName(message: Message) {
     : message.authorName;
 }
 
-function DispatchChips({ message }: { message: Message }) {
-  return message.dispatchedAgents.map(dispatch => <Badge key={dispatch.agentId} variant={dispatch.status === 'forbidden' ? 'warning' : 'info'} title={dispatch.error}>
-    {dispatchLabels[dispatch.status]} @{dispatch.handle}
-  </Badge>);
+function DispatchNotes({ message }: { message: Message }) {
+  if (!message.dispatchedAgents.length) return null;
+  return <p className="dispatch-notes">{message.dispatchedAgents.map((dispatch, index) =>
+    <span key={dispatch.agentId} data-warning={dispatch.status === 'forbidden'} title={dispatch.error}>
+      {index > 0 && ' · '}{dispatchLabels[dispatch.status]} @{dispatch.handle}
+    </span>)}</p>;
 }
 
 function ActivityStrip({ events }: { events: Message[] }) {
@@ -87,34 +97,38 @@ function ActivityStrip({ events }: { events: Message[] }) {
       <ul>{events.map(event => <li key={event.id}>
         <time dateTime={event.createdAt}>{clock.format(new Date(event.createdAt))}</time>
         <span><strong>{authorName(event)}</strong> · {event.content}</span>
-        <DispatchChips message={event} />
+        <DispatchNotes message={event} />
       </li>)}</ul>
     </details>
   </li>;
 }
 
-function MessageItem({ message, onTranscript, ...widgets }: Parameters<typeof UiBlocks>[0] & {
+function MessageItem({ message, continuation, onTranscript, ...widgets }: Parameters<typeof UiBlocks>[0] & {
+  continuation: boolean;
   onTranscript: (id: string, button: HTMLElement) => void;
 }) {
   const runId = message.authorType === 'agent' ? message.runId : undefined;
-  return <li className="message">
-    <span className="avatar" data-author={message.authorType} aria-hidden="true">{message.authorName.slice(0, 1)}</span>
+  const created = new Date(message.createdAt);
+  return <li className="message" data-continuation={continuation}>
+    {continuation
+      ? <time className="message-time-gutter" dateTime={message.createdAt}>{gutterClock.format(created)}</time>
+      : <span className="avatar" data-author={message.authorType} aria-hidden="true">{message.authorName.slice(0, 1)}</span>}
     <article className="message-body">
-      <div className="message-meta">
-        <strong>{authorName(message)}</strong>
-        <time dateTime={message.createdAt}>{clock.format(new Date(message.createdAt))}</time>
+      {(!continuation || runId) && <div className="message-meta">
+        {!continuation && <><strong>{authorName(message)}</strong><time dateTime={message.createdAt}>{clock.format(created)}</time></>}
+        {runId && <Button className="message-transcript" variant="ghost" type="button" size="icon"
+          aria-label="Transcript" title="View run transcript"
+          onClick={event => onTranscript(runId, event.currentTarget)}><FileText aria-hidden="true" /></Button>}
+      </div>}
+      <div className="message-content">
+        {message.kind === 'call' && message.callMeta ? <CallCard message={message} /> : message.content && <div className="markdown">
+          <Suspense fallback={<p>{message.content}</p>}><MessageMarkdown content={message.content} /></Suspense>
+        </div>}
+        {message.uiBlocks.length > 0 && <Suspense fallback={<p role="status">Loading widgets…</p>}>
+          <UiBlocks message={message} {...widgets} />
+        </Suspense>}
+        <DispatchNotes message={message} />
       </div>
-      {message.kind === 'call' && message.callMeta ? <CallCard message={message} /> : message.content && <div className="markdown">
-        <Suspense fallback={<p>{message.content}</p>}><MessageMarkdown content={message.content} /></Suspense>
-      </div>}
-      {message.uiBlocks.length > 0 && <Suspense fallback={<p role="status">Loading widgets…</p>}>
-        <UiBlocks message={message} {...widgets} />
-      </Suspense>}
-      {(Boolean(message.dispatchedAgents.length) || runId) && <div className="board-chips message-chips">
-        <DispatchChips message={message} />
-        {runId && <Button variant="outline" type="button" size="sm"
-          onClick={event => onTranscript(runId, event.currentTarget)}><FileText aria-hidden="true" />Transcript</Button>}
-      </div>}
     </article>
   </li>;
 }
@@ -144,8 +158,9 @@ function MuteChoice({ label, value, disabled, onChange }: {
     valueContent={`Mute: ${muteOptions.find(option => option.value === value)?.label}`} />;
 }
 
-function ThreadDetail({ thread, agents, client, revision, refresh, goBack, theme, openPanel, onTranscript, showPanel, voice, voiceBar }: {
+function ThreadDetail({ thread, agents, client, revision, refresh, goBack, mobile, theme, panelToggle, openPanel, onTranscript, showPanel, voice, voiceBar }: {
   thread: ThreadSummary; agents: Agent[]; client: Client; revision: number; refresh: () => void; goBack: () => void; theme: Theme;
+  mobile: boolean; panelToggle: ReactNode;
   openPanel: (button: HTMLElement, widget?: boolean) => void; onTranscript: (id: string, button: HTMLElement) => void;
   showPanel: (widget?: PanelSelection['widget']) => ReactNode; voice: Parameters<typeof Composer>[0]['voice']; voiceBar?: ReactNode;
 }) {
@@ -255,20 +270,28 @@ function ThreadDetail({ thread, agents, client, revision, refresh, goBack, theme
   const active = detail?.runs.filter(isActive) ?? [];
   const loaded = mergeMessages(detail?.root ? [detail.root] : [], detail?.messages ?? []);
   const canLoadOlder = detail && !detail.end && detail.messages[0]?.id !== thread.rootMessageId;
+  const groups = groupActivity(loaded);
+  const BackIcon = mobile ? ChevronLeft : X;
+  const ResolveIcon = thread.resolvedAt ? RotateCcw : Check;
 
   return <div className="board-detail-shell"><section className="board-detail" aria-label="Thread">
-    <header className="board-toolbar">
-      <Button type="button" variant="ghost" size="sm" onClick={goBack}><ChevronLeft aria-hidden="true" />Back to threads</Button>
+    <header className="board-toolbar thread-toolbar">
+      {mobile && <Button type="button" variant="ghost" size="icon" aria-label="Back to threads" title="Back to threads" onClick={goBack}>
+        <BackIcon aria-hidden="true" />
+      </Button>}
+      <h2>Thread</h2>
       <div className="board-controls">
-        <Button type="button" variant="ghost" size="icon" aria-label="Side panel" onClick={event => openPanel(event.currentTarget)}>
-          <PanelRight aria-hidden="true" />
-        </Button>
         <MuteChoice label="Thread mute" value={thread.muteLevel} disabled={pending}
           onChange={muteLevel => void act(`/threads/${id}/prefs`, 'PATCH', { muteLevel })} />
-        <Button type="button" variant="outline" size="sm" disabled={pending}
+        <Button type="button" variant="ghost" size="icon" disabled={pending}
+          aria-label={thread.resolvedAt ? 'Reopen' : 'Resolve'} title={thread.resolvedAt ? 'Reopen thread' : 'Resolve thread'}
           onClick={() => void act(`/threads/${id}/${thread.resolvedAt ? 'reopen' : 'resolve'}`)}>
-          {thread.resolvedAt ? 'Reopen' : 'Resolve'}
+          <ResolveIcon aria-hidden="true" />
         </Button>
+        {!mobile && <Button type="button" variant="ghost" size="icon" aria-label="Back to threads" title="Close thread" onClick={goBack}>
+          <BackIcon aria-hidden="true" />
+        </Button>}
+        {panelToggle}
       </div>
     </header>
     {active.length > 0 && <div className="board-active" aria-label="Active agents">{active.map(run => {
@@ -290,10 +313,13 @@ function ThreadDetail({ thread, agents, client, revision, refresh, goBack, theme
       {canLoadOlder && <div className="board-pagination"><Button variant="outline" type="button" size="sm" disabled={loadingOlder}
         onClick={() => void loadOlder()}>{loadingOlder ? 'Loading…' : 'Load earlier replies'}</Button></div>}
       <ol className="message-list" aria-label="Thread messages">
-        {detail && groupActivity(loaded).map(group => Array.isArray(group)
-          ? <ActivityStrip key={group[0].id} events={group} />
-          : <MessageItem key={group.id} message={group} snapshots={detail.snapshots} userId={thread.ownerId}
-            onInteract={interact} onExpand={expand} theme={theme} onTranscript={onTranscript} />)}
+        {detail && groups.map((group, index) => {
+          if (Array.isArray(group)) return <ActivityStrip key={group[0].id} events={group} />;
+          const previous = groups[index - 1];
+          const continuation = !(canLoadOlder && previous === detail.root) && continuesMessage(previous, group);
+          return <MessageItem key={group.id} message={group} continuation={continuation} snapshots={detail.snapshots} userId={thread.ownerId}
+            onInteract={interact} onExpand={expand} theme={theme} onTranscript={onTranscript} />;
+        })}
       </ol>
 
     </div>
@@ -347,6 +373,7 @@ export function Thread({ channel, agents, client, boardRevision, surfaceRevision
 
   const [panel, setPanel] = useState<(PanelSelection & { expanded?: boolean })>();
   const trigger = useRef<HTMLElement>(null);
+  const panelToggleRef = useRef<HTMLButtonElement>(null);
   const [docked, setDocked] = useState(() => window.matchMedia?.('(min-width: 1280px)').matches ?? false);
   const [access, setAccess] = useState<ChannelAccess>();
   const live = useVoiceCall(client, channel.id, refresh);
@@ -374,12 +401,17 @@ export function Thread({ channel, agents, client, boardRevision, surfaceRevision
       : previous ? undefined : { tab: 'transcript' });
   }
 
+  const panelToggle = (!panel || !docked) && <Button ref={panelToggleRef} type="button" variant="ghost" size="icon"
+    aria-label="Side panel" aria-expanded={Boolean(panel)} title="Open side panel" onClick={event => openPanel(event.currentTarget)}>
+    <PanelRight aria-hidden="true" />
+  </Button>;
+
   function showPanel(widget?: PanelSelection['widget']) {
     if (!panel || hidden) return null;
     return <Suspense fallback={<p role="status">Opening side panel…</p>}><SidePanel channelId={channel.id} client={client} selection={{ ...panel, widget: panel.expanded ? widget : undefined }}
       select={setPanel} close={() => {
         setPanel(undefined);
-        requestAnimationFrame(() => trigger.current?.focus());
+        requestAnimationFrame(() => (trigger.current?.isConnected ? trigger.current : panelToggleRef.current)?.focus());
       }} revision={panel.tab === 'transcript' ? boardRevision + revision + surfaceRevision : surfaceRevision}
       agents={agents} ownerId={ownerId} workspaceOwner={workspaceOwner} theme={theme} docked={docked} /></Suspense>;
   }
@@ -438,11 +470,10 @@ export function Thread({ channel, agents, client, boardRevision, surfaceRevision
             <SegmentedControlItem value="open">Open</SegmentedControlItem>
             <SegmentedControlItem value="resolved">Resolved</SegmentedControlItem>
           </SegmentedControl>
-          {!thread && <Button type="button" variant="ghost" size="icon" aria-label="Side panel"
-            onClick={event => openPanel(event.currentTarget)}><PanelRight aria-hidden="true" /></Button>}
-          <ChannelAccessModal channelId={channel.id} channelName={channel.name} client={client} revision={boardRevision} />
           <MuteChoice label="Channel mute" value={snapshot?.prefs.muteLevel ?? 'all'} disabled={!snapshot || pending}
             onChange={level => void setChannelMute(level)} />
+          <ChannelAccessModal channelId={channel.id} channelName={channel.name} client={client} revision={boardRevision} />
+          {!thread && panelToggle}
         </div>
       </header>
       {error && <div className="workspace-error" role="alert">{error} <Button size="sm" variant="outline" onClick={refresh}>Retry</Button></div>}
@@ -450,23 +481,28 @@ export function Thread({ channel, agents, client, boardRevision, surfaceRevision
         {!snapshot && !error && <p className="board-empty" role="status">Loading threads…</p>}
         {snapshot && !list.length && <p className="board-empty">{filter === 'open' ? 'No open threads.' : 'No resolved threads.'}</p>}
         <ul className="board-thread-list" aria-label="Channel threads">
-          {list.map(item => <li key={item.id}>
-            <Button type="button" variant="ghost" className="board-thread-row" aria-pressed={selected === item.id}
-              onClick={() => setSelected(item.id)}>
-              <span className="board-thread-head"><strong>{item.title || item.rootSnippet || 'Untitled thread'}</strong>
-                <time dateTime={item.lastActivityAt}>{relativeTime(item.lastActivityAt)}</time></span>
-              <span className="board-chips">
-                <span>{item.replyCount} {item.replyCount === 1 ? 'reply' : 'replies'}</span>
-                {item.participantIds.slice(0, 4).map(id => {
-                  const agent = agents.find(candidate => candidate.id === id);
-                  return agent || id === ownerId ? <Badge key={id} variant="info">{agent ? `@${agentHandle(agent)}` : 'You'}</Badge> : null;
-                })}
-                {item.activeRunCount > 0 && <Badge>{item.activeRunCount} running</Badge>}
-                {item.resolvedAt && <Badge>Resolved</Badge>}
-                {item.unread && <Badge>Unread</Badge>}
-              </span>
-            </Button>
-          </li>)}
+          {list.map(item => {
+            const participants = item.participantIds.slice(0, 4).flatMap(id => {
+              const agent = agents.find(candidate => candidate.id === id);
+              return agent ? [`@${agentHandle(agent)}`] : id === ownerId ? ['You'] : [];
+            });
+            const metadata = [`${item.replyCount} ${item.replyCount === 1 ? 'reply' : 'replies'}`, ...participants].join(' · ');
+            return <li key={item.id}>
+              <Button type="button" variant="ghost" className="board-thread-row" aria-pressed={selected === item.id}
+                data-unread={item.unread} onClick={() => setSelected(item.id)}>
+                <span className="board-thread-head">
+                  {item.unread && <span className="sr-only">Unread</span>}
+                  <span className="board-thread-title">{item.title || item.rootSnippet || 'Untitled thread'}</span>
+                  <time dateTime={item.lastActivityAt}>{relativeTime(item.lastActivityAt)}</time>
+                </span>
+                <span className="board-thread-meta">
+                  <span className="thread-participants">{metadata}</span>
+                  {item.activeRunCount > 0 && <span className="thread-running"> · {item.activeRunCount} running</span>}
+                  {item.resolvedAt && <span> · Resolved</span>}
+                </span>
+              </Button>
+            </li>;
+          })}
         </ul>
       </div>
       {!thread && activeCall()}
@@ -479,8 +515,8 @@ export function Thread({ channel, agents, client, boardRevision, surfaceRevision
       }} />
     </section>
     {!thread && showPanel()}
-    {thread && <ThreadDetail key={thread.id} thread={thread} agents={agents} client={client} theme={theme}
-      openPanel={openPanel} showPanel={showPanel} onTranscript={(id, button) => {
+    {thread && <ThreadDetail key={thread.id} thread={thread} agents={agents} client={client} theme={theme} mobile={mobile}
+      panelToggle={panelToggle} openPanel={openPanel} showPanel={showPanel} onTranscript={(id, button) => {
         trigger.current = button;
         setPanel({ tab: 'transcript', runId: id });
       }} voice={voiceOptions(thread.id)} voiceBar={<>
