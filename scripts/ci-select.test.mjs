@@ -42,8 +42,11 @@ test('shared UI and either workspace manifest select both Node workspaces', () =
 });
 
 test('shared Python modules and backend migrations select both Media images', () => {
-  for (const file of ['media/__init__.py', 'media/captions.py', 'media/config.py', 'media/indexing.py',
-    'media/languages.py', 'media/providers.py', 'media/storage.py', 'migrations/standalone_schema.sql']) {
+  for (const file of ['media/__init__.py', 'media/captions.py', 'media/config.py', 'media/indexing.py', 'media/schema.py',
+    'migrations/0083_media_people_and_speaker_decisions.sql',
+    'migrations/0084_media_living_notes_and_multimodal_search.sql',
+    'migrations/0085_media_voiceprints_and_inbox.sql',
+    'media/voiceprints.py', 'media/voiceprint_catalog.py', 'media/languages.py', 'media/providers.py', 'media/storage.py', 'migrations/standalone_schema.sql']) {
     check([`projects/media/backend/${file}`],
       ['lint', 'media', 'image_api', 'image_worker', 'images'], ['api', 'worker']);
   }

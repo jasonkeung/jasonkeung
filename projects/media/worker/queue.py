@@ -1,3 +1,4 @@
+import os
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
@@ -10,15 +11,61 @@ from psycopg.types.json import Jsonb
 from psycopg_pool import ConnectionPool
 
 from backend.media.captions import cached_track_stale
-from backend.media.indexing import RESET_JOB, enqueue_asset_job, invalidate_captions, refresh_transcript_index
+from backend.media.indexing import (
+    RESET_JOB,
+    day_asset_anchor,
+    enqueue_asset_job,
+    invalidate_captions,
+    lock_asset_for_transcript,
+    refresh_transcript_index,
+    request_note_job,
+    speaker_decision_matches,
+    speaker_decisions,
+)
+
+from backend.media.voiceprint_catalog import (
+    apply_voice_assignment,
+    confirmed_profiles,
+    lock_voice_catalog,
+    refresh_voice_assets,
+    sample_clusters,
+    unknown_samples,
+    voice_label,
+)
+from backend.media.voiceprints import MODEL_VERSION, score_cluster
 
 ASSET_UTTERANCES_WITH_SPEAKERS = """
-    SELECT u.id, u.start_ms, u.end_ms, u.language, u.text, u.words, u.speaker_id,
+    SELECT u.id, u.start_ms, u.end_ms, u.language, u.text, u.words, u.speaker_id, u.diarization_label,
            COALESCE(s.name, u.diarization_label) AS speaker
     FROM media_utterances u
     LEFT JOIN media_speakers s ON s.owner_id = u.owner_id AND s.id = u.speaker_id
     WHERE u.owner_id = %s AND u.asset_id = %s AND NOT u.is_background
     ORDER BY u.start_ms, u.end_ms, u.id
+"""
+
+
+NOTE_TIME = "coalesce(a.captured_at, a.created_at)"
+CLIP_NOTE_FIELDS = f"""
+    a.id, a.filename, {NOTE_TIME} AS captured_at, a.metadata->>'location_label' AS location_label,
+    n.title, n.auto_summary, n.user_note, speech.transcript,
+    coalesce(speech.people_ids, '{{}}') AS people_ids, coalesce(speech.speakers, '{{}}') AS speakers
+"""
+CLIP_NOTE_JOINS = """
+    LEFT JOIN media_asset_notes n ON n.owner_id = a.owner_id AND n.asset_id = a.id
+    LEFT JOIN LATERAL (
+        SELECT
+            (SELECT left(string_agg(first.text, ' ' ORDER BY first.start_ms, first.id), 400)
+             FROM (
+                 SELECT u.id, u.start_ms, u.text FROM media_utterances u
+                 WHERE u.owner_id = a.owner_id AND u.asset_id = a.id AND NOT u.is_background
+                 ORDER BY u.start_ms, u.id LIMIT 4
+             ) first) AS transcript,
+            array_agg(DISTINCT s.id ORDER BY s.id) AS people_ids,
+            array_agg(DISTINCT s.name ORDER BY s.name) AS speakers
+        FROM media_utterances u
+        JOIN media_speakers s ON s.owner_id = u.owner_id AND s.id = u.speaker_id
+        WHERE u.owner_id = a.owner_id AND u.asset_id = a.id AND NOT u.is_background
+    ) speech ON true
 """
 
 
@@ -233,6 +280,24 @@ class MediaQueue:
             ).fetchall()
         return [row["id"] for row in rows]
 
+    def enqueue_missing_voiceprints(self, owner_id: UUID) -> int:
+        with self._conn() as conn:
+            return len(conn.execute(
+                """
+                INSERT INTO media_jobs (owner_id, asset_id, job_type)
+                SELECT d.owner_id, d.asset_id, 'extract_voiceprints'
+                FROM media_derivatives d
+                WHERE d.owner_id = %s AND d.kind = 'audio' AND d.status = 'ready'
+                  AND EXISTS (
+                      SELECT 1 FROM media_utterances u
+                      WHERE u.owner_id = d.owner_id AND u.asset_id = d.asset_id AND NOT u.is_background
+                  )
+                ON CONFLICT (owner_id, asset_id, job_type) WHERE asset_id IS NOT NULL DO NOTHING
+                RETURNING id
+                """,
+                (str(owner_id),),
+            ).fetchall())
+
     def assets_missing_transcript_index(self, owner_id: UUID, *, require_embeddings: bool) -> list[UUID]:
         with self._conn() as conn:
             rows = conn.execute(
@@ -330,6 +395,10 @@ class MediaQueue:
         requeue_failed: bool = True,
     ) -> None:
         with self._conn() as conn:
+            if job_type == "extract_voiceprints" and requeue:
+                with conn.transaction():
+                    request_note_job(conn, job.owner_id, job.asset_id, job_type, payload)
+                return
             enqueue_asset_job(
                 conn,
                 job.owner_id,
@@ -340,17 +409,177 @@ class MediaQueue:
                 requeue_failed=requeue_failed,
             )
 
-    def speech_utterances(self, job: Job) -> list[dict]:
-        with self._conn() as conn:
-            return conn.execute(
+    def request_clip_understanding(self, job: Job) -> None:
+        if os.getenv("MEDIA_ENABLE_UNDERSTAND", "1") != "0":
+            with self._conn() as conn, conn.transaction():
+                request_note_job(conn, job.owner_id, job.asset_id, "synthesize_clip")
+
+    def enqueue_missing_notes(self, owner_id: UUID) -> int:
+        with self._conn() as conn, conn.transaction():
+            rows = conn.execute(
                 """
-                SELECT start_ms, end_ms, text, words, diarization_label
-                FROM media_utterances
-                WHERE owner_id = %s AND asset_id = %s AND NOT is_background
-                ORDER BY start_ms, end_ms, id
+                SELECT a.id FROM media_assets a
+                LEFT JOIN media_asset_notes n ON n.owner_id = a.owner_id AND n.asset_id = a.id
+                WHERE a.owner_id = %s AND (n.asset_id IS NULL OR EXISTS (
+                    SELECT 1 FROM media_moments m
+                    WHERE m.owner_id = a.owner_id AND m.asset_id = a.id
+                      AND m.source_kind IN ('transcript', 'visual') AND m.search_document IS NULL
+                ))
+                ORDER BY a.id
                 """,
-                (job.owner_id, str(job.asset_id)),
+                (str(owner_id),),
             ).fetchall()
+            for row in rows:
+                request_note_job(conn, owner_id, row["id"], "synthesize_clip")
+        return len(rows)
+
+    def clip_note_inputs(self, job: Job, instant: datetime, day) -> dict:
+        key = (job.owner_id, job.asset_id)
+        midnight = datetime.combine(day, datetime.min.time(), UTC)
+        early = max(midnight, instant - timedelta(minutes=45))
+        late = min(midnight + timedelta(days=1, microseconds=-1), instant + timedelta(minutes=45))
+        with self._conn() as conn:
+            notes = conn.execute(
+                "SELECT * FROM media_asset_notes WHERE owner_id = %s AND asset_id = %s", key,
+            ).fetchone() or {}
+            moments = conn.execute(
+                """
+                SELECT id, start_ms, end_ms, source_kind, description, metadata, search_document,
+                       embedding::text AS embedding
+                FROM media_moments WHERE owner_id = %s AND asset_id = %s
+                  AND source_kind IN ('transcript', 'visual')
+                ORDER BY source_kind, start_ms, end_ms, id
+                """,
+                key,
+            ).fetchall()
+            neighbors = conn.execute(
+                f"""
+                WITH nearby AS (
+                    (SELECT a.* FROM media_assets a
+                     WHERE a.owner_id = %s AND {NOTE_TIME} >= %s AND ({NOTE_TIME}, a.id) < (%s, %s)
+                     ORDER BY {NOTE_TIME} DESC, a.id DESC LIMIT 2)
+                    UNION ALL
+                    (SELECT a.* FROM media_assets a
+                     WHERE a.owner_id = %s AND {NOTE_TIME} <= %s AND ({NOTE_TIME}, a.id) > (%s, %s)
+                     ORDER BY {NOTE_TIME}, a.id LIMIT 2)
+                )
+                SELECT {CLIP_NOTE_FIELDS} FROM nearby a {CLIP_NOTE_JOINS}
+                ORDER BY {NOTE_TIME}, a.id
+                """,
+                (job.owner_id, early, instant, job.asset_id, job.owner_id, late, instant, job.asset_id),
+            ).fetchall()
+            adjacent = self._day_notes_near(conn, job.owner_id, day)
+            seed = next((moment["embedding"] for moment in moments if moment["embedding"]), None)
+            past = conn.execute(
+                """
+                SELECT day_date, locations, people_ids, auto_summary, user_note, source_hash
+                FROM media_day_notes WHERE owner_id = %s AND day_date < %s::date - 3 AND embedding IS NOT NULL
+                ORDER BY embedding <=> %s::vector, day_date DESC
+                LIMIT 2
+                """,
+                (job.owner_id, day, seed),
+            ).fetchall() if seed else []
+            return {
+                "note": notes, "moments": moments, "neighbors": neighbors,
+                "current_day": next((row for row in adjacent if row["day_date"] == day), {}),
+                "adjacent_days": [row for row in adjacent if row["day_date"] != day],
+                "past_days": past, "people": self._people_directory(conn, job.owner_id),
+            }
+
+    def day_note_inputs(self, owner_id: str, day) -> dict:
+        with self._conn() as conn:
+            notes = self._day_notes_near(conn, owner_id, day)
+            clips = conn.execute(
+                f"""
+                SELECT {CLIP_NOTE_FIELDS}, n.day_note_hash,
+                       n.context_json->>'day_user_note_hash' AS day_user_note_hash
+                FROM media_assets a {CLIP_NOTE_JOINS}
+                WHERE a.owner_id = %s
+                  AND {NOTE_TIME} >= (%s::date::timestamp AT TIME ZONE 'UTC')
+                  AND {NOTE_TIME} < ((%s::date + 1)::timestamp AT TIME ZONE 'UTC')
+                ORDER BY {NOTE_TIME}, a.id
+                """,
+                (owner_id, day, day),
+            ).fetchall()
+            return {
+                "note": next((row for row in notes if row["day_date"] == day), {}),
+                "adjacent_days": [row for row in notes if row["day_date"] != day],
+                "clips": clips, "people": self._people_directory(conn, owner_id),
+            }
+
+    @staticmethod
+    def _day_notes_near(conn, owner_id, day):
+        return conn.execute(
+            """
+            SELECT day_date, locations, people_ids, auto_summary, user_note, source_hash
+            FROM media_day_notes WHERE owner_id = %s AND day_date BETWEEN %s::date - 3 AND %s::date + 3
+            ORDER BY day_date
+            """,
+            (owner_id, day, day),
+        ).fetchall()
+
+    @staticmethod
+    def _people_directory(conn, owner_id):
+        return conn.execute(
+            """
+            SELECT id, name, aliases, relationship, notes
+            FROM media_speakers WHERE owner_id = %s ORDER BY name, id
+            """,
+            (owner_id,),
+        ).fetchall()
+
+    def save_clip_understanding(self, job: Job, day, note: dict, moments: list[dict]) -> None:
+        with self._conn() as conn, conn.transaction():
+            conn.execute(
+                """
+                INSERT INTO media_asset_notes (
+                    owner_id, asset_id, title, auto_summary, context_json, context_hash, day_note_hash
+                )
+                VALUES (%s, %s, %s, %s, %s, %s, %s)
+                ON CONFLICT (owner_id, asset_id) DO UPDATE SET
+                    title = EXCLUDED.title, auto_summary = EXCLUDED.auto_summary,
+                    context_json = EXCLUDED.context_json, context_hash = EXCLUDED.context_hash,
+                    day_note_hash = EXCLUDED.day_note_hash, updated_at = now()
+                """,
+                (job.owner_id, job.asset_id, note["title"], note["auto_summary"],
+                 Jsonb(note["context_json"]), note["context_hash"], note["day_note_hash"]),
+            )
+            for moment in moments:
+                conn.execute(
+                    """
+                    UPDATE media_moments
+                    SET description = %s, search_document = %s, metadata = %s,
+                        embedding = coalesce(%s::vector, embedding)
+                    WHERE owner_id = %s AND asset_id = %s AND id = %s
+                    """,
+                    (moment["description"], moment["search_document"], Jsonb(moment["metadata"]),
+                     _vector_literal(moment.get("new_embedding")), job.owner_id, job.asset_id, moment["id"]),
+                )
+            anchor = day_asset_anchor(conn, job.owner_id, day)
+            if anchor:
+                request_note_job(conn, job.owner_id, anchor["id"], "refresh_day_note", {"day_date": day.isoformat()})
+
+    def save_day_understanding(self, job: Job, day, note: dict, clips_to_refresh: list) -> None:
+        with self._conn() as conn, conn.transaction():
+            conn.execute(
+                """
+                INSERT INTO media_day_notes (
+                    owner_id, day_date, locations, people_ids, auto_summary, embedding, source_hash
+                )
+                VALUES (%s, %s, %s, %s::uuid[], %s, %s::vector, %s)
+                ON CONFLICT (owner_id, day_date) DO UPDATE SET
+                    locations = EXCLUDED.locations, people_ids = EXCLUDED.people_ids,
+                    auto_summary = EXCLUDED.auto_summary, embedding = EXCLUDED.embedding,
+                    source_hash = EXCLUDED.source_hash, updated_at = now()
+                """,
+                (job.owner_id, day, note["locations"], note["people_ids"], note["auto_summary"],
+                 _vector_literal(note["embedding"]), note["source_hash"]),
+            )
+            for asset_id in clips_to_refresh:
+                request_note_job(conn, job.owner_id, asset_id, "synthesize_clip")
+
+    def speech_utterances(self, job: Job) -> list[dict]:
+        return self.asset_utterances_with_speakers(job.owner_id, job.asset_id)
 
     def asset_utterances_with_speakers(self, owner_id: str, asset_id: UUID) -> list[dict]:
         with self._conn() as conn:
@@ -448,20 +677,164 @@ class MediaQueue:
                 (str(owner_id), assets),
             ).rowcount
 
+    def owner_speaker_hints(self, owner_id: UUID, limit: int = 40) -> list[str]:
+        if limit <= 0:
+            return []
+        with self._conn() as conn:
+            rows = conn.execute(
+                """
+                SELECT name, aliases FROM media_speakers
+                WHERE owner_id = %s AND is_recurring
+                ORDER BY updated_at DESC, id
+                """,
+                (str(owner_id),),
+            )
+            unique = {}
+            for row in rows:
+                for name in (row["name"], *row["aliases"]):
+                    if name := " ".join(name.split()):
+                        unique.setdefault(name.casefold(), name)
+                    if len(unique) == limit:
+                        return list(unique.values())
+        return list(unique.values())
+
+    @staticmethod
+    def _voice_utterances(conn, job):
+        return conn.execute(
+            """
+            SELECT id, diarization_label, start_ms, end_ms, is_background, speaker_id, speaker_source,
+                   speaker_confidence, voice_operation_id
+            FROM media_utterances WHERE owner_id = %s AND asset_id = %s
+            ORDER BY start_ms, end_ms, id
+            """,
+            (job.owner_id, str(job.asset_id)),
+        ).fetchall()
+
+    def voice_utterances(self, job):
+        with self._conn() as conn:
+            return self._voice_utterances(conn, job)
+
+    def save_voice_samples(self, job, original_utterances, samples):
+        owner_id, asset_id = job.owner_id, str(job.asset_id)
+        with self._conn() as conn, conn.transaction():
+            lock_voice_catalog(conn, owner_id)
+            if lock_asset_for_transcript(conn, owner_id, asset_id) is None:
+                return
+            current = self._voice_utterances(conn, job)
+            if [(u["id"], u["is_background"]) for u in current] != [
+                (u["id"], u["is_background"]) for u in original_utterances
+            ]:
+                request_note_job(conn, owner_id, asset_id, "extract_voiceprints")
+                return
+
+            speakers_by_label = {}
+            for utterance in current:
+                if not utterance["is_background"]:
+                    manual = utterance["speaker_source"] == "manual" and not utterance["voice_operation_id"]
+                    speaker = utterance["speaker_id"] if manual else None
+                    speakers_by_label.setdefault(voice_label(utterance), set()).add(speaker)
+
+            confirmed = False
+            for sample in samples:
+                label = sample["diarization_label"]
+                manual = speakers_by_label[label]
+                speaker_id = next(iter(manual)) if len(manual) == 1 and sample["quality"] >= 0.5 else None
+                row = conn.execute(
+                    """
+                    INSERT INTO media_voice_samples (
+                        owner_id, asset_id, diarization_label, start_ms, end_ms, model_version,
+                        embedding, quality, speaker_id, is_confirmed
+                    )
+                    VALUES (%s, %s, %s, %s, %s, %s, %s::vector, %s, %s, %s)
+                    ON CONFLICT (owner_id, asset_id, diarization_label, start_ms, end_ms, model_version)
+                    DO UPDATE SET embedding = EXCLUDED.embedding, quality = EXCLUDED.quality,
+                        speaker_id = coalesce(EXCLUDED.speaker_id, media_voice_samples.speaker_id),
+                        is_confirmed = EXCLUDED.quality >= 0.5
+                            AND (media_voice_samples.is_confirmed OR EXCLUDED.is_confirmed)
+                    WHERE media_voice_samples.batch_operation_id IS NULL AND NOT media_voice_samples.ignored
+                    RETURNING is_confirmed
+                    """,
+                    (owner_id, asset_id, label, sample["start_ms"], sample["end_ms"], MODEL_VERSION,
+                     _vector_literal(sample["embedding"]), sample["quality"], speaker_id, speaker_id is not None),
+                ).fetchone()
+                confirmed |= bool(row and row["is_confirmed"])
+            self._match_voice_samples(conn, owner_id, asset_id)
+            if confirmed:
+                request_note_job(conn, owner_id, asset_id, "match_voiceprints")
+
+    def match_voice_samples(self, owner_id):
+        with self._conn() as conn, conn.transaction():
+            lock_voice_catalog(conn, owner_id)
+            self._match_voice_samples(conn, owner_id)
+
+    @staticmethod
+    def _match_voice_samples(conn, owner_id, asset_id=None):
+        profiles, _ = confirmed_profiles(conn, owner_id)
+        if not profiles:
+            return
+        candidates = sample_clusters(unknown_samples(conn, owner_id, asset_id))
+        changed_assets = set()
+        for (candidate_asset, label), samples in sorted(candidates.items()):
+            match = score_cluster(samples, profiles)
+            if match["decision"] != "auto":
+                continue
+            if lock_asset_for_transcript(conn, owner_id, candidate_asset) is None:
+                continue
+            speaker_id = match["speaker_id"]
+            if conn.execute(
+                "SELECT id FROM media_speakers WHERE owner_id = %s AND id = %s FOR KEY SHARE",
+                (owner_id, speaker_id),
+            ).fetchone() is None:
+                continue
+            updated = apply_voice_assignment(
+                conn, owner_id, candidate_asset, label, speaker_id, "voice", match["score"],
+            )
+            if updated:
+                conn.execute(
+                    """
+                    UPDATE media_voice_samples SET speaker_id = %s, is_confirmed = false
+                    WHERE owner_id = %s AND id = ANY(%s::uuid[]) AND speaker_id IS NULL AND NOT ignored
+                    """,
+                    (speaker_id, owner_id, [str(sample["id"]) for sample in samples]),
+                )
+                changed_assets.add(candidate_asset)
+        refresh_voice_assets(conn, owner_id, changed_assets)
+
     def replace_utterances(self, job: Job, utterances: list[dict], *, refresh_index: bool = False) -> None:
         with self._conn() as conn, conn.transaction():
+            if lock_asset_for_transcript(conn, job.owner_id, job.asset_id) is None:
+                return
+            decisions = speaker_decisions(conn, job.owner_id, job.asset_id)
+            decisions.sort(key=lambda decision: decision["scope"] == "line")
+            prior_voice = [u for u in self._voice_utterances(conn, job) if u["speaker_id"] and (
+                u["speaker_source"] == "voice" or u["voice_operation_id"]
+            )]
             conn.execute(
                 "DELETE FROM media_utterances WHERE owner_id = %s AND asset_id = %s",
                 (job.owner_id, str(job.asset_id)),
             )
             for u in utterances:
+                decision = next((d for d in reversed(decisions) if speaker_decision_matches(u, d)), None)
+                speaker_id = decision["speaker_id"] if decision and decision["action"] == "assign" else None
+                speaker_source = "manual" if decision else "diarization"
+                confidence = operation_id = None
+                if decision is None and not u["is_background"]:
+                    matches = [line for line in prior_voice if voice_label(u) == voice_label(line)
+                               and speaker_decision_matches(u, line)]
+                    assignments = {
+                        (line["speaker_id"], line["speaker_source"], line["voice_operation_id"]) for line in matches
+                    }
+                    if len(assignments) == 1:
+                        speaker_id, speaker_source, operation_id = next(iter(assignments))
+                        confidence = matches[0]["speaker_confidence"]
                 conn.execute(
                     """
                     INSERT INTO media_utterances (
                         owner_id, asset_id, start_ms, end_ms, diarization_label,
-                        confidence, is_background, language, text, words
+                        confidence, is_background, language, text, words, speaker_id, speaker_source,
+                        speaker_confidence, voice_operation_id
                     )
-                    VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
+                    VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
                     """,
                     (
                         job.owner_id,
@@ -474,6 +847,10 @@ class MediaQueue:
                         u["language"],
                         u["text"],
                         Jsonb(u["words"]),
+                        speaker_id,
+                        speaker_source,
+                        confidence,
+                        operation_id,
                     ),
                 )
             invalidate_captions(conn, job.owner_id, [str(job.asset_id)])
@@ -568,7 +945,11 @@ class MediaQueue:
             finished_at = None
 
         with self._conn() as conn:
-            refreshed = "job_type = 'index_transcript' AND payload ? 'refresh_requested'"
+            refreshed = (
+                "job_type IN ('index_transcript', 'synthesize_clip', 'refresh_day_note', "
+                "'extract_voiceprints', 'match_voiceprints') "
+                "AND payload ? 'refresh_requested'"
+            )
             row = conn.execute(
                 f"""
                 UPDATE media_jobs
@@ -579,7 +960,10 @@ class MediaQueue:
                     claimed_at = CASE WHEN {refreshed} THEN NULL ELSE %s::timestamptz END,
                     finished_at = CASE WHEN {refreshed} THEN NULL ELSE %s::timestamptz END,
                     attempts = CASE WHEN {refreshed} THEN 0 ELSE attempts END,
-                    payload = CASE WHEN {refreshed} THEN payload - 'refresh_requested' ELSE payload END
+                    payload = CASE WHEN {refreshed} THEN payload - 'refresh_requested'
+                                   WHEN job_type = 'refresh_day_note' AND %s::text = 'succeeded'
+                                       THEN payload - 'user_note_updated'
+                                   ELSE payload END
                 WHERE id = %s
                   AND owner_id = %s
                   AND status = 'running'
@@ -594,6 +978,7 @@ class MediaQueue:
                     worker_id,
                     claimed_at,
                     finished_at,
+                    status,
                     job.id,
                     job.owner_id,
                     job.worker_id,

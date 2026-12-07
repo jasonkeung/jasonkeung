@@ -168,7 +168,10 @@ def test_list_speakers_ordered_by_name_and_owner_scoped(setup):
     assert response.status_code == 200, response.text
     speakers = response.json()["speakers"]
     assert [s["name"] for s in speakers] == ["Alex", "Mom"]
-    assert set(speakers[0]) == {"id", "name", "is_recurring", "created_at"}
+    assert set(speakers[0]) == {
+        "id", "name", "is_recurring", "created_at", "updated_at", "aliases",
+        "relationship", "notes", "preferred_languages", "asset_count", "utterance_count",
+    }
     assert speakers[0]["is_recurring"] is False
     assert speakers[1]["is_recurring"] is True
 
@@ -439,3 +442,110 @@ def test_speaker_changes_invalidate_asset_and_edit_captions(setup):
         assert "Alexandra:" in client.get(path, headers=bearer(read)).json()["content"]
     assert client.delete(f"speakers/{SPEAKER_ALEX}", headers=bearer(write)).status_code == 204
     assert tables["media_caption_tracks"] == []
+
+
+@pytest.fixture
+def voice_samples(setup):
+    _, _, tables, store, _ = setup
+    next_voice = utterance(ASSET_B, 3000, 6000, "from another video", diarization_label="SPEAKER_01")
+    tables["media_utterances"].append(next_voice)
+    for asset_id in (ASSET_A, ASSET_B):
+        tables["media_derivatives"].append({
+            "owner_id": OWNER, "asset_id": asset_id, "kind": "proxy", "status": "ready", "storage_key": f"{asset_id}/proxy",
+        })
+    store.presign_get.side_effect = lambda key, **_: f"https://media.test/{key}"
+    seeded = []
+    for asset_id, label, start, end, extra in [
+        (ASSET_A, "SPEAKER_01", 2500, 4000, {}),
+        (ASSET_B, "SPEAKER_01", 3000, 6000, {}),
+        (ASSET_A, "SPEAKER_00", 0, 2000, {"speaker_id": SPEAKER_MOM, "is_confirmed": True}),
+        (FOREIGN, "SPEAKER_01", 0, 3000, {"owner_id": OTHER}),
+        (ASSET_A, "SPEAKER_01", 2500, 4500, {"quality": 0.25}),
+    ]:
+        seeded.append({
+            "id": str(uuid4()), "owner_id": OWNER, "asset_id": asset_id, "diarization_label": label,
+            "model_version": "campplus_zh_en_v1", "embedding": [1.0] + [0.0] * 191, "quality": 1,
+            "start_ms": start, "end_ms": end, **extra,
+        })
+    tables["media_voice_samples"].extend(seeded)
+    return seeded
+
+
+def test_inbox_and_cluster_suggestions_are_owner_scoped_and_presign_gated(setup, voice_samples):
+    client, _, _, store, _ = setup
+    read = bearer(new_token(client, "catalog:read")["token"])
+    first, second, *_ = voice_samples
+    response = client.get("people/inbox", headers=read)
+    assert response.status_code == 200, response.text
+    group, = response.json()["groups"]
+    assert sorted(group["sample_ids"]) == sorted([first["id"], second["id"]])
+    assert group["asset_count"] == group["utterance_count"] == 2
+    assert group["suggested_speaker"] == {"id": SPEAKER_MOM, "name": "Mom", "confidence": 1}
+    assert {preview["text"] for preview in group["previews"]} == {"second sentence", "from another video"}
+    assert all(preview["proxy_url"] is None for preview in group["previews"])
+    store.presign_get.assert_not_called()
+    full_group, = client.get("people/inbox", headers=bearer()).json()["groups"]
+    assert full_group["group_id"] == group["group_id"]
+    assert all(preview["proxy_url"].startswith("https://media.test/") for preview in full_group["previews"])
+    known, unknown = client.get(f"assets/{ASSET_A}/speaker-clusters", headers=read).json()["clusters"]
+    assert known["suggested_speaker"] is None
+    assert unknown["suggested_speaker"] == group["suggested_speaker"]
+
+
+def test_inbox_assignment_and_undo_preserve_later_manual_changes(setup, voice_samples):
+    client, _, tables, _, _ = setup
+    first, second, *rest = voice_samples
+    data = {"action": "assign", "sample_ids": [first["id"], second["id"]],
+            "preview_sample_ids": [first["id"]], "new_speaker_name": "Auntie"}
+    write = bearer(new_token(client, "annotations:write")["token"])
+    response = client.post("people/inbox/resolve", headers=write, json=data)
+    assert response.status_code == 200, response.text
+    result = response.json()
+    assert result["speaker"]["name"] == "Auntie"
+    assert result["updated_assets"] == result["updated_utterances"] == 2
+    assert first["is_confirmed"] is True and second["is_confirmed"] is False
+    operation = result["operation_id"]
+    rows = [row for row in tables["media_utterances"] if row.get("voice_operation_id") == operation]
+    assert {row["asset_id"]: row["speaker_source"] for row in rows} == {ASSET_A: "manual", ASSET_B: "voice"}
+    assert len([job for job in tables["media_jobs"] if job["job_type"] == "match_voiceprints"]) == 1
+    line = next(row for row in rows if row["asset_id"] == ASSET_B)
+    edit = client.patch(f"utterances/{line['id']}", headers=write, json={"speaker_id": SPEAKER_ALEX})
+    assert edit.status_code == 200, edit.text
+    undo = client.post(f"people/inbox/undo/{operation}", headers=write)
+    assert undo.json() == {"reverted_utterances": 1, "reverted_assets": 1}
+    assert first["speaker_id"] is None and second["speaker_id"] is None
+    assert line["speaker_id"] == SPEAKER_ALEX
+    assert rest[0]["speaker_id"] == SPEAKER_MOM
+    assert client.post(f"people/inbox/undo/{operation}", headers=write).json()["reverted_utterances"] == 0
+
+
+def test_inbox_split_ignore_and_stale_group(setup, voice_samples):
+    client, _, tables, _, _ = setup
+    first, second, _, foreign, _ = voice_samples
+    ids = [first["id"], second["id"]]
+    for _ in range(2):
+        response = client.post("people/inbox/resolve", headers=bearer(), json={"action": "split", "sample_ids": ids})
+        assert response.status_code == 200, response.text
+    row, = tables["media_voice_rejections"]
+    assert [row["sample_a"], row["sample_b"]] == sorted(ids)
+    assert len(client.get("people/inbox", headers=bearer()).json()["groups"]) == 2
+    ignored = client.post("people/inbox/resolve", headers=bearer(), json={"action": "ignore", "sample_ids": [first["id"]]})
+    assert ignored.json() == {"ignored_samples": 1}
+    assert client.post("people/inbox/resolve", headers=bearer(), json={"action": "ignore", "sample_ids": ids}).status_code == 409
+    assert client.post("people/inbox/resolve", headers=bearer(), json={
+        "action": "ignore", "sample_ids": [foreign["id"]],
+    }).status_code == 409
+    assert client.get("people/inbox", headers=bearer()).json()["groups"][0]["sample_ids"] == [second["id"]]
+
+
+def test_cluster_assignment_updates_voice_samples_and_queues_matching(setup, voice_samples):
+    client, _, tables, _, _ = setup
+    first, *_, mixed = voice_samples
+    body = {"diarization_label": "SPEAKER_01", "speaker_id": SPEAKER_MOM}
+    path = f"assets/{ASSET_A}/speaker-clusters"
+    assert client.patch(path, headers=bearer(), json=body).status_code == 200
+    assert first["speaker_id"] == mixed["speaker_id"] == SPEAKER_MOM
+    assert first["is_confirmed"] is True and mixed["is_confirmed"] is False
+    assert client.patch(path, headers=bearer(), json={**body, "speaker_id": None}).status_code == 200
+    assert first["speaker_id"] is None and first["is_confirmed"] is False
+    assert len([job for job in tables["media_jobs"] if job["job_type"] == "match_voiceprints"]) == 1

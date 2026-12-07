@@ -8,6 +8,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from connections.routes import router as connections_router
 from db import create_pool
 from media.router import router
+from media.schema import ensure_media_schema
 from wordhunt.routes import router as wordhunt_router
 from wordle.routes import router as wordle_router
 
@@ -21,6 +22,7 @@ async def lifespan(application: FastAPI):
     application.state.db_pool = pool
     application.state.http_client = http_client
     try:
+        ensure_media_schema(pool)
         yield
     finally:
         http_client.close()

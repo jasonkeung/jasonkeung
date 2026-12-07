@@ -56,3 +56,4 @@ def generate_captions(
                 owner_id, asset_id, language, content, expected_utterances=utterances,
             ):
                 return
+    queue.request_clip_understanding(job)

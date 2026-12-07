@@ -5,6 +5,7 @@ import { assetPath, mediaRequest, presignedUrl } from './api';
 import { captureDay, displayDate, readableMetadata } from './format';
 import { useCaptions, useSyncVideoTrack } from './captions';
 import CaptionsBar from './CaptionsBar';
+import NoteEditor from './NoteEditor';
 import TranscriptPanel from './TranscriptPanel';
 import { Dialog, DialogClose, DialogContent, DialogTitle } from '@jasonkeung/design-system/dialog';
 
@@ -152,6 +153,39 @@ function AssetDetails({ token, asset, devices }) {
   );
 }
 
+function ClipNotes({ token, assetId }) {
+  const [note, setNote] = useState(null);
+  const [error, setError] = useState(false);
+  const [attempt, setAttempt] = useState(0);
+  const path = `${assetPath(assetId)}/note`;
+  const accessToken = useRef(token);
+
+  useEffect(() => { accessToken.current = token; }, [token]);
+  useEffect(() => {
+    const controller = new AbortController();
+    mediaRequest(accessToken.current, path, { signal: controller.signal })
+      .then((result) => { if (!controller.signal.aborted) setNote(result); })
+      .catch(() => { if (!controller.signal.aborted) setError(true); });
+    return () => controller.abort();
+  }, [path, attempt]);
+
+  return (
+    <section className="mt-5 border-t border-border pt-3">
+      <h2 className="text-base font-semibold">Notes</h2>
+      {error && <div className="mt-2 flex flex-wrap items-center gap-2">
+        <p role="alert" className="text-sm text-destructive">Could not load notes.</p>
+        <Button size="sm" variant="ghost" onClick={() => { setError(false); setAttempt(attempt + 1); }}>Try again</Button>
+      </div>}
+      {!note && !error && <p role="status" className="mt-2 text-sm text-muted-foreground">Loading notes…</p>}
+      {note && <>
+        {note.title && <p className="mt-2 font-medium wrap-anywhere">{note.title}</p>}
+        {note.auto_summary && <p className="mt-1 max-w-prose text-sm leading-relaxed wrap-anywhere">{note.auto_summary}</p>}
+        <NoteEditor token={token} path={path} note={note} label="Your note" onSave={setNote} />
+      </>}
+    </section>
+  );
+}
+
 export default function MediaViewer({ token, asset, devices, close, previous, next, initialTimeMs, seekKey, navigationBusy, navigationError }) {
   const video = asset.media_type === 'video';
 
@@ -183,10 +217,7 @@ export default function MediaViewer({ token, asset, devices, close, previous, ne
         {navigationError && <p role="alert" className="text-sm text-destructive">Could not open that moment.</p>}
         <AssetPreview key={`preview-${asset.id}`} token={token} asset={asset} video={video} initialTimeMs={initialTimeMs} seekKey={seekKey} />
         <AssetDetails key={`details-${asset.id}`} token={token} asset={asset} devices={devices} />
-        <details className="mt-5 border-t border-border pt-3 text-sm text-muted-foreground">
-          <summary className="cursor-pointer">Notes</summary>
-          <p className="mt-2">Notes are coming later.</p>
-        </details>
+        <ClipNotes key={asset.id} token={token} assetId={asset.id} />
       </DialogContent>
     </Dialog>
   );

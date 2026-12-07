@@ -11,3 +11,9 @@
 !backend/media/languages.py
 !backend/media/captions.py
 !backend/media/providers.py
+!backend/media/schema.py
+!backend/migrations/0083_media_people_and_speaker_decisions.sql
+!backend/migrations/0084_media_living_notes_and_multimodal_search.sql
+!backend/migrations/0085_media_voiceprints_and_inbox.sql
+!backend/media/voiceprints.py
+!backend/media/voiceprint_catalog.py

@@ -4,6 +4,7 @@ import { Card } from '@jasonkeung/design-system/card';
 import { assetPath, mediaRequest, presignedUrl } from './api';
 import { displayDate, mediaGroups, readableMetadata } from './format';
 import MediaViewer from './MediaViewer';
+import NoteEditor from './NoteEditor';
 import SearchBar from './SearchBar';
 import SearchResults from './SearchResults';
 import { Button } from '@jasonkeung/design-system/button';
@@ -46,7 +47,32 @@ function Thumbnail({ asset, token }) {
   );
 }
 
-function Timeline({ groups, select, token }) {
+function DayNotes({ day, note, token, updateNote }) {
+  const [editing, setEditing] = useState(false);
+  const [saved, setSaved] = useState(false);
+  const trigger = useRef(null);
+
+  function closeEditor() {
+    setEditing(false);
+    trigger.current?.focus();
+  }
+
+  return (
+    <div className="mb-3 max-w-prose space-y-1">
+      {note?.auto_summary && <p className="text-sm leading-relaxed wrap-anywhere">{note.auto_summary}</p>}
+      {note?.user_note && !editing && <p className="text-sm leading-relaxed whitespace-pre-wrap wrap-anywhere text-muted-foreground">{note.user_note}</p>}
+      <Button ref={trigger} size="sm" variant="ghost" aria-expanded={editing}
+        onClick={() => { setSaved(false); setEditing(!editing); }} className="-ml-2">
+        {note?.user_note ? 'Edit note' : 'Add note'}
+      </Button>
+      {saved && <span role="status" className="ml-2 text-sm text-muted-foreground">Note saved</span>}
+      {editing && <NoteEditor token={token} path={`/days/${day}/note`} note={note} label="Day note"
+        onCancel={closeEditor} onSave={(updated) => { updateNote(updated); setSaved(true); closeEditor(); }} />}
+    </div>
+  );
+}
+
+function Timeline({ groups, select, token, notes, updateNote }) {
   return groups.map(([day, assets], index) => {
     const locations = [...new Set(assets.map((asset) => readableMetadata(asset).location).filter(Boolean))];
     return (
@@ -59,6 +85,7 @@ function Timeline({ groups, select, token }) {
             <MapPin aria-hidden="true" className="size-3.5" /> {locations[0]}
           </span>}
         </div>
+        {day && notes && <DayNotes day={day} note={notes[day]} token={token} updateNote={updateNote} />}
         <ul className="grid grid-cols-2 gap-3 sm:grid-cols-3 sm:gap-4 lg:grid-cols-4 xl:grid-cols-5">
           {assets.map((asset) => (
             <li key={asset.id} className="min-w-0">
@@ -79,6 +106,8 @@ export default function LibraryTimeline({ token, devices }) {
   const { filter, offset, revision, attempt } = request;
   const [selectedId, setSelectedId] = useState(null);
   const [result, setResult] = useState(null);
+  const [notes, setNotes] = useState(null);
+  const [notesError, setNotesError] = useState(false);
   const [search, setSearch] = useState(emptySearch);
   const [moment, setMoment] = useState(null);
   const [momentBusy, setMomentBusy] = useState(false);
@@ -105,6 +134,22 @@ export default function LibraryTimeline({ token, devices }) {
 
   // Token rotation should not refetch a page or implicitly retry a failed page.
   useEffect(() => { accessToken.current = token; }, [token]);
+
+  useEffect(() => {
+    const controller = new AbortController();
+    mediaRequest(accessToken.current, '/days/notes', { signal: controller.signal })
+      .then(({ notes: days }) => {
+        if (controller.signal.aborted) return;
+        setNotes(Object.fromEntries(days.map((day) => [day.day_date, day])));
+        setNotesError(false);
+      })
+      .catch(() => { if (!controller.signal.aborted) setNotesError(true); });
+    return () => controller.abort();
+  }, [revision]);
+
+  function updateNote(note) {
+    setNotes((previous) => ({ ...previous, [note.day_date]: note }));
+  }
 
   useEffect(() => {
     const controller = new AbortController();
@@ -274,7 +319,8 @@ export default function LibraryTimeline({ token, devices }) {
               <Button variant="ghost" size="icon" aria-label="Refresh library" onClick={() => refresh()} disabled={loading} title="Refresh library"><RefreshCw aria-hidden="true" /></Button>
             </div>
           </div>
-          <Timeline groups={groups} select={setSelectedId} token={token} />
+          {notesError && <p role="status" className="mt-3 text-sm text-muted-foreground">Could not load day notes. Refresh the library to try again.</p>}
+          <Timeline groups={groups} select={setSelectedId} token={token} notes={notes} updateNote={updateNote} />
           <p role="status" className={loading ? 'mt-8 text-sm text-muted-foreground' : 'sr-only'}>
             {loading ? `Loading ${offset ? 'more items' : 'your library'}…` : ''}
           </p>

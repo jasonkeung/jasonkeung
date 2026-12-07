@@ -4,10 +4,12 @@ import math
 import os
 import re
 from collections.abc import Iterator
+from itertools import groupby
 from pathlib import Path
 
 import httpx
 
+from backend.media.captions import join_tokens
 from backend.media.languages import normalize_language as _normalize_language
 from backend.media.languages import to_traditional_chinese
 from backend.media.storage import BlobStore, derivative_key
@@ -159,6 +161,28 @@ def _speaker_label(value: object) -> str | None:
     return None
 
 
+def _word_speaker(word: dict) -> str | None:
+    speaker = word.get("speaker")
+    return _speaker_label(speaker if speaker is not None else word.get("speaker_label"))
+
+
+def _speaker_turns(words: list[dict]) -> list[tuple[int, str]]:
+    labeled = (
+        (index, word_label)
+        for index, word in enumerate(words)
+        if (word_label := _word_speaker(word)) is not None
+    )
+    turns = []
+    for label, group in groupby(labeled, key=lambda item: item[1]):
+        run = list(group)
+        first, last = run[0][0], run[-1][0]
+        start = _milliseconds(words[first].get("start")) or 0
+        end = _milliseconds(words[last].get("end")) or start
+        if (len(run) >= 2 or end - start >= 500) and (not turns or turns[-1][1] != label):
+            turns.append((first, label))
+    return turns
+
+
 class OpenAITranscriber:
     """OpenAI-compatible STT client (/audio/transcriptions) with optional diarization."""
 
@@ -177,7 +201,7 @@ class OpenAITranscriber:
         self.diarize = diarize
         self.client = client or httpx.Client(timeout=300)
 
-    def transcribe(self, store: BlobStore, audio_key: str) -> list[dict]:
+    def transcribe(self, store: BlobStore, audio_key: str, *, prompt: str = "") -> list[dict]:
         blob = store.head(audio_key)
         if blob is None:
             raise MediaError("audio derivative missing")
@@ -197,12 +221,18 @@ class OpenAITranscriber:
         }
         if self.diarize:
             form_data["diarize"] = "true"
-        response = self.client.post(
-            f"{self.base_url}/audio/transcriptions",
-            headers={"Authorization": f"Bearer {self.api_key}"},
-            data=form_data,
-            files={"file": ("audio.m4a", bytes(data), "audio/mp4")},
-        )
+        if prompt:
+            form_data["prompt"] = prompt
+        for attempt in range(2):
+            response = self.client.post(
+                f"{self.base_url}/audio/transcriptions",
+                headers={"Authorization": f"Bearer {self.api_key}"},
+                data=form_data,
+                files={"file": ("audio.m4a", bytes(data), "audio/mp4")},
+            )
+            if attempt or not prompt or response.status_code not in (400, 422):
+                break
+            form_data = {key: value for key, value in form_data.items() if key != "prompt"}
         response.raise_for_status()
         return self._parse(response.json())
 
@@ -214,21 +244,43 @@ class OpenAITranscriber:
         for segment in payload.get("segments") or []:
             start = _milliseconds(segment.get("start")) or 0
             end = _milliseconds(segment.get("end")) or 0
-            segment_words = [
-                word
-                for word in words
+            timed_words = (
+                (word_start, word)
+                for word in segment.get("words") or words
                 if (word_start := _milliseconds(word.get("start"))) is not None and start <= word_start < end
-            ]
-            label = _speaker_label(segment.get("speaker"))
+            )
+            segment_words = [word for _, word in sorted(timed_words, key=lambda item: item[0])]
+            language_for_segment = segment.get("language") or language
+            turns = _speaker_turns(segment_words)
+            if len(turns) > 1:
+                boundaries = [0, *(index for index, _ in turns[1:]), len(segment_words)]
+                for left, right, (_, label) in zip(boundaries[:-1], boundaries[1:], turns, strict=True):
+                    run = segment_words[left:right]
+                    turn_start = _milliseconds(run[0]["start"]) or 0
+                    next_start = _milliseconds(segment_words[right]["start"]) if right < len(segment_words) else end
+                    turn_end = min(
+                        next_start,
+                        max((_milliseconds(word.get("end")) or turn_start + 1) for word in run),
+                    )
+                    utterance = _utterance(
+                        {"start": turn_start / 1000, "end": turn_end / 1000},
+                        join_tokens([(word.get("punctuated_word") or word.get("word") or "") for word in run]),
+                        language_for_segment,
+                        run,
+                        label=label,
+                    )
+                    if utterance is not None:
+                        utterances.append(utterance)
+                continue
+            label = _word_speaker(segment)
             if label is None:
-                for word in segment_words:
-                    label = _speaker_label(word.get("speaker") or word.get("speaker_label"))
-                    if label is not None:
-                        break
+                label = turns[0][1] if turns else next(
+                    (label for word in segment_words if (label := _word_speaker(word)) is not None), None
+                )
             utterance = _utterance(
                 segment,
                 segment.get("text"),
-                segment.get("language") or language,
+                language_for_segment,
                 segment_words,
                 label=label,
             )
@@ -596,12 +648,13 @@ def configured_embedder() -> OpenAIEmbedder | None:
 
 
 def _moment(utterances: list[dict]) -> dict:
-    speakers = sorted({u["diarization_label"] for u in utterances if u.get("diarization_label")})
+    speakers = sorted({speaker for u in utterances if (speaker := u.get("speaker") or u.get("diarization_label"))})
+    speaker_ids = sorted({str(u["speaker_id"]) for u in utterances if u.get("speaker_id")})
     return {
         "start_ms": utterances[0]["start_ms"],
         "end_ms": max(u["end_ms"] for u in utterances),
         "description": " ".join(u["text"] for u in utterances),
-        "metadata": {"speakers": speakers, "utterance_count": len(utterances)},
+        "metadata": {"speakers": speakers, "speaker_ids": speaker_ids, "utterance_count": len(utterances)},
     }
 
 
@@ -803,13 +856,23 @@ def transcribe(
     if isinstance(transcriber, GeminiTranscriber):
         utterances = transcriber.transcribe(store, audio_key, scratch)
     elif isinstance(transcriber, OpenAITranscriber):
-        utterances = transcriber.transcribe(store, audio_key)
+        names = []
+        size = len("Names: ")
+        for hint in queue.owner_speaker_hints(job.owner_id):
+            added = len(hint) + (2 if names else 0)
+            if size + added <= 400:
+                names.append(hint)
+                size += added
+        utterances = transcriber.transcribe(store, audio_key, prompt="Names: " + ", ".join(names) if names else "")
     else:
         audio_url = store.presign_get(audio_key, expires_in=900)
         utterances = transcriber.transcribe(audio_url)
     queue.replace_utterances(job, utterances, refresh_index=True)
+    if utterances and os.getenv("MEDIA_ENABLE_VOICEPRINTS", "1") != "0":
+        queue.enqueue_asset_job(job, "extract_voiceprints", requeue=True)
     if utterances and os.getenv("MEDIA_PRETRANSLATE_CAPTIONS", "1") != "0":
         queue.enqueue_asset_job(job, "generate_captions", requeue=True)
+    queue.request_clip_understanding(job)
 
 
 def index_transcript(
@@ -831,3 +894,4 @@ def index_transcript(
     for moment, embedding in zip(moments, embeddings, strict=True):
         moment["embedding"] = embedding
     queue.replace_moments(job, "transcript", moments)
+    queue.request_clip_understanding(job)

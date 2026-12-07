@@ -1,6 +1,6 @@
 -- Standalone PostgreSQL schema for Jason Keung (Games + Media).
 -- Requires PostgreSQL 15+ with the pgvector extension (e.g. pgvector/pgvector:pg17).
--- Applies the combined state of migrations 0021-0030 and 0080-0082 without
+-- Applies the combined state of migrations 0021-0030 and 0080-0085 without
 -- Supabase-specific auth.users foreign keys, auth.uid() defaults, or RLS roles.
 
 begin;
@@ -262,7 +262,8 @@ create table if not exists public.media_moments (
     check (source_kind in ('transcript', 'visual', 'annotation')),
   description text not null default '',
   metadata jsonb not null default '{}',
-  search_text tsvector generated always as (to_tsvector('simple'::regconfig, description)) stored,
+  search_document text,
+  search_text tsvector generated always as (to_tsvector('simple'::regconfig, coalesce(search_document, description))) stored,
   embedding vector(1536),
   created_at timestamptz not null default now(),
   foreign key (owner_id, asset_id) references public.media_assets (owner_id, id) on delete cascade
@@ -488,6 +489,162 @@ as $$
   where v.cosine_sim >= 0.20 or l.id is not null
   order by score desc, m.start_ms, m.id
   limit least(greatest(coalesce(p_limit, 20), 1), 100)
+$$;
+
+alter table public.media_speakers
+  add column if not exists aliases text[] not null default '{}',
+  add column if not exists relationship text not null default '',
+  add column if not exists notes text not null default '',
+  add column if not exists preferred_languages text[] not null default '{}',
+  add column if not exists updated_at timestamptz not null default now();
+
+create table if not exists public.media_speaker_decisions (
+  id uuid primary key default gen_random_uuid(),
+  owner_id uuid not null,
+  asset_id uuid not null,
+  start_ms bigint not null check (start_ms >= 0),
+  end_ms bigint not null check (end_ms > start_ms),
+  diarization_label text,
+  speaker_id uuid references public.media_speakers (id) on delete set null,
+  action text not null check (action in ('assign', 'clear')),
+  scope text not null default 'cluster' check (scope in ('cluster', 'line')),
+  created_at timestamptz not null default now(),
+  foreign key (owner_id, asset_id) references public.media_assets (owner_id, id) on delete cascade
+);
+
+create index if not exists media_speaker_decisions_asset_idx
+  on public.media_speaker_decisions (owner_id, asset_id, created_at, id);
+
+alter table public.media_speaker_decisions enable row level security;
+
+do $$
+begin
+  if not exists (
+    select 1 from pg_attribute
+    where attrelid = 'public.media_utterances'::regclass
+      and attname = 'speaker_source' and not attisdropped
+  ) then
+    alter table public.media_utterances
+      add column if not exists speaker_source text not null default 'diarization'
+        check (speaker_source in ('diarization', 'manual', 'voice', 'context'));
+
+    with existing_assignments as (
+      update public.media_utterances set speaker_source = 'manual' where speaker_id is not null
+      returning owner_id, asset_id, start_ms, end_ms, diarization_label, speaker_id, created_at
+    )
+    insert into public.media_speaker_decisions (
+      owner_id, asset_id, start_ms, end_ms, diarization_label, speaker_id, created_at, action, scope
+    )
+    select owner_id, asset_id, start_ms, end_ms, diarization_label, speaker_id, created_at, 'assign', 'line'
+    from existing_assignments;
+  end if;
+
+  if exists (select 1 from pg_roles where rolname = 'service_role') then
+    grant select, insert, update, delete on public.media_speaker_decisions to service_role;
+  end if;
+end
+$$;
+
+alter table public.media_utterances
+  add column if not exists speaker_confidence real
+    check (speaker_confidence is null or (speaker_confidence >= 0 and speaker_confidence <= 1));
+
+create table if not exists public.media_asset_notes (
+  owner_id uuid not null,
+  asset_id uuid not null,
+  title text not null default '',
+  auto_summary text not null default '',
+  context_json jsonb not null default '{}',
+  user_note text not null default '',
+  context_hash text not null default '',
+  day_note_hash text not null default '',
+  updated_at timestamptz not null default now(),
+  primary key (owner_id, asset_id),
+  foreign key (owner_id, asset_id) references public.media_assets (owner_id, id) on delete cascade
+);
+
+create table if not exists public.media_day_notes (
+  owner_id uuid not null,
+  day_date date not null,
+  locations text[] not null default '{}',
+  people_ids uuid[] not null default '{}',
+  auto_summary text not null default '',
+  user_note text not null default '',
+  embedding vector(1536),
+  source_hash text not null default '',
+  updated_at timestamptz not null default now(),
+  primary key (owner_id, day_date)
+);
+
+alter table public.media_asset_notes enable row level security;
+alter table public.media_day_notes enable row level security;
+
+create index if not exists media_assets_owner_note_time_idx
+  on public.media_assets (owner_id, coalesce(captured_at, created_at), id);
+
+do $$
+begin
+  if exists (select 1 from pg_roles where rolname = 'service_role') then
+    grant select, insert, update, delete on public.media_asset_notes, public.media_day_notes to service_role;
+  end if;
+
+  if not exists (
+    select 1 from pg_attribute
+    where attrelid = 'public.media_moments'::regclass
+      and attname = 'search_document' and not attisdropped
+  ) then
+    alter table public.media_moments add column search_document text;
+    drop index if exists public.media_moments_search_idx;
+    alter table public.media_moments drop column if exists search_text;
+    alter table public.media_moments add column search_text tsvector
+      generated always as (to_tsvector('simple'::regconfig, coalesce(search_document, description))) stored;
+    create index media_moments_search_idx on public.media_moments using gin (search_text);
+  end if;
+end
+$$;
+
+create table if not exists public.media_voice_samples (
+  id uuid primary key default gen_random_uuid(),
+  owner_id uuid not null,
+  asset_id uuid not null,
+  diarization_label text not null,
+  start_ms bigint not null check (start_ms >= 0),
+  end_ms bigint not null check (end_ms > start_ms),
+  model_version text not null default 'campplus_zh_en_v1',
+  embedding vector(192) not null,
+  quality real not null default 1.0 check (quality >= 0 and quality <= 1),
+  speaker_id uuid references public.media_speakers (id) on delete set null,
+  is_confirmed boolean not null default false,
+  ignored boolean not null default false,
+  batch_operation_id uuid,
+  created_at timestamptz not null default now(),
+  foreign key (owner_id, asset_id) references public.media_assets (owner_id, id) on delete cascade
+);
+
+create unique index if not exists media_voice_samples_unique
+  on public.media_voice_samples (owner_id, asset_id, diarization_label, start_ms, end_ms, model_version);
+create index if not exists media_voice_samples_owner_speaker_idx
+  on public.media_voice_samples (owner_id, model_version, speaker_id);
+
+create table if not exists public.media_voice_rejections (
+  owner_id uuid not null,
+  sample_a uuid not null references public.media_voice_samples (id) on delete cascade,
+  sample_b uuid not null references public.media_voice_samples (id) on delete cascade,
+  created_at timestamptz not null default now(),
+  primary key (owner_id, sample_a, sample_b),
+  check (sample_a < sample_b)
+);
+
+alter table public.media_utterances add column if not exists voice_operation_id uuid;
+alter table public.media_voice_samples enable row level security;
+alter table public.media_voice_rejections enable row level security;
+
+do $$
+begin
+  if exists (select 1 from pg_roles where rolname = 'service_role') then
+    grant select, insert, update, delete on public.media_voice_samples, public.media_voice_rejections to service_role;
+  end if;
+end
 $$;
 
 commit;

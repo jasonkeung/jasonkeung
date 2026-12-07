@@ -6,6 +6,8 @@ import json
 import re
 from collections import defaultdict
 from contextlib import contextmanager
+from datetime import UTC, datetime
+from itertools import combinations, count
 from math import hypot
 from uuid import uuid4
 
@@ -52,6 +54,7 @@ class FakePostgres:
     def __init__(self, created: str = "2026-05-01T12:00:00+00:00"):
         self.tables: dict[str, list[dict]] = defaultdict(list)
         self.created = created
+        self._clock = count()
 
     @contextmanager
     def connection(self):
@@ -61,9 +64,18 @@ class FakePostgres:
 
     def execute(self, query, params=()):
         sql = " ".join(_render_sql(query).split())
+        if sql.startswith((
+            "SELECT pg_advisory_xact_lock(", "alter table public.media_speakers ",
+            "create table if not exists public.media_asset_notes ",
+        )):
+            return FakeCursor([])
         if sql.startswith("WITH vector_candidates AS"):
             return FakeCursor(self._search_moments(params))
         args = [_unwrap(p) for p in (params or ())]
+        sql = sql.removesuffix(" FOR NO KEY UPDATE").removesuffix(" FOR KEY SHARE")
+
+        if sql.startswith("SELECT s.id, s.name, s.is_recurring"):
+            return FakeCursor(self._list_speakers(args[0]))
 
         if "register_media_asset(" in sql:
             return FakeCursor([self._register_media_asset(args)])
@@ -87,6 +99,30 @@ class FakePostgres:
             ]
             return FakeCursor([])
 
+        if sql.startswith("SELECT id FROM media_assets WHERE owner_id = %s AND coalesce"):
+            owner_id, day, _ = args
+            candidates = []
+            for asset in self.tables["media_assets"]:
+                if asset["owner_id"] != owner_id:
+                    continue
+                value = asset.get("captured_at") or asset["created_at"]
+                captured = datetime.fromisoformat(value) if isinstance(value, str) else value
+                if captured.astimezone(UTC).date() == day:
+                    candidates.append((captured, asset["id"]))
+            return FakeCursor([{"id": min(candidates)[1]}] if candidates else [])
+
+        if sql.startswith("UPDATE media_jobs SET payload = payload || %s"):
+            payload, owner_id, asset_id, job_type = args
+            for job in self.tables["media_jobs"]:
+                if (
+                    (job["owner_id"], job.get("asset_id"), job["job_type"]) == (owner_id, asset_id, job_type)
+                    and job["status"] in ("queued", "running")
+                ):
+                    job["payload"].update(payload)
+                    if job["status"] == "running":
+                        job["payload"]["refresh_requested"] = True
+            return FakeCursor([])
+
         if sql.startswith("UPDATE media_jobs SET payload = payload ||"):
             for job in self.tables["media_jobs"]:
                 if (
@@ -95,6 +131,75 @@ class FakePostgres:
                     and job.get("status") == "running"
                 ):
                     job["payload"]["refresh_requested"] = True
+            return FakeCursor([])
+
+        if sql.startswith("SELECT v.speaker_id, v.embedding"):
+            owner_id, version = args
+            names = {row["id"]: row["name"] for row in self.tables["media_speakers"] if row["owner_id"] == owner_id}
+            return FakeCursor([
+                dict(row, name=names[row["speaker_id"]], embedding=json.dumps(row["embedding"]))
+                for row in self.tables["media_voice_samples"]
+                if row["owner_id"] == owner_id and row["model_version"] == version
+                and row.get("is_confirmed") and row.get("speaker_id") in names
+                and not row.get("ignored") and row.get("quality", 1) >= 0.5
+            ])
+
+        if sql.startswith("SELECT v.id, v.asset_id, v.diarization_label"):
+            owner_id, version, asset_id, _ = args
+            return FakeCursor([
+                dict(row, embedding=json.dumps(row["embedding"]))
+                for row in sorted(self.tables["media_voice_samples"], key=lambda row: row["id"])
+                if row["owner_id"] == owner_id and row["model_version"] == version
+                and (asset_id is None or row["asset_id"] == asset_id)
+                and row.get("speaker_id") is None and not row.get("ignored") and row.get("quality", 1) >= 0.5
+                and any(self._available_voice(u, owner_id, row["asset_id"], row["diarization_label"])
+                        and u["start_ms"] < row["end_ms"] and u["end_ms"] > row["start_ms"]
+                        for u in self.tables["media_utterances"])
+            ])
+
+        if sql.startswith("UPDATE media_utterances SET speaker_id = %s, speaker_source = %s, speaker_confidence = %s") and "RETURNING id" in sql:
+            speaker_id, source, confidence, operation_id, owner_id, asset_id, label, _ = args
+            rows = []
+            for row in self.tables["media_utterances"]:
+                if not self._available_voice(row, owner_id, asset_id, label):
+                    continue
+                if operation_id is None and any(
+                    decision["owner_id"] == owner_id and decision["asset_id"] == asset_id
+                    and decision["action"] == "clear"
+                    and 2 * max(0, min(decision["end_ms"], row["end_ms"]) - max(decision["start_ms"], row["start_ms"]))
+                    >= min(decision["end_ms"] - decision["start_ms"], row["end_ms"] - row["start_ms"])
+                    for decision in self.tables["media_speaker_decisions"]
+                ):
+                    continue
+                row.update(speaker_id=speaker_id, speaker_source=source, speaker_confidence=confidence,
+                           voice_operation_id=operation_id)
+                rows.append({"id": row["id"]})
+            return FakeCursor(rows)
+
+        if sql.startswith("UPDATE media_voice_samples SET speaker_id = %s, is_confirmed = %s::uuid"):
+            speaker_id, _, _, owner_id, asset_id, label = args
+            for row in self.tables["media_voice_samples"]:
+                if (row["owner_id"], row["asset_id"], row["diarization_label"]) == (owner_id, asset_id, label):
+                    row.update(speaker_id=speaker_id, batch_operation_id=None,
+                               is_confirmed=speaker_id is not None and row.get("quality", 1) >= 0.5)
+                    if speaker_id is not None:
+                        row["ignored"] = False
+            return FakeCursor([])
+
+        if sql.startswith("UPDATE media_voice_samples SET speaker_id = %s, is_confirmed = id = ANY"):
+            speaker_id, previews, operation_id, owner_id, sample_ids = args
+            for row in self.tables["media_voice_samples"]:
+                if row["owner_id"] == owner_id and row["id"] in sample_ids:
+                    row.update(speaker_id=speaker_id, is_confirmed=row["id"] in previews, batch_operation_id=operation_id)
+            return FakeCursor([])
+
+        if sql.startswith("WITH samples AS (SELECT unnest"):
+            ids, owner_id = args
+            rows = self.tables["media_voice_rejections"]
+            for first, second in combinations(sorted(ids), 2):
+                rejection = {"owner_id": owner_id, "sample_a": first, "sample_b": second}
+                if rejection not in rows:
+                    rows.append(rejection)
             return FakeCursor([])
 
         if sql.startswith("INSERT INTO "):
@@ -110,6 +215,32 @@ class FakePostgres:
             return FakeCursor(self._select(sql, args))
 
         raise NotImplementedError(f"Unsupported SQL in FakePostgres: {sql}")
+
+    @staticmethod
+    def _available_voice(row, owner_id, asset_id, label):
+        return (
+            row["owner_id"] == owner_id and row["asset_id"] == asset_id
+            and (row.get("diarization_label") or "SPEAKER_00") == label
+            and row.get("speaker_id") is None and row.get("speaker_source") != "manual"
+            and not row.get("is_background")
+        )
+
+    def _list_speakers(self, owner_id):
+        counts = defaultdict(list)
+        for utterance in self.tables["media_utterances"]:
+            if utterance["owner_id"] == owner_id:
+                counts[utterance.get("speaker_id")].append(utterance["asset_id"])
+        rows = []
+        for row in self.tables["media_speakers"]:
+            if row["owner_id"] == owner_id:
+                assets = counts[row["id"]]
+                rows.append({
+                    "aliases": [], "relationship": "", "notes": "", "preferred_languages": [],
+                    "updated_at": row["created_at"],
+                    **{key: value for key, value in row.items() if key not in {"voice_embedding", "owner_id"}},
+                    "asset_count": len(set(assets)), "utterance_count": len(assets),
+                })
+        return sorted(rows, key=lambda row: (row["name"], row["id"]))
 
     def _register_media_asset(self, args: list) -> dict:
         (
@@ -166,9 +297,17 @@ class FakePostgres:
             and (params["asset_id"] is None or row["asset_id"] == params["asset_id"])
             and (params["source_kind"] is None or row["source_kind"] == params["source_kind"])
         ]
+        summaries = {
+            (row["owner_id"], row["asset_id"]): row["auto_summary"] for row in self.tables["media_asset_notes"]
+        }
+
+        def searchable(row):
+            document = row.get("search_document")
+            return (row["description"] if document is None else document).lower()
+
         terms = re.findall(r"\w+", params["query"].lower())
         lexical = sorted(
-            (row for row in rows if terms and set(terms) <= set(re.findall(r"\w+", row["description"].lower()))),
+            (row for row in rows if terms and set(terms) <= set(re.findall(r"\w+", searchable(row)))),
             key=lambda row: (row["start_ms"], row["id"]),
         )[: params["limit"]]
         lexical_rank = {row["id"]: rank for rank, row in enumerate(lexical, 1)}
@@ -197,10 +336,12 @@ class FakePostgres:
             asset = assets[row["asset_id"]]
             hits.append(
                 {
-                    **{k: v for k, v in row.items() if k != "embedding"},
+                    **{k: v for k, v in row.items() if k not in {"embedding", "search_document"}},
                     "filename": asset["filename"],
                     "captured_at": asset.get("captured_at"),
-                    "exact_lexical": bool(lex and " ".join(terms) in row["description"].lower()),
+                    "location_label": (asset.get("metadata") or {}).get("location_label"),
+                    "clip_summary": summaries.get((row["owner_id"], row["asset_id"])),
+                    "exact_lexical": bool(lex and " ".join(terms) in searchable(row)),
                     "score": (1 / (60 + lex) if lex else 0) + (1 / (60 + vec) if vec else 0),
                 }
             )
@@ -208,6 +349,7 @@ class FakePostgres:
 
     def _insert(self, sql: str, args: list) -> list[dict]:
         sql, _, conflict = sql.partition(" ON CONFLICT ")
+        sql = sql.replace("clock_timestamp()", "CLOCK")
         match = re.match(
             r"INSERT INTO (\w+) \(([^)]+)\) VALUES \(([^)]+)\)(?: RETURNING (.+))?$",
             sql,
@@ -219,16 +361,42 @@ class FakePostgres:
         row: dict = {"id": str(uuid4()), "created_at": self.created}
         arg_idx = 0
         for col, token in zip(cols, val_tokens, strict=True):
-            if token == "%s":
+            if token in ("%s", "%s::vector"):
                 row[col] = args[arg_idx]
                 arg_idx += 1
             elif token.upper() == "NULL":
                 row[col] = None
+            elif token == "CLOCK":
+                row[col] = next(self._clock)
             elif token.startswith("'") and token.endswith("'"):
                 row[col] = token[1:-1]
             else:
                 raise NotImplementedError(f"Unsupported value token: {token}")
-        if conflict:
+        if table_name in {"media_asset_notes", "media_day_notes"}:
+            _, _, returning = conflict.partition(" RETURNING ")
+            date_or_asset = "day_date" if table_name == "media_day_notes" else "asset_id"
+            for existing in self.tables[table_name]:
+                if (existing["owner_id"], existing[date_or_asset]) == (row["owner_id"], row[date_or_asset]):
+                    existing.update(user_note=row["user_note"], updated_at=self.created)
+                    return [self._project(existing, returning)]
+            defaults = {"locations": [], "people_ids": []} if table_name == "media_day_notes" else {"title": ""}
+            row.update(defaults, auto_summary="", updated_at=self.created)
+            self.tables[table_name].append(row)
+            return [self._project(row, returning)]
+        if table_name == "media_voice_samples":
+            _, _, returning = conflict.partition(" RETURNING ")
+            row["embedding"] = json.loads(row["embedding"])
+            keys = ("owner_id", "asset_id", "diarization_label", "start_ms", "end_ms", "model_version")
+            for existing in self.tables[table_name]:
+                if all(existing.get(key) == row.get(key) for key in keys):
+                    if not existing.get("ignored") and not existing.get("batch_operation_id"):
+                        confirmed = existing.get("is_confirmed") or row["is_confirmed"]
+                        existing.update(embedding=row["embedding"], quality=row["quality"],
+                                        speaker_id=row["speaker_id"] or existing.get("speaker_id"),
+                                        is_confirmed=bool(confirmed) and row["quality"] >= 0.5)
+                        return [self._project(existing, returning)] if returning else []
+                    return []
+        if conflict and table_name != "media_voice_samples":
             keys = (
                 ("owner_id", "asset_id", "job_type")
                 if table_name == "media_jobs"
@@ -240,11 +408,15 @@ class FakePostgres:
                         existing.update(
                             status="queued", attempts=0, error=None, claimed_at=None, worker_id=None, finished_at=None
                         )
+                        if "payload = EXCLUDED.payload" in conflict:
+                            existing["payload"] = row["payload"]
                     elif table_name == "media_caption_tracks" and "DO UPDATE SET content = EXCLUDED.content" in conflict:
                         existing["content"] = row["content"]
                     return []
         if table_name == "media_jobs":
             row.setdefault("status", "queued")
+        elif table_name == "media_speakers":
+            row.setdefault("updated_at", self.created)
         self.tables[table_name].append(row)
         if not returning:
             return []
@@ -257,13 +429,26 @@ class FakePostgres:
         )
         assert match, f"Cannot parse UPDATE: {sql}"
         table_name, set_raw, where_raw, returning = match.groups()
-        set_cols = [part.split("=")[0].strip() for part in set_raw.split(",")]
-        set_values = args[: len(set_cols)]
-        where_args = args[len(set_cols) :]
+        where_args = args[set_raw.count("%s") :]
+        values = iter(args)
+        changes = {}
+        for assignment in set_raw.split(","):
+            col, value = (part.strip() for part in assignment.split("=", 1))
+            if value == "%s":
+                changes[col] = next(values)
+            elif value == "clock_timestamp()":
+                changes[col] = self.created
+            elif value == "NULL":
+                changes[col] = None
+            elif value in {"true", "false"}:
+                changes[col] = value == "true"
+            elif value.startswith("'") and value.endswith("'"):
+                changes[col] = value[1:-1]
+            else:
+                raise NotImplementedError(f"Unsupported SET expression: {assignment}")
         matched = self._filter(self.tables[table_name], where_raw, where_args)
         for row in matched:
-            for col, val in zip(set_cols, set_values, strict=True):
-                row[col] = val
+            row.update(changes)
         if not returning:
             return []
         return [self._project(row, returning) for row in matched]
@@ -278,6 +463,12 @@ class FakePostgres:
         matched = self._filter(self.tables[table_name], where_raw, args)
         for row in matched:
             self.tables[table_name].remove(row)
+        if table_name == "media_speakers":
+            deleted = {row["id"] for row in matched}
+            for table in ("media_utterances", "media_speaker_decisions", "media_voice_samples"):
+                for row in self.tables[table]:
+                    if row.get("speaker_id") in deleted:
+                        row["speaker_id"] = None
         if not returning:
             return []
         return [self._project(row, returning) for row in matched]
@@ -323,7 +514,10 @@ class FakePostgres:
         elif offset_val:
             rows = rows[offset_val:]
 
-        return [self._project(row, cols_raw) for row in rows]
+        projected = [self._project(row, cols_raw) for row in rows]
+        if cols_raw.startswith("DISTINCT "):
+            return list({tuple(row.items()): row for row in projected}.values())
+        return projected
 
     @staticmethod
     def _filter(rows: list[dict], where_raw: str, args: list) -> list[dict]:
@@ -347,6 +541,12 @@ class FakePostgres:
                 col, values = m.groups()
                 expected = set(re.findall(r"'([^']*)'", values))
                 result = [r for r in result if r.get(col) in expected]
+            elif m := re.fullmatch(r"(\w+) IS NULL", cond):
+                result = [r for r in result if r.get(m[1]) is None]
+            elif m := re.fullmatch(r"NOT (\w+)", cond):
+                result = [r for r in result if not r.get(m[1])]
+            elif cond == "quality >= 0.5":
+                result = [r for r in result if r.get("quality", 1) >= 0.5]
             else:
                 raise NotImplementedError(f"Unsupported WHERE condition: {cond}")
         return result

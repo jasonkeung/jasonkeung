@@ -3,10 +3,11 @@ import subprocess
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest import TestCase
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 from uuid import UUID
 
 import httpx
+from psycopg import Connection
 
 from backend.media.storage import Blob
 from worker.jobs.edit_render import render_edit
@@ -19,7 +20,7 @@ from worker.jobs.transcribe import (
     chunk_utterances_for_moments,
     transcribe,
 )
-from worker.queue import Job
+from worker.queue import Job, MediaQueue
 
 ASSET_ID_1 = UUID(int=1)
 ASSET_ID_2 = UUID(int=2)
@@ -126,6 +127,9 @@ class FakeQueue:
                 "storage_key": key,
                 "status": "ready",
             }
+
+    def request_clip_understanding(self, job):
+        self.enqueue_asset_job(job, "synthesize_clip", requeue=True)
 
     def enqueue_asset_job(self, job, job_type, payload=None, *, requeue=False):
         self.enqueued.append((job_type, requeue if requeue else payload))
@@ -394,7 +398,10 @@ class TranscribeTest(TestCase):
 
     def test_chunk_utterances_splits_on_gap(self):
         utterances = [
-            {"start_ms": 0, "end_ms": 1000, "diarization_label": "SPEAKER_00", "text": "a"},
+            {
+                "start_ms": 0, "end_ms": 1000, "diarization_label": "SPEAKER_00",
+                "text": "a", "speaker": "Ada", "speaker_id": UUID(int=4),
+            },
             {"start_ms": 1200, "end_ms": 2000, "diarization_label": "SPEAKER_00", "text": "b"},
             {"start_ms": 9000, "end_ms": 10000, "diarization_label": "SPEAKER_01", "text": "c"},
         ]
@@ -403,6 +410,8 @@ class TranscribeTest(TestCase):
         self.assertEqual(moments[0]["start_ms"], 0)
         self.assertEqual(moments[0]["end_ms"], 2000)
         self.assertEqual(moments[0]["metadata"]["utterance_count"], 2)
+        self.assertEqual(moments[0]["metadata"]["speakers"], ["Ada", "SPEAKER_00"])
+        self.assertEqual(moments[0]["metadata"]["speaker_ids"], [str(UUID(int=4))])
         self.assertEqual(moments[1]["start_ms"], 9000)
         self.assertEqual(moments[1]["metadata"]["speakers"], ["SPEAKER_01"])
 
@@ -428,7 +437,7 @@ class TranscribeTest(TestCase):
         self.assertEqual(len(transcriber.calls), 1)
         self.assertEqual(transcriber.calls[0], f"https://presigned.test/{audio_key}")
         self.assertEqual(len(queue.utterances[ASSET_ID_1]), 2)
-        self.assertEqual(queue.enqueued, [("index_transcript", True), ("generate_captions", True)])
+        self.assertEqual(queue.enqueued, [("index_transcript", True), ("extract_voiceprints", True), ("generate_captions", True), ("synthesize_clip", True)])
         self.assertFalse(queue.moments)
         queue.utterances[ASSET_ID_1].append({**queue.utterances[ASSET_ID_1][0], "is_background": True})
         index_transcript(queue, store, make_job("index_transcript"), {}, self.scratch, embedder=embedder)
@@ -547,3 +556,50 @@ class RenderEditTest(TestCase):
         duration = float(info["format"]["duration"])
         self.assertAlmostEqual(duration, 2.5, delta=0.5)
         self.assertAlmostEqual(queue.edits[EDIT_ID]["duration_ms"], duration * 1000, delta=1000)
+
+
+def test_replace_utterances_replays_manual_decisions_by_time_and_scope():
+    db = MagicMock(spec=Connection)
+    db.connection = None
+    cluster_person, line_person = UUID(int=9), UUID(int=10)
+    db.execute.return_value.fetchone.return_value = {"id": ASSET_ID_1}
+    db.execute.return_value.fetchall.side_effect = [[
+        {"start_ms": 100, "end_ms": 1000, "scope": "cluster", "action": "assign", "speaker_id": cluster_person},
+        {"start_ms": 550, "end_ms": 750, "scope": "line", "action": "assign", "speaker_id": line_person},
+        {"start_ms": 900, "end_ms": 1000, "scope": "line", "action": "clear", "speaker_id": None},
+        {"start_ms": 100, "end_ms": 1000, "scope": "cluster", "action": "assign", "speaker_id": cluster_person},
+    ], []]
+    baseline = {
+        "diarization_label": "SPEAKER_CHANGED", "confidence": None,
+        "is_background": False, "language": "en", "text": "Speech", "words": [],
+    }
+    rows = [
+        dict(baseline, start_ms=start, end_ms=end)
+        for start, end in [(0, 200), (450, 640), (640, 760), (925, 1050), (999, 1100)]
+    ]
+    MediaQueue(db).replace_utterances(make_job("transcribe"), rows, refresh_index=True)
+    calls = [call.args for call in db.execute.call_args_list]
+    assert "FOR NO KEY UPDATE" in calls[0][0]
+    assert "ORDER BY created_at, id" in calls[1][0]
+    assert calls[1][1] == (OWNER, str(ASSET_ID_1))
+    inserted = [params for sql, params in calls if "INSERT INTO media_utterances" in sql]
+    assert [params[-4:-2] for params in inserted] == [
+        (cluster_person, "manual"), (cluster_person, "manual"), (line_person, "manual"),
+        (None, "manual"), (None, "diarization"),
+    ]
+    assert any("DELETE FROM media_caption_tracks" in sql for sql, _ in calls)
+    assert any("INSERT INTO media_jobs" in sql for sql, _ in calls)
+
+
+def test_cast_hints_are_owner_scoped_ordered_and_deduplicated():
+    db = MagicMock(spec=Connection)
+    db.connection = None
+    db.execute.return_value = iter([
+        {"name": "Jason", "aliases": ["J", "", "JASON"]},
+        {"name": "Mom", "aliases": [" j ", " 媽咪 "]},
+    ])
+    owner = UUID(int=9)
+    assert MediaQueue(db).owner_speaker_hints(owner, limit=4) == ["Jason", "J", "Mom", "媽咪"]
+    query, params = db.execute.call_args.args
+    assert "is_recurring" in query
+    assert params == (str(owner),)
