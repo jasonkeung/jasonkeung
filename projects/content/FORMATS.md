@@ -6,7 +6,7 @@ Our Remotion + Three.js/Canvas + procedural audio stack supports **four distinct
 
 ## Format 1: Tiny World Simulations (Character-Driven)
 - **Premise:** Everyday game theory, career/economic tradeoffs, and LLM-agent mini-worlds (e.g., Coffee Street, Startup Equity vs. Big Tech).
-- **Style guide:** Follow `projects/tiny-world/STYLE_GUIDE.md` (3D ink outlines, selective DOF, costumes/transformations, comedy gags, 60s conversational pacing, 3-stem audio).
+- **Style guide:** Follow `projects/content/STYLE_GUIDE.md` (3D ink outlines, selective DOF, costumes/transformations, comedy gags, 60s conversational pacing, 3-stem audio).
 
 ---
 
@@ -38,7 +38,7 @@ Our Remotion + Three.js/Canvas + procedural audio stack supports **four distinct
   - **Climax + seamless loop:** Build a clear visual crescendo in the final 5–10 seconds (shatter burst, rainbow overdrive, or chaotic swarm), hold the payoff for ~1 s, then cut cleanly back to Frame 0.
 - **Frame-locked musical & meme audio (critical for retention!):**
   - **Deterministic musical bounce synth:** Every simulated collision timestamp triggers an exact sample-accurate synthesized note (ascending pentatonic/major scale, arpeggio, or MIDI melody — e.g., marimba, piano pluck, synth bell) mixed directly in Node/Python + FFmpeg so audio-visual sync is **sub-millisecond tight**!
-  - **Pluggable user-supplied trending meme slots (`projects/tiny-world/assets/memes/`):**
+  - **Pluggable user-supplied trending meme slots (`projects/content/assets/memes/`):**
     - Support dropping in user-provided **meme PNGs/stickers** (rendered on the ball face, inside the ring, or popping on collision) and **trending SFX/audio clips** (`.wav`/`.mp3` triggered on bounce, ring-break, or climax) via CLI props (`--ball-image`, `--hit-sfx`, `--break-sfx`).
     - Trending picks come from the creator; the engine guarantees crisp masking, circular avatar cropping, velocity rotation, and `-14 LUFS` mastering.
 - **Speed advantage:** Pure 2D Canvas / lightweight Three.js physics renders **5–10× faster** than full 3D post-FX scenes (~30–90 seconds for a 30–60 s full `1080×1920` MP4) at `$0` variable cost.
@@ -67,5 +67,5 @@ Keep the factory **`$0` and deterministic by default**. Escalate to heavier 3D o
 
 1. **Tier 1 — Default (`$0`, deterministic):** Pure 2D SVG/Canvas or Three.js in Remotion. Stay here for CS/math explainers, physics/meme loops, live tech demos, charts, and stylized sims where code already looks crisp.
 2. **Tier 2 — Complex Shapes & Rigs (Blender `bpy`):** Use headless Blender when Three.js primitives aren't enough—either export `.glb` assets back into Three.js (`$0`), or render flat-shaded 3D blocking ("bones") with exact camera paths and timing.
-3. **Tier 3 — Selective Neural Polish (OpenRouter `/api/v1/videos`):** Upgrade specific hero shots or organic 3D cutaways (e.g., Format 2 anatomy/mechanical scenes or Format 1 hooks) using `OPENROUTER_API_KEY`—no extra vendor keys needed—then composite the resulting MP4 back under Remotion (`<OffthreadVideo>` + `OverlayHUD` + `−14 LUFS` audio) so captions, numbers, and charts stay razor-sharp. See `projects/tiny-world/RENDER_WORKFLOW.md` for the exact 4-step recipe and verified costs.
+3. **Tier 3 — Selective Neural Polish (OpenRouter `/api/v1/videos`):** Upgrade specific hero shots or organic 3D cutaways (e.g., Format 2 anatomy/mechanical scenes or Format 1 hooks) using `OPENROUTER_API_KEY`—no extra vendor keys needed—then composite the resulting MP4 back under Remotion (`<OffthreadVideo>` + `OverlayHUD` + `−14 LUFS` audio) so captions, numbers, and charts stay razor-sharp. See `projects/content/RENDER_WORKFLOW.md` for the exact 4-step recipe and verified costs.
 - **Upstream Hook & Format Briefing:** When picking hooks and deciding which new Remotion templates to build (e.g., `Before & After` or `Ranking` slideshows), ground openings on live outlier data (such as `docs/resources/tiktok-viral-hooks-dec-2026.md` or Volume's MCP library) and translate talking-head patterns into our faceless visual grammar rather than copying talking-head layouts literally.

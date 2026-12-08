@@ -3,7 +3,7 @@
  * End-to-end experiment: Tiny World 3D Bones -> OpenRouter Video API -> Remotion HUD Composite.
  *
  * Usage:
- *   node projects/tiny-world/experiment-openrouter-video.mjs <bones|generate|composite|compare|all>
+ *   node projects/content/experiment-openrouter-video.mjs <bones|generate|composite|compare|all>
  */
 import {spawnSync} from 'node:child_process'
 import {copyFileSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync} from 'node:fs'
@@ -17,7 +17,12 @@ const publicDir = join(studioDir, 'public')
 const outDir = join(scriptDir, 'out', 'experiment')
 const publicExpDir = join(publicDir, 'experiment')
 const chromePath = process.env.CHROME_PATH ?? '/usr/bin/google-chrome'
-const envFile = process.env.TINY_WORLD_ENV ?? join(os.homedir(), '.config', 'tiny-world', '.env')
+const envFiles = [
+  process.env.CONTENT_ENV,
+  process.env.TINY_WORLD_ENV,
+  join(os.homedir(), '.config', 'content', '.env'),
+  join(os.homedir(), '.config', 'tiny-world', '.env'),
+].filter(Boolean)
 
 const CLIP_START = 0
 const CLIP_END = 140 // 141 frames = 4.70s @ 30fps (fits cleanly inside a 5s AI clip)
@@ -60,13 +65,14 @@ function ffprobe(file) {
 
 function loadApiKey() {
   if (process.env.OPENROUTER_API_KEY) return process.env.OPENROUTER_API_KEY.trim()
-  if (existsSync(envFile)) {
-    for (const line of readFileSync(envFile, 'utf8').split(/\r?\n/)) {
+  for (const file of envFiles) {
+    if (!existsSync(file)) continue
+    for (const line of readFileSync(file, 'utf8').split(/\r?\n/)) {
       const m = line.match(/^\s*OPENROUTER_API_KEY\s*=\s*(.+?)\s*$/)
       if (m) return m[1].replace(/^['"]|['"]$/g, '')
     }
   }
-  throw new Error(`OPENROUTER_API_KEY not found in env or ${envFile}`)
+  throw new Error(`OPENROUTER_API_KEY not found in env or ${envFiles.join(', ')}`)
 }
 
 async function fetchKeyUsage(apiKey) {
@@ -85,7 +91,7 @@ function loadCoffeeInputs() {
     ? readdirSync(voRoot).filter((d) => d.startsWith('coffee-'))
     : []
   if (cacheDirs.length === 0) {
-    throw new Error('No cached coffee VO found. Run `node projects/tiny-world/build-episode.mjs coffee --mode vo` first.')
+    throw new Error('No cached coffee VO found. Run `node projects/content/build-episode.mjs coffee --mode vo` first.')
   }
   const cacheDir = join(voRoot, cacheDirs[0])
   const current = JSON.parse(readFileSync(join(cacheDir, 'current.json'), 'utf8'))

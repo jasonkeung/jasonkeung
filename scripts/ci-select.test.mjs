@@ -4,7 +4,7 @@ import { posix } from 'node:path';
 import test from 'node:test';
 import { selectJobs } from './ci-select.mjs';
 
-const allLinux = ['lint', 'web', 'personal_agent', 'media', 'tiny_world',
+const allLinux = ['lint', 'web', 'personal_agent', 'media', 'content',
   'image_web', 'image_personal_agent', 'image_api', 'image_worker', 'images'];
 const allImages = ['web', 'personal-agent', 'api', 'worker'];
 const workspaces = ['lint', 'web', 'personal_agent', 'image_web', 'image_personal_agent', 'images'];
@@ -72,8 +72,8 @@ test('UsageBar changes select the macOS Swift job', () => {
   }
 });
 
-test('Tiny World changes select its tests and lint', () => {
-  check(['projects/tiny-world/pigeonhole.test.mjs'], ['lint', 'tiny_world']);
+test('Content changes select its tests and lint', () => {
+  check(['projects/content/pigeonhole.test.mjs'], ['lint', 'content']);
 });
 
 test('workflow and selector changes select all jobs including Swift', () => {
