@@ -1,0 +1,14 @@
+# Never ship the venv, secrets, tests, or caches into the image.
+.venv/
+.env
+.env.*
+mcp.env
+
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+
+tests/
+README.md
