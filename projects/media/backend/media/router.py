@@ -70,6 +70,8 @@ from .storage import (
     Blob,
     BlobStore,
     StorageError,
+    external_edit_output_key,
+    keyframe_key,
     normalized_etag,
     original_key,
 )
@@ -227,12 +229,19 @@ class SpeakerClusterUpdate(Input):
     override_manual: bool = False
 
 
-class Upload(Input):
-    device_id: UUID
-    filename: str = Field(min_length=1, max_length=255)
+class UploadManifest(Input):
     sha256: str = Field(pattern=SHA256_PATTERN)
     size_bytes: int = Field(gt=0, le=MAX_UPLOAD_BYTES, strict=True)
     content_md5: str = Field(pattern=r"^[A-Za-z0-9+/]{22}==$")
+
+    @property
+    def md5_hex(self) -> str:
+        return b64decode(self.content_md5).hex()
+
+
+class Upload(UploadManifest):
+    device_id: UUID
+    filename: str = Field(min_length=1, max_length=255)
 
     @field_validator("filename")
     @classmethod
@@ -252,21 +261,34 @@ class Upload(Input):
     def key(self) -> str:
         return original_key(self.sha256, self.filename)
 
-    @property
-    def md5_hex(self) -> str:
-        return b64decode(self.content_md5).hex()
+
+SINGLE_PART_ETAG_PATTERN = r'^(?:[0-9a-fA-F]{32}|"[0-9a-fA-F]{32}")$'
 
 
-class UploadComplete(Upload):
-    etag: str = Field(min_length=32, max_length=34)
-    captured_at: AwareDatetime | None = None
+class SinglePartETag(Input):
+    etag: str = Field(min_length=32, max_length=34, json_schema_extra={"pattern": SINGLE_PART_ETAG_PATTERN})
 
     @field_validator("etag")
     @classmethod
     def single_part_etag(cls, etag: str) -> str:
-        if not re.fullmatch(r'(?:[0-9a-fA-F]{32}|"[0-9a-fA-F]{32}")', etag):
+        if not re.fullmatch(SINGLE_PART_ETAG_PATTERN, etag):
             raise ValueError("Expected a single-part ETag")
         return normalized_etag(etag).lower()
+
+
+class UploadComplete(Upload, SinglePartETag):
+    captured_at: AwareDatetime | None = None
+
+
+class EditUploadBegin(UploadManifest):
+    edit_id: UUID
+    title: TITLE
+    duration_ms: int | None = Field(default=None, gt=0)
+    clips: list[Clip] = Field(default_factory=list, max_length=100)
+
+
+class EditUploadComplete(SinglePartETag):
+    edit_id: UUID
 
 
 def _store(request: Request) -> BlobStore:
@@ -847,12 +869,27 @@ def get_asset_url(
     asset_id: UUID,
     principal: UrlSigner,
     db: CatalogDB,
-    kind: Literal["original", "proxy", "thumbnail"] = "original",
+    kind: Literal["original", "proxy", "thumbnail", "keyframe"] = "original",
     download: Annotated[int, Query(ge=0, le=1)] = 0,
+    frame_ms: Annotated[int | None, Query(ge=0)] = None,
 ):
+    if (kind == "keyframe") != (frame_ms is not None):
+        raise HTTPException(422, "frame_ms is required for keyframes and only valid for keyframes")
     asset = _asset(db, principal, asset_id)
     if kind == "original":
         key, filename = asset["storage_key"], asset["filename"]
+    elif kind == "keyframe":
+        key = keyframe_key(asset_id, frame_ms)
+        frames = db.execute(
+            """
+            SELECT metadata FROM media_moments
+            WHERE owner_id = %s AND asset_id = %s AND source_kind = 'visual' AND start_ms = %s
+            """,
+            (str(principal.owner_id), str(asset_id), frame_ms),
+        ).fetchall()
+        if not any((row["metadata"] or {}).get("frame_key") == key for row in frames):
+            raise HTTPException(404, "Media keyframe not found")
+        filename = f"kf_{frame_ms}.jpg"
     else:
         row = db.execute(
             """
@@ -1898,23 +1935,120 @@ def create_edit(data: EditCreate, principal: EditWriter, db: CatalogDB):
         "captions": data.captions.model_dump(),
         "quality": data.quality,
     }
-    edit = dict(
+    with db.transaction():
+        edit = dict(
+            db.execute(
+                """
+                INSERT INTO media_edits (owner_id, title, status, instructions)
+                VALUES (%s, %s, 'queued', %s)
+                RETURNING *
+                """,
+                (str(principal.owner_id), data.title, Jsonb(instructions)),
+            ).fetchone()
+        )
         db.execute(
             """
-            INSERT INTO media_edits (owner_id, title, status, instructions)
-            VALUES (%s, %s, 'queued', %s)
-            RETURNING *
+            INSERT INTO media_jobs (owner_id, edit_id, job_type, payload)
+            VALUES (%s, %s, 'render_edit', %s)
             """,
-            (str(principal.owner_id), data.title, Jsonb(instructions)),
+            (str(principal.owner_id), str(edit["id"]), Jsonb({"quality": data.quality})),
+        )
+    return edit
+
+
+def _edit_row(db, principal: Principal, edit_id: UUID) -> dict | None:
+    return db.execute(
+        "SELECT * FROM media_edits WHERE owner_id = %s AND id = %s LIMIT 1",
+        (str(principal.owner_id), str(edit_id)),
+    ).fetchone()
+
+
+def _matches_edit_upload(blob: Blob, manifest: UploadManifest) -> bool:
+    return (
+        blob.size_bytes == manifest.size_bytes
+        and normalized_etag(blob.etag).lower() == manifest.md5_hex
+        and blob.sha256 == manifest.sha256
+        and blob.content_type == "video/mp4"
+    )
+
+
+@router.post("/edits/uploads")
+def begin_edit_upload(data: EditUploadBegin, request: Request, principal: EditWriter, db: CatalogDB):
+    for asset_id in {clip.asset_id for clip in data.clips}:
+        _asset(db, principal, asset_id)
+    manifest = UploadManifest(size_bytes=data.size_bytes, content_md5=data.content_md5, sha256=data.sha256)
+    instructions = {
+        "source": "external",
+        "upload": manifest.model_dump(),
+        "clips": [clip.model_dump(mode="json") for clip in data.clips],
+    }
+    edit_id = str(data.edit_id)
+    with db.transaction():
+        edit = db.execute(
+            """
+            INSERT INTO media_edits (id, owner_id, title, status, instructions, duration_ms)
+            VALUES (%s, %s, %s, 'draft', %s, %s)
+            ON CONFLICT (id) DO NOTHING RETURNING *
+            """,
+            (edit_id, str(principal.owner_id), data.title, Jsonb(instructions), data.duration_ms),
         ).fetchone()
+        if edit is None:
+            edit = _edit_row(db, principal, data.edit_id)
+            if (
+                edit is None or edit["instructions"] != instructions
+                or edit["title"] != data.title or edit["duration_ms"] != data.duration_ms
+            ):
+                raise HTTPException(409, "Edit upload conflicts with an existing edit")
+
+    key = external_edit_output_key(data.edit_id)
+    store = _store(request)
+    blob = store.head(key)
+    if edit["status"] == "ready":
+        if blob is None or not _matches_edit_upload(blob, manifest):
+            raise HTTPException(409, "Stored render does not match the upload manifest")
+        return {"edit_id": edit_id, "status": "ready", "already_exists": True, "etag": blob.etag}
+    if blob is not None:
+        if not _matches_edit_upload(blob, manifest):
+            raise HTTPException(409, "Stored render does not match the upload manifest")
+        return {"edit_id": edit_id, "status": "draft", "already_exists": True, "etag": blob.etag}
+    signed = store.presign_put(
+        key, expires_in=PUT_TTL, size_bytes=data.size_bytes, content_type="video/mp4",
+        content_md5=data.content_md5, sha256=data.sha256,
     )
-    db.execute(
-        """
-        INSERT INTO media_jobs (owner_id, edit_id, job_type, payload)
-        VALUES (%s, %s, 'render_edit', %s)
-        """,
-        (str(principal.owner_id), str(edit["id"]), Jsonb({"quality": data.quality})),
-    )
+    return {
+        "edit_id": edit_id, "status": "draft", "already_exists": False,
+        "url": signed.url, "headers": signed.headers, "expires_in": PUT_TTL,
+    }
+
+
+@router.post("/edits/uploads/complete")
+def complete_edit_upload(data: EditUploadComplete, request: Request, principal: EditWriter, db: CatalogDB):
+    edit = _edit_row(db, principal, data.edit_id)
+    if edit is None:
+        raise HTTPException(404, "Media edit not found")
+    instructions = edit.get("instructions") or {}
+    if instructions.get("source") != "external":
+        raise HTTPException(409, "Edit is not an external render")
+
+    manifest = UploadManifest.model_validate(instructions["upload"])
+    key = external_edit_output_key(data.edit_id)
+    store = _store(request)
+    blob = store.head(key)
+    if blob is None or not _matches_edit_upload(blob, manifest) or data.etag != manifest.md5_hex:
+        raise HTTPException(409, "Stored render does not match the upload manifest")
+
+    if edit["status"] == "draft":
+        edit = db.execute(
+            """
+            UPDATE media_edits SET status = 'ready', output_storage_key = %s, updated_at = clock_timestamp()
+            WHERE owner_id = %s AND id = %s AND status = 'draft' RETURNING *
+            """,
+            (key, str(principal.owner_id), str(data.edit_id)),
+        ).fetchone() or _edit_row(db, principal, data.edit_id)
+    if edit is None or edit["status"] != "ready" or edit.get("output_storage_key") != key:
+        raise HTTPException(409, "Edit is not ready")
+    if principal.permits("media:presign"):
+        return {**edit, "output_url": store.presign_get(key, expires_in=GET_TTL)}
     return edit
 
 
@@ -1948,10 +2082,7 @@ def list_edits(
 def get_edit(
     request: Request, edit_id: UUID, principal: CatalogReader, db: CatalogDB
 ):
-    row = db.execute(
-        "SELECT * FROM media_edits WHERE owner_id = %s AND id = %s LIMIT 1",
-        (str(principal.owner_id), str(edit_id)),
-    ).fetchone()
+    row = _edit_row(db, principal, edit_id)
     if row is None:
         raise HTTPException(404, "Media edit not found")
     edit = dict(row)
@@ -1981,6 +2112,8 @@ def get_edit_url(
         raise HTTPException(404, "Media edit is not ready")
     quality = ((edit.get("instructions") or {}).get("quality")) or "proxy"
     filename = "render_720p.mp4" if quality == "proxy" else "render_original.mp4"
+    if key.endswith("/external.mp4"):
+        filename = "render_external.mp4"
     url = _store(request).presign_get(
         key, expires_in=GET_TTL, filename=filename if download else None
     )

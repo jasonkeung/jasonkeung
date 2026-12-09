@@ -12,31 +12,68 @@ handler functions, so no second container, queue, or stored secret is needed.
 from __future__ import annotations
 
 import json
-from typing import Annotated, Any
+from datetime import date
+from typing import Annotated, Any, Literal
 from uuid import UUID
 
 from fastapi import APIRouter, Body, HTTPException, Request, Response
-from pydantic import ValidationError
+from pydantic import Field, ValidationError
 
 from .auth import Authenticated, CatalogDB, Principal, Scope
 from .router import (
+    CollectionCreate,
+    CollectionKind,
+    CollectionUpdate,
     EditCreate,
+    EditUploadBegin,
+    EditUploadComplete,
+    InboxResolution,
+    Input,
+    NoteEdit,
     PrivateRoute,
+    SpeakerClusterUpdate,
+    SpeakerCreate,
+    SpeakerUpdate,
+    TripSave,
     UtteranceUpdate,
+    add_collection_item,
+    begin_edit_upload,
+    complete_edit_upload,
+    create_collection,
     create_edit,
+    create_speaker,
+    delete_collection,
+    delete_speaker,
     get_asset_captions,
+    get_asset_note,
     get_asset_transcript,
+    get_asset_url,
+    get_collection,
     get_edit,
     get_edit_captions,
     list_assets,
+    list_collections,
+    list_day_notes,
     list_edits,
+    list_speaker_clusters,
     list_speakers,
+    list_trip_suggestions,
+    patch_asset_note,
+    patch_day_note,
+    people_inbox,
+    remove_collection_item,
+    resolve_people_inbox,
+    save_trip,
     search_media,
+    undo_people_inbox,
+    update_collection,
+    update_speaker,
+    update_speaker_cluster,
     update_utterance,
 )
 
 MCP_PROTOCOL_VERSION = "2024-11-05"
-SERVER_INFO = {"name": "jasonkeung-media", "version": "0.1.0"}
+SERVER_INFO = {"name": "jasonkeung-media", "version": "0.2.0"}
 
 # JSON-RPC 2.0 error codes.
 PARSE_ERROR = -32700
@@ -270,6 +307,103 @@ TOOLS: list[dict[str, Any]] = [
     },
 ]
 
+class _AssetArgs(Input):
+    asset_id: UUID
+
+
+class _DayNoteArgs(NoteEdit, Input):
+    day_date: date
+
+
+class _ClipNoteArgs(NoteEdit, _AssetArgs):
+    pass
+
+
+class _ClusterArgs(SpeakerClusterUpdate, _AssetArgs):
+    pass
+
+
+class _SpeakerArgs(Input):
+    speaker_id: UUID
+
+
+class _SpeakerUpdateArgs(SpeakerUpdate, _SpeakerArgs):
+    pass
+
+
+class _OperationArgs(Input):
+    operation_id: UUID
+
+
+class _PageArgs(Input):
+    limit: int = Field(default=50, ge=1, le=100)
+    offset: int = Field(default=0, ge=0)
+
+
+class _CollectionsArgs(_PageArgs):
+    kind: CollectionKind | None = None
+    asset_id: UUID | None = None
+
+
+class _CollectionArgs(Input):
+    collection_id: UUID
+
+
+class _CollectionPageArgs(_CollectionArgs, _PageArgs):
+    pass
+
+
+class _CollectionUpdateArgs(CollectionUpdate, _CollectionArgs):
+    pass
+
+
+class _CollectionItemArgs(_CollectionArgs, _AssetArgs):
+    pass
+
+
+class _AssetUrlArgs(_AssetArgs):
+    kind: Literal["original", "proxy", "thumbnail", "keyframe"] = "original"
+    frame_ms: int | None = Field(default=None, ge=0)
+    download: bool = False
+
+
+CATALOG_TOOLS = {
+    "list_day_notes": (Input, "List day notes."),
+    "get_clip_note": (_AssetArgs, "Read a clip note."),
+    "list_speaker_clusters": (_AssetArgs, "List speaker clusters for a clip."),
+    "get_people_inbox": (Input, "List groups of unidentified voices."),
+    "list_collections": (_CollectionsArgs, "List collections and saved trips."),
+    "get_collection": (_CollectionPageArgs, "Get a collection and its clips."),
+    "list_trip_suggestions": (Input, "List suggested trips."),
+}
+ANNOTATION_TOOLS = {
+    "update_day_note": (_DayNoteArgs, "Update a day note."),
+    "update_clip_note": (_ClipNoteArgs, "Update a clip note."),
+    "update_speaker_cluster": (_ClusterArgs, "Assign or clear a speaker for a clip cluster."),
+    "create_person": (SpeakerCreate, "Create a person."),
+    "update_person": (_SpeakerUpdateArgs, "Update a person's profile."),
+    "delete_person": (_SpeakerArgs, "Delete a person."),
+    "resolve_people_inbox": (InboxResolution, "Assign, ignore, or split an inbox group."),
+    "undo_people_inbox": (_OperationArgs, "Undo an inbox operation."),
+    "create_collection": (CollectionCreate, "Create a collection or trip."),
+    "update_collection": (_CollectionUpdateArgs, "Update a collection's metadata."),
+    "delete_collection": (_CollectionArgs, "Delete a collection."),
+    "add_collection_item": (_CollectionItemArgs, "Add a clip to a collection."),
+    "remove_collection_item": (_CollectionItemArgs, "Remove a clip from a collection."),
+    "save_trip_suggestion": (TripSave, "Save a suggested trip."),
+}
+PRESIGN_TOOLS = {"get_asset_url": (_AssetUrlArgs, "Sign a URL for a media asset or keyframe.")}
+EDIT_TOOLS = {
+    "begin_edit_upload": (EditUploadBegin, "Reserve an edit and sign a conditional upload for an external render."),
+    "complete_edit_upload": (EditUploadComplete, "Verify an uploaded render and mark the edit ready."),
+}
+PARITY_TOOLS = {**CATALOG_TOOLS, **ANNOTATION_TOOLS, **PRESIGN_TOOLS, **EDIT_TOOLS}
+TOOLS.extend(
+    {"name": name, "description": description, "inputSchema": model.model_json_schema()}
+    for name, (model, description) in PARITY_TOOLS.items()
+)
+
+
 # Per-tool scope requirements, identical to the router dependencies.
 TOOL_SCOPES: dict[str, Scope] = {
     "search_media": "catalog:read",
@@ -282,6 +416,10 @@ TOOL_SCOPES: dict[str, Scope] = {
     "get_edit_captions": "catalog:read",
     "list_speakers": "catalog:read",
     "update_utterance": "annotations:write",
+    **dict.fromkeys(CATALOG_TOOLS, "catalog:read"),
+    **dict.fromkeys(ANNOTATION_TOOLS, "annotations:write"),
+    **dict.fromkeys(PRESIGN_TOOLS, "media:presign"),
+    **dict.fromkeys(EDIT_TOOLS, "edits:write"),
 }
 
 router = APIRouter(route_class=PrivateRoute)
@@ -337,6 +475,8 @@ def _dispatch_tool(
     name: str,
     arguments: dict[str, Any],
 ) -> Any:
+    if name in PARITY_TOOLS:
+        return _dispatch_parity_tool(request, principal, db, name, arguments)
     if name == "search_media":
         query = arguments.get("query")
         if not isinstance(query, str) or not query.strip() or len(query) > 500:
@@ -361,13 +501,17 @@ def _dispatch_tool(
             rerank=rerank,
         )
     if name == "list_assets":
+        page = _PageArgs.model_validate({k: arguments[k] for k in ("limit", "offset") if k in arguments})
+        media_type = arguments.get("media_type")
+        if media_type is not None and media_type not in ("video", "image", "audio"):
+            raise HTTPException(422, "media_type must be video, image, or audio")
         return list_assets(
             request,
             principal,
             db,
-            media_type=arguments.get("media_type"),
-            offset=arguments.get("offset", 0),
-            limit=arguments.get("limit", 50),
+            media_type=media_type,
+            offset=page.offset,
+            limit=page.limit,
         )
     if name == "get_transcript":
         return get_asset_transcript(
@@ -399,11 +543,12 @@ def _dispatch_tool(
     if name == "get_edit":
         return get_edit(request, UUID(str(arguments["edit_id"])), principal, db)
     if name == "list_edits":
+        page = _PageArgs.model_validate({k: arguments[k] for k in ("limit", "offset") if k in arguments})
         return list_edits(
             principal,
             db,
-            offset=arguments.get("offset", 0),
-            limit=arguments.get("limit", 50),
+            offset=page.offset,
+            limit=page.limit,
         )
     if name == "get_edit_captions":
         return get_edit_captions(
@@ -431,6 +576,77 @@ def _dispatch_tool(
     raise ValueError(f"Unknown tool: {name}")
 
 
+def _dispatch_parity_tool(request, principal, db, name, arguments):
+    model, _ = PARITY_TOOLS[name]
+    values = model.model_validate(arguments).model_dump(exclude_unset=True)
+    match name:
+        case "list_day_notes":
+            return list_day_notes(principal, db)
+        case "get_clip_note":
+            return get_asset_note(values["asset_id"], principal, db)
+        case "list_speaker_clusters":
+            return list_speaker_clusters(values["asset_id"], principal, db)
+        case "get_people_inbox":
+            return people_inbox(request, principal, db)
+        case "list_collections":
+            return list_collections(request, principal, db, **values)
+        case "get_collection":
+            return get_collection(values.pop("collection_id"), request, principal, db, **values)
+        case "list_trip_suggestions":
+            return list_trip_suggestions(request, principal, db)
+        case "update_day_note":
+            return patch_day_note(values.pop("day_date"), NoteEdit(**values), principal, db)
+        case "update_clip_note":
+            return patch_asset_note(values.pop("asset_id"), NoteEdit(**values), principal, db)
+        case "update_speaker_cluster":
+            return update_speaker_cluster(values.pop("asset_id"), SpeakerClusterUpdate(**values), principal, db)
+        case "create_person":
+            return create_speaker(SpeakerCreate(**values), principal, db)
+        case "update_person":
+            return update_speaker(values.pop("speaker_id"), SpeakerUpdate(**values), principal, db)
+        case "delete_person":
+            delete_speaker(values["speaker_id"], principal, db)
+            return {"deleted": True}
+        case "resolve_people_inbox":
+            return resolve_people_inbox(InboxResolution(**values), principal, db)
+        case "undo_people_inbox":
+            return undo_people_inbox(values["operation_id"], principal, db)
+        case "create_collection":
+            return create_collection(CollectionCreate(**values), request, principal, db)
+        case "update_collection":
+            return update_collection(values.pop("collection_id"), CollectionUpdate(**values), request, principal, db)
+        case "delete_collection":
+            delete_collection(values["collection_id"], principal, db)
+            return {"deleted": True}
+        case "add_collection_item":
+            add_collection_item(values["collection_id"], values["asset_id"], principal, db)
+            return {"ok": True}
+        case "remove_collection_item":
+            remove_collection_item(values["collection_id"], values["asset_id"], principal, db)
+            return {"ok": True}
+        case "save_trip_suggestion":
+            return save_trip(TripSave(**values), request, Response(), principal, db)
+        case "get_asset_url":
+            return get_asset_url(request, principal=principal, db=db, **values)
+        case "begin_edit_upload":
+            return begin_edit_upload(EditUploadBegin(**values), request, principal, db)
+        case "complete_edit_upload":
+            return complete_edit_upload(EditUploadComplete(**values), request, principal, db)
+    raise ValueError(f"Unknown tool: {name}")
+
+
+def _without_signed_urls(result: Any) -> Any:
+    if isinstance(result, list):
+        return [_without_signed_urls(item) for item in result]
+    if isinstance(result, dict):
+        return {
+            key: _without_signed_urls(value)
+            for key, value in result.items()
+            if key not in {"url", "output_url", "proxy_url", "cover_thumbnail_url"}
+        }
+    return result
+
+
 def _call_tool(
     request: Request,
     principal: Principal,
@@ -456,6 +672,9 @@ def _call_tool(
         return _tool_error(exc.detail)
     except ValidationError as exc:
         return _tool_error(_validation_detail(exc))
+    if name in {"get_edit", "get_people_inbox", "list_collections", "get_collection", "list_trip_suggestions"}:
+        if not principal.permits("media:presign"):
+            result = _without_signed_urls(result)
     return _tool_result(result)
 
 

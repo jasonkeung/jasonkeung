@@ -34,6 +34,14 @@ class MediaClient:
         response.raise_for_status()
         return response.json()
 
+    def mcp_request(
+        self, method: str, params: dict[str, Any] | None = None, *, request_id: Any = 1
+    ) -> dict[str, Any]:
+        return self._request(
+            "POST", "/mcp",
+            json={"jsonrpc": "2.0", "id": request_id, "method": method, "params": params or {}},
+        )
+
     @staticmethod
     def _params(**kwargs: Any) -> dict[str, Any]:
         return {key: value for key, value in kwargs.items() if value is not None}

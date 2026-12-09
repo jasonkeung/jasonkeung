@@ -8,7 +8,8 @@ from fastapi.testclient import TestClient
 
 from media import auth as media_auth
 from media.router import router
-from media.storage import BlobStore
+from media.storage import Blob, BlobStore, SignedPut, keyframe_key
+from media.voiceprints import MODEL_VERSION
 from supabase_auth import AuthVerificationError
 from tests.fake_pg import FakePostgres
 
@@ -33,6 +34,12 @@ ALL_TOOLS = {
     "get_edit_captions",
     "list_speakers",
     "update_utterance",
+    "list_day_notes", "get_clip_note", "list_speaker_clusters", "get_people_inbox",
+    "list_collections", "get_collection", "list_trip_suggestions", "update_day_note",
+    "update_clip_note", "update_speaker_cluster", "create_person", "update_person",
+    "delete_person", "resolve_people_inbox", "undo_people_inbox", "create_collection",
+    "update_collection", "delete_collection", "add_collection_item", "remove_collection_item",
+    "save_trip_suggestion", "get_asset_url", "begin_edit_upload", "complete_edit_upload",
 }
 
 
@@ -215,7 +222,8 @@ def tool_result(response):
 def tool_data(response, *, is_error=False):
     tool = tool_result(response)
     assert tool["isError"] is is_error, tool
-    return json.loads(tool["content"][0]["text"])
+    message = tool["content"][0]["text"]
+    return message if is_error else json.loads(message)
 
 
 # --- transport + lifecycle --------------------------------------------------
@@ -239,7 +247,7 @@ def test_initialize(setup):
         "result": {
             "protocolVersion": "2024-11-05",
             "capabilities": {"tools": {}},
-            "serverInfo": {"name": "jasonkeung-media", "version": "0.1.0"},
+            "serverInfo": {"name": "jasonkeung-media", "version": "0.2.0"},
         },
     }
 
@@ -262,12 +270,12 @@ def test_ping(setup):
     assert body["result"] == {}
 
 
-def test_tools_list_lists_all_ten_tools(setup):
+def test_tools_list_lists_media_tools(setup):
     client, *_ = setup
     body = rpc(client, "owner-jwt", "tools/list").json()
     tools = body["result"]["tools"]
     assert {tool["name"] for tool in tools} == ALL_TOOLS
-    assert len(tools) == 10
+    assert len(tools) == len(ALL_TOOLS)
     for tool in tools:
         assert tool["inputSchema"]["type"] == "object"
 
@@ -424,3 +432,122 @@ def test_scope_enforcement_on_mutating_tools(setup):
     ).json()["result"]
     assert utterance_tool["isError"] is True
     assert "Token scope is insufficient" in utterance_tool["content"][0]["text"]
+
+
+def test_notes_clusters_and_people_tools(setup):
+    client, *_ = setup
+    writer = new_token(client, "annotations:write")["token"]
+    reader = new_token(client, "catalog:read")["token"]
+
+    def call(token, tool_name, **args):
+        return tool_data(tool_call(client, token, tool_name, args))
+
+    day = call(writer, "update_day_note", day_date="2026-05-01", user_note="Day out")
+    assert call(reader, "list_day_notes")["notes"] == [day]
+    note = call(writer, "update_clip_note", asset_id=ASSET_A, user_note="Favorite")
+    assert call(reader, "get_clip_note", asset_id=ASSET_A) == note
+    person = call(writer, "create_person", name="Taylor", aliases=["Tay"], preferred_languages=["en"])
+    speaker_id = person["id"]
+    assert call(writer, "update_person", speaker_id=speaker_id, notes="Friend")["notes"] == "Friend"
+    args = {"asset_id": ASSET_A, "diarization_label": "SPEAKER_01", "speaker_id": speaker_id}
+    assert call(writer, "update_speaker_cluster", **args)["updated_count"] == 1
+    assert any(cluster["speaker_id"] == speaker_id for cluster in call(reader, "list_speaker_clusters", asset_id=ASSET_A)["clusters"])
+    assert call(writer, "delete_person", speaker_id=speaker_id) == {"deleted": True}
+    assert tool_data(tool_call(client, reader, "create_person", {"name": "Private"}), is_error=True) == "Token scope is insufficient"
+
+
+def test_people_inbox_tools_and_presign_scope(setup):
+    client, _, tables, store, _ = setup
+    sample_id = str(uuid4())
+    tables["media_voice_samples"].append(dict(
+        id=sample_id, owner_id=OWNER, asset_id=ASSET_A, diarization_label="SPEAKER_01",
+        model_version=MODEL_VERSION, embedding=[1.0] + [0.0] * 191, quality=1, start_ms=2500, end_ms=4000,
+    ))
+    tables["media_derivatives"].append(dict(
+        owner_id=OWNER, asset_id=ASSET_A, kind="proxy", status="ready", storage_key="proxy.mp4",
+    ))
+    store.presign_get.return_value = "https://blob.test/proxy"
+    reader = new_token(client, "catalog:read")["token"]
+    writer = new_token(client, "annotations:write")["token"]
+    group, = tool_data(tool_call(client, reader, "get_people_inbox"))["groups"]
+    assert group["sample_ids"] == [sample_id]
+    assert "proxy_url" not in group["previews"][0]
+    store.presign_get.assert_not_called()
+    signed, = tool_data(tool_call(client, "owner-jwt", "get_people_inbox"))["groups"]
+    assert signed["previews"][0]["proxy_url"] == store.presign_get.return_value
+    resolved = tool_data(tool_call(client, writer, "resolve_people_inbox", {
+        "action": "assign", "sample_ids": [sample_id], "speaker_id": SPEAKER_MOM,
+    }))
+    assert resolved["updated_utterances"] == 1
+    undo = tool_data(tool_call(client, writer, "undo_people_inbox", {"operation_id": resolved["operation_id"]}))
+    assert undo["reverted_utterances"] == 1
+
+
+def test_collection_and_trip_tools_and_cover_scope(setup):
+    client, _, tables, store, _ = setup
+    reader = new_token(client, "catalog:read")["token"]
+    writer = new_token(client, "annotations:write")["token"]
+
+    def call(token, tool_name, **args):
+        return tool_data(tool_call(client, token, tool_name, args))
+
+    tables["media_derivatives"].append(dict(
+        owner_id=OWNER, asset_id=ASSET_A, kind="thumbnail", status="ready", storage_key="thumbnail.jpg",
+    ))
+    store.presign_get.return_value = "https://blob.test/thumb"
+    collection = call(writer, "create_collection", name="Clips", asset_ids=[ASSET_A])
+    ids = {"collection_id": collection["id"]}
+    assert call(writer, "update_collection", **ids, description="Notes")["description"] == "Notes"
+    assert call(writer, "add_collection_item", **ids, asset_id=ASSET_B) == {"ok": True}
+    assert call(writer, "remove_collection_item", **ids, asset_id=ASSET_B) == {"ok": True}
+    listed, = call(reader, "list_collections", kind="collection", limit=1)["collections"]
+    assert "cover_thumbnail_url" not in listed
+    detail = call(reader, "get_collection", **ids, offset=0)
+    assert "cover_thumbnail_url" not in detail
+    assert detail["assets"][0]["derivatives"]["thumbnail"] == {"status": "ready"}
+    assert call("owner-jwt", "get_collection", **ids)["assets"][0]["derivatives"]["thumbnail"]["url"] == store.presign_get.return_value
+    assert call(writer, "delete_collection", **ids) == {"deleted": True}
+
+    third = asset_row(str(uuid4()))
+    tables["media_assets"].append(third)
+    for row, day, location in zip(
+        (tables["media_assets"][0], tables["media_assets"][1], third),
+        (1, 3, 4), ("Tokyo, Japan", "Kyoto, Japan", "Kyoto, Japan"), strict=True,
+    ):
+        row.update(captured_at=f"2026-01-0{day}T02:00:00Z", metadata={"location_label": location})
+    suggestion, = call(reader, "list_trip_suggestions")["suggestions"]
+    assert "cover_thumbnail_url" not in suggestion
+    args = {key: suggestion[key] for key in ("key", "revision")}
+    trip = call(writer, "save_trip_suggestion", **args, name="Japan")
+    assert (trip["kind"], trip["name"]) == ("trip", "Japan")
+    assert call(writer, "save_trip_suggestion", **args)["id"] == trip["id"]
+
+
+def test_presign_and_external_upload_tools(setup):
+    client, _, tables, store, _ = setup
+    reader = new_token(client, "catalog:read")["token"]
+    signer = new_token(client, "media:presign")["token"]
+    writer = new_token(client, "edits:write")["token"]
+    frame = {"asset_id": ASSET_A, "kind": "keyframe", "frame_ms": 4000, "download": True}
+    key = keyframe_key(ASSET_A, 4000)
+    tables["media_moments"].append(dict(
+        owner_id=OWNER, asset_id=ASSET_A, source_kind="visual", start_ms=4000, metadata={"frame_key": key},
+    ))
+    store.presign_get.return_value = "https://blob.test/signed"
+    assert tool_data(tool_call(client, reader, "get_asset_url", frame), is_error=True) == "Token scope is insufficient"
+    assert tool_data(tool_call(client, signer, "get_asset_url", frame))["url"] == store.presign_get.return_value
+    store.presign_get.assert_called_once_with(key, expires_in=300, filename="kf_4000.jpg")
+
+    edit_id = str(uuid4())
+    body = dict(edit_id=edit_id, title="Render", size_bytes=100, content_md5="A" * 22 + "==", sha256="a" * 64)
+    store.head.return_value = None
+    store.presign_put.return_value = SignedPut("https://blob.test/upload", {"If-None-Match": "*"})
+    assert tool_data(tool_call(client, signer, "begin_edit_upload", body), is_error=True) == "Token scope is insufficient"
+    assert tool_data(tool_call(client, writer, "begin_edit_upload", body))["status"] == "draft"
+    etag = "0" * 32
+    store.head.return_value = Blob(f"edits/{edit_id}/external.mp4", 100, etag, "video/mp4", "a" * 64)
+    finished = tool_data(tool_call(client, writer, "complete_edit_upload", {"edit_id": edit_id, "etag": etag}))
+    assert finished["status"] == "ready"
+    assert "output_url" not in finished
+    assert "output_url" not in tool_data(tool_call(client, reader, "get_edit", {"edit_id": edit_id}))
+    assert tool_data(tool_call(client, "owner-jwt", "get_edit", {"edit_id": edit_id}))["output_url"] == store.presign_get.return_value

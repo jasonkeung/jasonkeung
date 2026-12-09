@@ -37,6 +37,10 @@ def edit_output_key(edit_id: UUID, quality: str = "proxy") -> str:
     raise ValueError(f"Unsupported edit render quality: {quality}")
 
 
+def external_edit_output_key(edit_id: UUID) -> str:
+    return f"edits/{edit_id}/external.mp4"
+
+
 def normalized_etag(etag: str) -> str:
     return etag.removeprefix('"').removesuffix('"')
 

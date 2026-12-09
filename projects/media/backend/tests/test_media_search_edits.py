@@ -31,7 +31,7 @@ from media.providers import (
     TranslationProvider,
 )
 from media.router import router
-from media.storage import BlobStore, derivative_key, edit_output_key, keyframe_key
+from media.storage import Blob, BlobStore, SignedPut, derivative_key, edit_output_key, keyframe_key
 from supabase_auth import AuthVerificationError
 from tests.fake_pg import FakePostgres
 
@@ -1520,3 +1520,101 @@ def test_openrouter_reasoning_options_disable_thinking_only_on_openrouter(monkey
     assert openrouter_reasoning_options("https://api.openai.com/v1") == {}
     monkeypatch.setenv("MEDIA_OPENROUTER_REASONING_EFFORT", "low")
     assert openrouter_reasoning_options("https://openrouter.ai/api/v1") == {"reasoning": {"effort": "low"}}
+
+
+def test_keyframe_url_requires_owned_visual_moment_and_exact_key(setup):
+    client, _, tables, store, _ = setup
+    path = f"assets/{ASSET_A}/url"
+    key = keyframe_key(ASSET_A, 4000)
+    frame = dict(owner_id=OTHER, asset_id=ASSET_A, start_ms=4000, source_kind="visual", metadata={"frame_key": key})
+    tables["media_moments"].append(frame)
+    assert client.get(path, headers=bearer(), params={"kind": "keyframe"}).status_code == 422
+    assert client.get(path, headers=bearer(), params={"frame_ms": 4000}).status_code == 422
+    params = {"kind": "keyframe", "frame_ms": 4000, "download": 1}
+    assert client.get(path, headers=bearer(), params=params).status_code == 404
+    frame.update(owner_id=OWNER, metadata={"frame_key": "wrong.jpg"})
+    assert client.get(path, headers=bearer(), params=params).status_code == 404
+    store.presign_get.assert_not_called()
+    frame["metadata"]["frame_key"] = key
+    store.presign_get.return_value = "https://blob.test/frame.jpg"
+    assert client.get(path, headers=bearer(), params=params).json()["url"] == store.presign_get.return_value
+    store.presign_get.assert_called_once_with(key, expires_in=300, filename="kf_4000.jpg")
+
+
+def test_external_edit_upload_retry_conflicts_and_completion(setup):
+    client, _, tables, store, _ = setup
+    headers = bearer(new_token(client, "edits:write")["token"])
+    edit_id = str(uuid4())
+    body = dict(edit_id=edit_id, title="External", size_bytes=100, content_md5="A" * 22 + "==",
+                sha256="a" * 64, duration_ms=1200)
+    etag = "0" * 32
+    key = f"edits/{edit_id}/external.mp4"
+    store.head.return_value = None
+    store.presign_put.return_value = SignedPut("https://blob.test/upload", {"If-None-Match": "*"})
+    store.presign_get.return_value = "https://blob.test/render"
+    begin, complete = "edits/uploads", "edits/uploads/complete"
+    finish = {"edit_id": edit_id, "etag": etag}
+
+    first = client.post(begin, headers=headers, json=body)
+    assert first.status_code == 200, first.text
+    assert first.json() == dict(edit_id=edit_id, status="draft", already_exists=False,
+                                url="https://blob.test/upload", headers={"If-None-Match": "*"}, expires_in=3600)
+    store.presign_put.assert_called_once_with(key, expires_in=3600, size_bytes=100, content_type="video/mp4",
+                                              content_md5=body["content_md5"], sha256=body["sha256"])
+    edit = tables["media_edits"][0]
+    edit["owner_id"] = OTHER
+    assert client.post(begin, headers=headers, json=body).status_code == 409
+    assert client.post(complete, headers=headers, json=finish).status_code == 404
+    edit["owner_id"] = OWNER
+    for changes in ({"title": "Changed"}, {"duration_ms": 3}, {"sha256": "b" * 64},
+                    {"clips": [{"asset_id": ASSET_A, "start_ms": 0, "end_ms": 200}]}):
+        assert client.post(begin, headers=headers, json=body | changes).status_code == 409
+    assert client.post(begin, headers=headers, json=body | {
+        "edit_id": str(uuid4()), "clips": [{"asset_id": FOREIGN, "start_ms": 0, "end_ms": 200}],
+    }).status_code == 404
+    assert client.post(complete, headers=headers, json=finish).status_code == 409
+    store.head.return_value = Blob(key, 99, etag, "video/mp4")
+    assert client.post(begin, headers=headers, json=body).status_code == 409
+    assert client.post(complete, headers=headers, json=finish).status_code == 409
+    store.head.return_value = Blob(key, 100, etag, "text/plain", "a" * 64)
+    assert client.post(begin, headers=headers, json=body).status_code == 409
+    assert client.post(complete, headers=headers, json=finish).status_code == 409
+    store.head.return_value = Blob(key, 100, etag, "video/mp4")
+    assert client.post(complete, headers=headers, json=finish).status_code == 409
+
+    quoted_etag = f'"{etag}"'
+    store.head.return_value = Blob(key, 100, quoted_etag, "video/mp4", "a" * 64)
+    retry = client.post(begin, headers=headers, json=body).json()
+    assert retry == dict(edit_id=edit_id, status="draft", already_exists=True, etag=quoted_etag)
+    assert client.post(complete, headers=headers, json=finish | {"etag": "1" * 32}).status_code == 409
+    ready = client.post(complete, headers=headers, json=finish | {"etag": quoted_etag})
+    assert ready.status_code == 200, ready.text
+    assert ready.json()["status"] == "ready"
+    assert ready.json()["output_storage_key"] == key
+    assert ready.json()["duration_ms"] == 1200
+    assert "output_url" not in ready.json()
+    store.presign_get.assert_not_called()
+    assert client.post(complete, headers=headers, json=finish).json() == ready.json()
+    assert client.post(complete, headers=bearer(), json=finish).json()["output_url"] == store.presign_get.return_value
+    assert client.post(begin, headers=headers, json=body).json() == retry | {"status": "ready"}
+    assert client.get(f"edits/{edit_id}/url?download=1", headers=bearer()).status_code == 200
+    store.presign_get.assert_called_with(key, expires_in=300, filename="render_external.mp4")
+    assert len(tables["media_edits"]) == 1
+    assert tables["media_jobs"] == []
+
+
+def test_create_edit_rolls_back_if_job_insert_fails(setup, monkeypatch):
+    client, db, tables, _, _ = setup
+    execute = db.execute
+
+    def fail_job_insert(query, params=()):
+        if "INSERT INTO media_jobs" in str(query):
+            raise RuntimeError("job insert failed")
+        return execute(query, params)
+
+    monkeypatch.setattr(db, "execute", fail_job_insert)
+    with pytest.raises(RuntimeError, match="job insert failed"):
+        client.post("edits", headers=bearer(), json={
+            "title": "Cut", "clips": [{"asset_id": ASSET_A, "start_ms": 0, "end_ms": 1000}],
+        })
+    assert tables["media_edits"] == []
