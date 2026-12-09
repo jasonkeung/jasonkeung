@@ -1,9 +1,12 @@
+import base64
+import os
+
 import pytest
 from httpx import ASGITransport, AsyncClient
 from mcp.client.session import ClientSession
 from mcp.client.streamable_http import streamable_http_client
 
-from app import mcp
+from app import bootstrap_monarch_session, mcp
 from test_beli import EXPECTED as BELI_TOOLS
 from test_eightsleep import EXPECTED as EIGHTSLEEP_TOOLS
 from test_oura import EXPECTED as OURA_TOOLS
@@ -63,3 +66,19 @@ async def test_health(client):
     response = await client.get("/health")
     assert response.status_code == 200
     assert response.json() == {"status": "ok"}
+
+
+def test_bootstrap_monarch_session_writes_once_and_clears_env(tmp_path, monkeypatch):
+    monkeypatch.setenv("MONARCH_SESSION_DIR", str(tmp_path))
+    monkeypatch.setenv("MONARCH_SESSION_B64", base64.b64encode(b"initial-session").decode())
+
+    bootstrap_monarch_session()
+
+    session_file = tmp_path / "session.pickle"
+    assert session_file.read_bytes() == b"initial-session"
+    assert (session_file.stat().st_mode & 0o777) == 0o600
+    assert "MONARCH_SESSION_B64" not in os.environ
+
+    monkeypatch.setenv("MONARCH_SESSION_B64", base64.b64encode(b"overwrite-attempt").decode())
+    bootstrap_monarch_session()
+    assert session_file.read_bytes() == b"initial-session"

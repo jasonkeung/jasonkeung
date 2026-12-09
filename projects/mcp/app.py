@@ -1,6 +1,8 @@
 """Serve personal tools on the private network shared with Executor."""
 
+import base64
 import os
+from pathlib import Path
 
 from mcp.server.transport_security import TransportSecuritySettings
 from starlette.requests import Request
@@ -10,6 +12,25 @@ from beli import register_beli_tools
 from eightsleep import register_eightsleep_tools
 from monarch import mcp
 from oura import register_oura_tools
+
+
+def bootstrap_monarch_session() -> None:
+    """Seed session.pickle from MONARCH_SESSION_B64 once when the volume has none."""
+    raw = os.environ.pop("MONARCH_SESSION_B64", "").strip()
+    if not raw:
+        return
+    session_dir = Path(os.getenv("MONARCH_SESSION_DIR", "/data"))
+    session_file = session_dir / "session.pickle"
+    if session_file.exists():
+        return
+    session_dir.mkdir(parents=True, exist_ok=True)
+    tmp_file = session_dir / ".session.pickle.tmp"
+    tmp_file.write_bytes(base64.b64decode(raw))
+    tmp_file.chmod(0o600)
+    tmp_file.replace(session_file)
+
+
+bootstrap_monarch_session()
 
 register_oura_tools(mcp)
 register_eightsleep_tools(mcp)
