@@ -81,7 +81,7 @@ class FakeQueue:
         return self.original
 
     def update_asset(self, _job, values):
-        self.original.update(values)
+        self.original.update({**values, "metadata": {**self.original["metadata"], **values.get("metadata", {})}})
 
     def upsert_derivatives(self, _job, keys):
         self.derivatives.update(keys)
@@ -158,6 +158,8 @@ class MediaJobsTest(TestCase):
                 "duration_sec": 1.0,
                 "gps_lat": 37.5,
                 "gps_lon": -122.25,
+                "location_label": "San Carlos, CA",
+                "geonames_id": 5391760,
             },
         )
 

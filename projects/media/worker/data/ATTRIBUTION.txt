@@ -1,0 +1,3 @@
+Geographic place data derived from GeoNames (https://www.geonames.org/)
+cities15000 and countryInfo datasets, licensed under CC BY 4.0
+(https://creativecommons.org/licenses/by/4.0/).

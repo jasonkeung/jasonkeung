@@ -5,6 +5,7 @@ import { assetPath, mediaRequest, presignedUrl } from './api';
 import { captureDay, displayDate, readableMetadata } from './format';
 import { useCaptions, useSyncVideoTrack } from './captions';
 import CaptionsBar from './CaptionsBar';
+import CollectionPicker from './CollectionPicker';
 import NoteEditor from './NoteEditor';
 import TranscriptPanel from './TranscriptPanel';
 import { Dialog, DialogClose, DialogContent, DialogTitle } from '@jasonkeung/design-system/dialog';
@@ -217,6 +218,7 @@ export default function MediaViewer({ token, asset, devices, close, previous, ne
         {navigationError && <p role="alert" className="text-sm text-destructive">Could not open that moment.</p>}
         <AssetPreview key={`preview-${asset.id}`} token={token} asset={asset} video={video} initialTimeMs={initialTimeMs} seekKey={seekKey} />
         <AssetDetails key={`details-${asset.id}`} token={token} asset={asset} devices={devices} />
+        <CollectionPicker key={`collection-${asset.id}`} token={token} assetId={asset.id} />
         <ClipNotes key={asset.id} token={token} assetId={asset.id} />
       </DialogContent>
     </Dialog>

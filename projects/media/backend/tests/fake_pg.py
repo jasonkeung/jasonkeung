@@ -74,6 +74,26 @@ class FakePostgres:
         args = [_unwrap(p) for p in (params or ())]
         sql = sql.removesuffix(" FOR NO KEY UPDATE").removesuffix(" FOR KEY SHARE")
 
+        if sql == "SELECT id FROM media_assets WHERE owner_id = %s AND id = ANY(%s::uuid[])":
+            owner, ids = args
+            return FakeCursor([
+                {"id": row["id"]} for row in self.tables["media_assets"]
+                if row["owner_id"] == owner and row["id"] in ids
+            ])
+
+        if sql.startswith("SELECT a.id, a.captured_at, a.metadata, d.storage_key AS thumbnail_key"):
+            return FakeCursor([
+                self._trip_asset(row) for row in self.tables["media_assets"]
+                if row["owner_id"] == args[0] and row.get("captured_at") is not None
+            ])
+
+        if sql.startswith((
+            "SELECT * FROM media_collections", "SELECT id, suggestion_key FROM media_collections",
+            "SELECT i.collection_id, a.id, a.captured_at", "SELECT a.* FROM media_collection_items",
+            "INSERT INTO media_collection", "UPDATE media_collections", "DELETE FROM media_collection",
+        )):
+            return FakeCursor(self._collections(sql, args))
+
         if sql.startswith("SELECT s.id, s.name, s.is_recurring"):
             return FakeCursor(self._list_speakers(args[0]))
 
@@ -215,6 +235,100 @@ class FakePostgres:
             return FakeCursor(self._select(sql, args))
 
         raise NotImplementedError(f"Unsupported SQL in FakePostgres: {sql}")
+
+    def _trip_asset(self, asset):
+        key = next((
+            row["storage_key"] for row in self.tables["media_derivatives"]
+            if row["asset_id"] == asset["id"] and row["owner_id"] == asset["owner_id"]
+            and row["kind"] == "thumbnail" and row["status"] == "ready"
+        ), None)
+        return {"id": asset["id"], "captured_at": asset.get("captured_at"),
+                "metadata": asset.get("metadata"), "thumbnail_key": key}
+
+    def _collections(self, sql, args):
+        rows = self.tables["media_collections"]
+        items = self.tables["media_collection_items"]
+        if sql.startswith("UPDATE media_collections SET name"):
+            name, description, owner, collection = args
+            found = [row for row in rows if (row["owner_id"], row["id"]) == (owner, collection)]
+            for row in found:
+                if name is not None:
+                    row["name"] = name
+                if description is not None:
+                    row["description"] = description
+                row["updated_at"] = datetime.now(UTC)
+            return found
+
+        owner = args[0]
+        owned = [row for row in rows if row["owner_id"] == owner]
+        if sql.startswith("SELECT * FROM media_collections WHERE owner_id = %s AND id"):
+            return [row for row in owned if row["id"] == args[1]]
+        if sql.startswith("SELECT * FROM media_collections WHERE owner_id = %s AND suggestion_key"):
+            return [row for row in owned if row["suggestion_key"] == args[1]]
+        if sql.startswith("SELECT * FROM media_collections WHERE owner_id = %s AND (%s::text"):
+            _, kind, _, limit, offset = args
+            ordered = sorted(
+                (row for row in owned if kind is None or row["kind"] == kind),
+                key=lambda row: (str(row["updated_at"]), row["id"]), reverse=True,
+            )
+            return ordered[offset:offset + limit]
+        if sql.startswith("SELECT id, suggestion_key FROM media_collections"):
+            return [{"id": row["id"], "suggestion_key": row["suggestion_key"]}
+                    for row in owned if row["kind"] == "trip"]
+        if sql.startswith("INSERT INTO media_collections"):
+            _, name, kind, description, suggestion_key = args
+            if suggestion_key and any(row["suggestion_key"] == suggestion_key for row in owned):
+                return []
+            row = dict(id=str(uuid4()), owner_id=owner, name=name, kind=kind, description=description,
+                       suggestion_key=suggestion_key, created_at=self.created, updated_at=datetime.now(UTC))
+            rows.append(row)
+            return [row]
+        if sql.startswith("UPDATE media_collections SET updated_at"):
+            for row in owned:
+                if row["id"] == args[1]:
+                    row["updated_at"] = datetime.now(UTC)
+            return []
+        if sql.startswith("DELETE FROM media_collections"):
+            for row in owned:
+                if row["id"] == args[1]:
+                    rows.remove(row)
+                    items[:] = [item for item in items if (item["owner_id"], item["collection_id"]) != tuple(args)]
+                    return [{"id": row["id"]}]
+            return []
+
+        if sql.startswith(("SELECT i.collection_id, a.id", "SELECT a.* FROM media_collection_items")):
+            summary = sql.startswith("SELECT i.collection_id")
+            selected = args[1] if summary else [args[1]]
+            assets = {row["id"]: row for row in self.tables["media_assets"] if row["owner_id"] == owner}
+            ordered = sorted(
+                (item for item in items if item["owner_id"] == owner and item["collection_id"] in selected),
+                key=lambda item: (item["collection_id"], item["position"], item["asset_id"]),
+            )
+            if summary:
+                return [dict(self._trip_asset(assets[item["asset_id"]]), collection_id=item["collection_id"])
+                        for item in ordered]
+            limit, offset = args[2:]
+            return [assets[item["asset_id"]] for item in ordered[offset:offset + limit]]
+
+        collection, asset = args[1:3]
+        if sql.startswith("INSERT INTO media_collection_items") and "WITH ORDINALITY" in sql:
+            items.extend(dict(owner_id=owner, collection_id=collection, asset_id=asset_id, position=position)
+                         for position, asset_id in enumerate(asset))
+            return []
+        current = [item for item in items if (item["owner_id"], item["collection_id"]) == (owner, collection)]
+        existing = next((item for item in current if item["asset_id"] == asset), None)
+        if sql.startswith("INSERT INTO media_collection_items") and "max(position)" in sql:
+            if existing:
+                return []
+            items.append(dict(owner_id=owner, collection_id=collection, asset_id=asset,
+                              position=max((item["position"] for item in current), default=-1) + 1))
+            return [{"asset_id": asset}]
+        if sql.startswith("DELETE FROM media_collection_items"):
+            if existing:
+                items.remove(existing)
+                return [{"asset_id": asset}]
+            return []
+        raise AssertionError(f"Unhandled collection SQL: {sql}")
 
     @staticmethod
     def _available_voice(row, owner_id, asset_id, label):

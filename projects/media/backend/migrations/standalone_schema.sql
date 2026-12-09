@@ -200,6 +200,15 @@ create table if not exists public.media_collections (
   unique (owner_id, id)
 );
 
+alter table public.media_collections
+  add column if not exists kind text not null default 'collection' check (kind in ('collection', 'trip')),
+  add column if not exists description text not null default '' check (char_length(description) <= 2000),
+  add column if not exists suggestion_key text,
+  add column if not exists updated_at timestamptz not null default now();
+
+create unique index if not exists media_collections_owner_suggestion_idx
+  on public.media_collections (owner_id, suggestion_key) where suggestion_key is not null;
+
 create table if not exists public.media_collection_items (
   owner_id uuid not null,
   collection_id uuid not null,
@@ -422,7 +431,13 @@ as $$
       and attempts < max_attempts
       and job_type = any(p_job_types)
       and nullif(btrim(p_worker_id), '') is not null
-    order by available_at, created_at, id
+    order by
+      available_at - case
+        when job_type in ('render_edit', 'match_voiceprints', 'refresh_day_note')
+          then interval '2 minutes'
+        else interval '0'
+      end,
+      available_at, created_at, id
     limit 1
     for update skip locked
   )
