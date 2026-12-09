@@ -1,6 +1,6 @@
 # Personal MCP sidecar
 
-Executor serves the public MCP endpoint at `/mcp` and manages login, OAuth, personal access tokens, and tool policies. The sidecar serves Monarch Money, Oura, Eight Sleep, and Beli over Streamable HTTP at `http://personal-mcp:8765/` on the Compose network. Its `/health` endpoint checks server availability without contacting any provider.
+Executor serves the public MCP endpoint at `/mcp` and manages login, OAuth, personal access tokens, and tool policies. The sidecar serves Monarch Money, Oura, and Eight Sleep over Streamable HTTP at `http://personal-mcp:8765/` on the Compose network. Its `/health` endpoint checks server availability without contacting any provider.
 
 ## Local development
 
