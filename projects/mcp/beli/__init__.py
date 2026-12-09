@@ -35,10 +35,14 @@ import httpx
 ONBOARD_URL = "https://backoffice-service-onboarding-t57o3dxfca-nn.a.run.app"
 API_URL = "https://backoffice-service-t57o3dxfca-nn.a.run.app"
 
-# Beli's backend 403s requests without the Capacitor mobile app Origin header.
+# Beli's backend 403s requests without the Capacitor mobile app Origin and User-Agent headers.
 _DEFAULT_HEADERS = {
     "content-type": "application/json",
     "origin": "capacitor://localhost",
+    "user-agent": (
+        "Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) "
+        "AppleWebKit/605.1.15 (KHTML, like Gecko) Mobile/15E148"
+    ),
 }
 
 # In-memory session cache so we don't re-authenticate on every tool call
