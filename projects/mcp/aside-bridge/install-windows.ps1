@@ -48,6 +48,21 @@ $task = Get-ScheduledTask -TaskName $taskName -ErrorAction SilentlyContinue
 if ($task -and $task.State -eq 'Running') {
     Stop-ScheduledTask -InputObject $task
 }
+$existingBridges = Get-CimInstance Win32_Process -Filter "Name='python.exe'" -ErrorAction SilentlyContinue |
+    Where-Object { $_.CommandLine -like '*aside_bridge.py*' }
+if ($existingBridges) {
+    foreach ($proc in $existingBridges) {
+        Stop-Process -Id $proc.ProcessId -Force -ErrorAction SilentlyContinue
+    }
+    for ($wait = 0; $wait -lt 10; $wait++) {
+        $remaining = Get-CimInstance Win32_Process -Filter "Name='python.exe'" -ErrorAction SilentlyContinue |
+            Where-Object { $_.CommandLine -like '*aside_bridge.py*' }
+        if (-not $remaining) {
+            break
+        }
+        Start-Sleep -Milliseconds 500
+    }
+}
 
 $source = if ($PSScriptRoot) { Join-Path $PSScriptRoot 'aside_bridge.py' }
 if ($source -and (Test-Path -LiteralPath $source)) {
