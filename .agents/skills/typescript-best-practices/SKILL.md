@@ -5,7 +5,7 @@ description: TypeScript best practices. Use when reading or editing any .ts or .
 
 # TypeScript best practices
 
-Apply these rules automatically when reading or editing `.ts` or `.tsx` files, especially in `projects/personal-agent/`.
+Apply these rules automatically when reading or editing `.ts` or `.tsx` files.
 
 | Rule | Summary |
 |------|---------|

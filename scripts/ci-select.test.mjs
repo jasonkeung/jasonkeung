@@ -4,10 +4,10 @@ import { posix } from 'node:path';
 import test from 'node:test';
 import { selectJobs } from './ci-select.mjs';
 
-const allLinux = ['lint', 'web', 'personal_agent', 'media', 'content',
-  'image_web', 'image_personal_agent', 'image_api', 'image_worker', 'images'];
-const allImages = ['web', 'personal-agent', 'api', 'worker'];
-const workspaces = ['lint', 'web', 'personal_agent', 'image_web', 'image_personal_agent', 'images'];
+const allLinux = ['lint', 'web', 'media', 'content',
+  'image_web', 'image_api', 'image_worker', 'images'];
+const allImages = ['web', 'api', 'worker'];
+const workspaces = ['lint', 'web', 'image_web', 'images'];
 
 function check(files, expected, services = [], options = {}) {
   const outputs = selectJobs(files, { eventName: 'pull_request', ...options });
@@ -29,15 +29,9 @@ test('web changes select only web checks and its image', () => {
   check(['projects/site/web/src/App.jsx'], ['lint', 'web', 'image_web', 'images'], ['web']);
 });
 
-test('Personal Agent changes select only its checks and image', () => {
-  check(['projects/personal-agent/server/main.ts'],
-    ['lint', 'personal_agent', 'image_personal_agent', 'images'], ['personal-agent']);
-});
-
-test('shared UI and either workspace manifest select both Node workspaces', () => {
-  for (const file of ['packages/design-system/src/tokens.css', 'projects/site/web/package.json',
-    'projects/personal-agent/package.json']) {
-    check([file], workspaces, ['web', 'personal-agent']);
+test('shared UI and the web manifest select the web checks and image', () => {
+  for (const file of ['packages/design-system/src/tokens.css', 'projects/site/web/package.json']) {
+    check([file], workspaces, ['web']);
   }
 });
 
@@ -101,7 +95,6 @@ test('matrix entries carry the service-specific Docker build inputs', () => {
   const { image_matrix: matrix } = selectJobs([], { eventName: 'push' });
   assert.deepEqual(JSON.parse(matrix), [
     { service: 'web', dockerfile: 'projects/site/web/Dockerfile', context: '.' },
-    { service: 'personal-agent', dockerfile: 'projects/personal-agent/Dockerfile', context: '.' },
     { service: 'api', dockerfile: 'projects/media/backend/Dockerfile', context: 'projects/media/backend' },
     { service: 'worker', dockerfile: 'projects/media/worker/Dockerfile', context: 'projects/media' },
   ]);

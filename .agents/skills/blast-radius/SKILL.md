@@ -38,7 +38,7 @@ Step 4 is usually one small script that imports the same library the app ships a
 
 - Trace `packages/design-system/*` exports and tokens through the apps that consume them.
 - Check import, configuration, and storage behavior across `projects/media/backend/media/{__init__,config,storage}.py` and its callers.
-- Check shared PostgreSQL schema assumptions in `projects/media/backend/migrations/standalone_schema.sql` and `projects/personal-agent/migrations/`.
+- Check shared PostgreSQL schema assumptions in `projects/media/backend/migrations/standalone_schema.sql`.
 - Follow changed paths through `scripts/ci-select.mjs` and `.github/workflows/ci.yml` to the jobs that actually run. Check Coolify Docker build contexts and `watch_paths` for the services that actually rebuild.
 
 ## What to hand back

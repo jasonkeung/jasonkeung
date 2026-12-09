@@ -63,9 +63,8 @@ for (const file of new Set(files)) {
   visit(source);
 }
 
-for (const file of ['projects/site/web/src/index.css', 'projects/personal-agent/web/index.css']) {
-  const firstLine = readFileSync(resolve(root, file), 'utf8').split(/\r?\n/, 1)[0];
-  if (firstLine !== '@layer ui-sdk;') report(file, 1, 'Keep @layer ui-sdk; above the Tailwind imports.');
-}
+const cssEntry = 'projects/site/web/src/index.css';
+const firstLine = readFileSync(resolve(root, cssEntry), 'utf8').split(/\r?\n/, 1)[0];
+if (firstLine !== '@layer ui-sdk;') report(cssEntry, 1, 'Keep @layer ui-sdk; above the Tailwind imports.');
 
 if (!process.exitCode) console.log('Design-system lint passed.');
