@@ -21,7 +21,7 @@ At the same time, front personal agents with a **self-hosted [Executor](https://
 ## Current State (Already Deployed)
 
 - **Host:** `Jason Home PC` (Ubuntu 22.04, Tailscale IP `100.116.62.108`, managed via Cozy Commons Coolify `https://admin.cozycommons.dev`, server UUID `ozv9gljctfolwbmoq0dnv8kq`).
-- **Windows VM:** Coolify service `aside-windows-vm` (`7c1qldgpyjlxui6ydrngohem`) in project `Dummi` → `production`.
+- **Windows VM:** Coolify service `aside-windows-vm` (`7c1qldgpyjlxui6ydrngohem`) in the `production` environment.
   - Image: `dockurr/windows:latest` (`VERSION=11`, `4` vCPU, `8G` RAM, `64G` persistent `windows-storage` volume, `/dev/kvm` enabled).
   - Tailscale-only ports: `100.116.62.108:8006` (noVNC), `100.116.62.108:3389` (RDP).
   - OEM post-install hook disables Windows sleep/hibernate/monitor timeout and downloads Aside Browser.

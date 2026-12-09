@@ -6,6 +6,7 @@ image=$2
 case "$service" in
   web) port=80; health=/healthz ;;
   api) port=8000; health=/health ;;
+  mcp) port=8765; health=/health ;;
   worker)
     test "$(docker run --rm "$image" id -u)" = 10001
     docker run --rm "$image" ffmpeg -version
@@ -34,7 +35,7 @@ trap cleanup EXIT
 
 container=$(docker run --detach --publish "127.0.0.1::$port" "$image")
 base="http://$(docker port "$container" "$port/tcp")"
-curl -fsS --max-time 5 --retry 12 --retry-all-errors --retry-delay 2 "$base$health"
+curl -fsS --max-time 5 --retry 12 --retry-all-errors --retry-delay 2 "$base$health" > "$work/health"
 
 case "$service" in
   web)
@@ -51,6 +52,9 @@ case "$service" in
     curl -fsS -D "$work/headers" "$base$bundle" > /dev/null
     grep -Eiq '^Cache-Control: public, max-age=31536000, immutable[[:space:]]*$' "$work/headers"
     test "$(curl -sS -o /dev/null -w '%{http_code}' "$base/assets/does-not-exist.js")" = 404
+    ;;
+  mcp)
+    jq -e '. == {"status": "ok"}' "$work/health"
     ;;
   api)
     test "$(docker exec "$container" id -un)" = media

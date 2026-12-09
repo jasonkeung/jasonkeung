@@ -1,0 +1,54 @@
+services:
+  executor:
+    image: ghcr.io/usefulsoftwareco/executor-selfhost:2.0.0-beta.83@sha256:cc23d9ead751c53ae75a9d42122f7139fd130c4d6b2ac66506cdad07e61a786c
+    restart: unless-stopped
+    expose: ["4400"]
+    environment:
+      BETTER_AUTH_URL: ${BETTER_AUTH_URL}
+      EXECUTOR_TRUSTED_PROXIES: ${EXECUTOR_TRUSTED_PROXIES:-172.16.0.0/12,10.0.0.0/8}
+      EXECUTOR_APPS_ALLOW_PRIVATE_FETCH: "true"
+      EXECUTOR_URL_ALLOW_HTTP_ORIGINS: '["http://personal-mcp:8765"]'
+    volumes:
+      - executor_data:/app/data
+    depends_on:
+      personal-mcp:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "executor-host", "health"]
+      interval: 30s
+      timeout: 30s
+      start_period: 120s
+      retries: 3
+
+  personal-mcp:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    restart: unless-stopped
+    expose: ["8765"]
+    environment:
+      MONARCH_SESSION_DIR: /data
+      MCP_HTTP_HOST: "0.0.0.0"
+      MCP_HTTP_PORT: "8765"
+      MONARCH_EMAIL: ${MONARCH_EMAIL:-}
+      MONARCH_PASSWORD: ${MONARCH_PASSWORD:-}
+      MONARCH_MFA_SECRET: ${MONARCH_MFA_SECRET:-}
+      OURA_ACCESS_TOKEN: ${OURA_ACCESS_TOKEN:-}
+      EIGHTSLEEP_EMAIL: ${EIGHTSLEEP_EMAIL:-}
+      EIGHTSLEEP_PASSWORD: ${EIGHTSLEEP_PASSWORD:-}
+      EIGHTSLEEP_CLIENT_ID: ${EIGHTSLEEP_CLIENT_ID:-}
+      EIGHTSLEEP_CLIENT_SECRET: ${EIGHTSLEEP_CLIENT_SECRET:-}
+      BELI_EMAIL: ${BELI_EMAIL:-}
+      BELI_PASSWORD: ${BELI_PASSWORD:-}
+    volumes:
+      - personal_mcp_data:/data
+    healthcheck:
+      test: ["CMD", "/app/.venv/bin/python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8765/health', timeout=5)"]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+      start_period: 20s
+
+volumes:
+  executor_data:
+  personal_mcp_data:

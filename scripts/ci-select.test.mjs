@@ -4,9 +4,9 @@ import { posix } from 'node:path';
 import test from 'node:test';
 import { selectJobs } from './ci-select.mjs';
 
-const allLinux = ['lint', 'web', 'media', 'content',
-  'image_web', 'image_api', 'image_worker', 'images'];
-const allImages = ['web', 'api', 'worker'];
+const allLinux = ['lint', 'web', 'media', 'content', 'mcp',
+  'image_web', 'image_api', 'image_worker', 'image_mcp', 'images'];
+const allImages = ['web', 'api', 'worker', 'mcp'];
 const workspaces = ['lint', 'web', 'image_web', 'images'];
 
 function check(files, expected, services = [], options = {}) {
@@ -70,6 +70,12 @@ test('Content changes select its tests and lint', () => {
   check(['projects/content/pigeonhole.test.mjs'], ['lint', 'content']);
 });
 
+test('MCP changes select its tests, lint, and image', () => {
+  for (const file of ['app.py', 'Dockerfile', 'docker-compose.yml', 'uv.lock', 'tests/test_app.py']) {
+    check([`projects/mcp/${file}`], ['lint', 'mcp', 'image_mcp', 'images'], ['mcp']);
+  }
+});
+
 test('workflow and selector changes select all jobs including Swift', () => {
   for (const file of ['.github/workflows/ci.yml', 'scripts/ci-select.test.mjs']) {
     check([file], [...allLinux, 'macos_swift'], allImages);
@@ -97,6 +103,7 @@ test('matrix entries carry the service-specific Docker build inputs', () => {
     { service: 'web', dockerfile: 'projects/site/web/Dockerfile', context: '.' },
     { service: 'api', dockerfile: 'projects/media/backend/Dockerfile', context: 'projects/media/backend' },
     { service: 'worker', dockerfile: 'projects/media/worker/Dockerfile', context: 'projects/media' },
+    { service: 'mcp', dockerfile: 'projects/mcp/Dockerfile', context: 'projects/mcp' },
   ]);
 });
 
