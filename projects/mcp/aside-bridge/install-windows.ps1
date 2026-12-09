@@ -2,7 +2,9 @@
 param([string]$Token)
 
 $ErrorActionPreference = 'Stop'
-$python = Get-Command python.exe -CommandType Application -ErrorAction SilentlyContinue
+$python = Get-Command python.exe -CommandType Application -ErrorAction SilentlyContinue |
+    Where-Object { $_.Source -notlike '*\WindowsApps\python.exe' } |
+    Select-Object -First 1
 if (-not $python) {
     throw 'Install Python 3.11 or newer and add python to PATH.'
 }
@@ -10,7 +12,8 @@ if (-not $python) {
 if ($LASTEXITCODE -ne 0) {
     throw 'Install Python 3.11 or newer and add python to PATH.'
 }
-$aside = Get-Command aside.exe -CommandType Application -ErrorAction SilentlyContinue
+$aside = Get-Command aside.exe -CommandType Application -ErrorAction SilentlyContinue |
+    Select-Object -First 1
 if (-not $aside) {
     throw 'Install the Aside CLI from Aside > Settings > Developer and reopen PowerShell.'
 }
