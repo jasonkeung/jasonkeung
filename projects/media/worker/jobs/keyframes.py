@@ -12,6 +12,7 @@ from backend.media.storage import BlobStore, derivative_key, keyframe_key
 from ..queue import Job, MediaQueue
 from .source import RANGE_BYTES, MediaError, ensure_space, input_args, probe, run_media
 from .transcribe import OpenAIEmbedder, configured_embedder
+from .visual_people import visual_people_enabled
 
 DEFAULT_VISION_BASE_URL = "https://api.openai.com/v1"
 DEFAULT_VISION_MODEL = "gpt-4o-mini"
@@ -225,6 +226,8 @@ def describe_keyframes(
     frames = extract_keyframes(proxy_path, scratch / "keyframes")
     if not frames:
         queue.replace_moments(job, "visual", [])
+        if visual_people_enabled():
+            queue.enqueue_asset_job(job, "match_visual_people", requeue=True)
         queue.request_clip_understanding(job)
         return
     if describer is None:
@@ -261,4 +264,6 @@ def describe_keyframes(
         for moment, embedding in zip(moments, embeddings, strict=True):
             moment["embedding"] = embedding
     queue.replace_moments(job, "visual", moments)
+    if visual_people_enabled():
+        queue.enqueue_asset_job(job, "match_visual_people", requeue=True)
     queue.request_clip_understanding(job)

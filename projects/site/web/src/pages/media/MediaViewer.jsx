@@ -5,6 +5,7 @@ import { assetPath, mediaRequest, presignedUrl } from './api';
 import { captureDay, displayDate, readableMetadata } from './format';
 import { useCaptions, useSyncVideoTrack } from './captions';
 import CaptionsBar from './CaptionsBar';
+import ClipPeople from './ClipPeople';
 import CollectionPicker from './CollectionPicker';
 import NoteEditor from './NoteEditor';
 import TranscriptPanel from './TranscriptPanel';
@@ -219,6 +220,7 @@ export default function MediaViewer({ token, asset, devices, close, previous, ne
         <AssetPreview key={`preview-${asset.id}`} token={token} asset={asset} video={video} initialTimeMs={initialTimeMs} seekKey={seekKey} />
         <AssetDetails key={`details-${asset.id}`} token={token} asset={asset} devices={devices} />
         <CollectionPicker key={`collection-${asset.id}`} token={token} assetId={asset.id} />
+        <ClipPeople key={`people-${asset.id}`} token={token} assetId={asset.id} />
         <ClipNotes key={asset.id} token={token} assetId={asset.id} />
       </DialogContent>
     </Dialog>

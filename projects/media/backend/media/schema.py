@@ -6,6 +6,7 @@ MIGRATIONS = (
     "0084_media_living_notes_and_multimodal_search.sql",
     "0085_media_voiceprints_and_inbox.sql",
     "0086_media_collections_and_priority.sql",
+    "0087_media_visual_people.sql",
 )
 
 

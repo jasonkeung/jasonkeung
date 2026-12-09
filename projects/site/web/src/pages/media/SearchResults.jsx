@@ -116,7 +116,10 @@ function MomentCard({ item, highlight, open }) {
   const heard = item.source_kind === 'visual' ? item.metadata?.heard_context : null;
   const heardTime = formatTimestamp(heard?.start_ms);
   const heardLine = heard?.text && heardTime ? `Heard at ${heardTime} · “${heard.text}”` : null;
-  const label = ['Play moment', item.description, item.filename, timeRange, source, heardLine].filter(Boolean).join(', ');
+  const people = [['Visible', item.visible_people], ['Heard', item.heard_people]]
+    .filter(([, names]) => names?.length)
+    .map(([kind, names]) => `${kind}: ${names.map(({ name }) => name).join(', ')}`);
+  const label = ['Play moment', item.description, item.filename, timeRange, source, heardLine, ...people].filter(Boolean).join(', ');
 
   return (
     <button type="button" aria-haspopup="dialog" onClick={open} aria-label={label}
@@ -128,6 +131,7 @@ function MomentCard({ item, highlight, open }) {
             <mark key={index} className="rounded-xs bg-(--accent-surface) px-0.5 text-foreground [--accent-surface:color-mix(in_srgb,var(--state-warning)_25%,var(--card))]">{part}</mark>
           ) : part) : item.description}
         </span>
+        {people.map((line) => <span key={line} className="mt-1 text-xs text-muted-foreground wrap-anywhere">{line}</span>)}
         {heardLine && <span className="mt-1 line-clamp-2 text-xs leading-relaxed wrap-anywhere text-muted-foreground">{heardLine}</span>}
         <span className="mt-auto flex min-w-0 flex-wrap items-center justify-between gap-x-2 gap-y-1 pt-2 font-mono text-xs text-muted-foreground tabular-nums">
           <span className="min-w-0 flex-1 truncate" title={item.filename}>{item.filename}</span>

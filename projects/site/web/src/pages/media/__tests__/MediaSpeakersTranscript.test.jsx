@@ -332,7 +332,7 @@ describe('Media transcript & speakers', () => {
     }
     await user.click(add.getByRole('button', { name: 'Add person' }));
     expect(await screen.findByRole('heading', { name: 'Ada' })).toBeVisible();
-    expect(screen.getByText('2 clips')).toBeVisible();
+    expect(screen.getByText('Heard in 2 clips · Seen in 0 clips')).toBeVisible();
     expect(screen.getByText('Friend')).toBeVisible();
     expect(screen.getByText('Usually behind the camera')).toBeVisible();
     expect(within(screen.getByRole('list', { name: 'Aliases' })).getByText('Dee')).toBeVisible();

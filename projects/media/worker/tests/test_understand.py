@@ -78,7 +78,7 @@ def test_visual_window_and_cached_english_pairing():
     }
     assert set(result["search_document"].splitlines()) == {
         "A bamboo steamer", "Maya lifts the lid", "呢個係蝦餃", "That is shrimp dumpling.",
-        "Đông quá!", "What a long line!", "Maya", "Harbor Cafe",
+        "Đông quá!", "What a long line!", "Harbor Cafe",
     }
     utterances.append(speech(12_000, 13_000, "Here it is."))
     updated = understand.build_visual_search_document(result, utterances, english)

@@ -16,7 +16,9 @@
 !backend/migrations/0084_media_living_notes_and_multimodal_search.sql
 !backend/migrations/0085_media_voiceprints_and_inbox.sql
 !backend/migrations/0086_media_collections_and_priority.sql
+!backend/migrations/0087_media_visual_people.sql
 !backend/media/voiceprints.py
+!backend/media/faceprints.py
 !backend/media/voiceprint_catalog.py
 !worker/data/*
 !backend/media/geo.py

@@ -127,3 +127,10 @@ def speaker_decision_matches(utterance, decision):
     decision_start, decision_end = decision["start_ms"], decision["end_ms"]
     overlap = max(0, min(end, decision_end) - max(start, decision_start))
     return overlap * 2 >= min(end - start, decision_end - decision_start)
+
+
+def lock_portrait_catalog(db, owner_id):
+    db.execute(
+        "SELECT pg_advisory_xact_lock(hashtextextended('media_portraits:' || %s, 0))",
+        (str(owner_id),),
+    )

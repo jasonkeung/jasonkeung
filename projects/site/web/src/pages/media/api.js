@@ -1,6 +1,7 @@
 import { getUrl } from '@/api';
 
 export async function mediaRequest(token, path, { method = 'GET', body, signal } = {}) {
+  const multipart = body instanceof FormData;
   const response = await fetch(`${getUrl().replace(/\/$/, '')}/api/media${path}`, {
     method,
     signal,
@@ -9,9 +10,9 @@ export async function mediaRequest(token, path, { method = 'GET', body, signal }
     redirect: 'error',
     headers: {
       Authorization: `Bearer ${token}`,
-      ...(body && { 'Content-Type': 'application/json' }),
+      ...(body && !multipart && { 'Content-Type': 'application/json' }),
     },
-    ...(body && { body: JSON.stringify(body) }),
+    ...(body && { body: multipart ? body : JSON.stringify(body) }),
   });
   if (!response.ok) throw Object.assign(new Error('Media request failed'), { status: response.status });
   return response.status === 204 ? null : response.json();
@@ -51,4 +52,8 @@ export async function collectionPages(token, path, field, { signal, query } = {}
     items.push(...page[field]);
   } while (page.next_offset != null);
   return { ...first, [field]: items };
+}
+
+export function visiblePersonPath(assetId, frameMs, speakerId) {
+  return `${assetPath(assetId)}/visible-people/${frameMs}/${encodeURIComponent(speakerId)}`;
 }
