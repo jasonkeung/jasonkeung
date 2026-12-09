@@ -39,8 +39,6 @@ services:
       EIGHTSLEEP_PASSWORD: ${EIGHTSLEEP_PASSWORD:-}
       EIGHTSLEEP_CLIENT_ID: ${EIGHTSLEEP_CLIENT_ID:-}
       EIGHTSLEEP_CLIENT_SECRET: ${EIGHTSLEEP_CLIENT_SECRET:-}
-      BELI_EMAIL: ${BELI_EMAIL:-}
-      BELI_PASSWORD: ${BELI_PASSWORD:-}
     volumes:
       - personal_mcp_data:/data
     healthcheck:

@@ -24,7 +24,6 @@ COPY app.py ./
 COPY monarch/ monarch/
 COPY oura/ oura/
 COPY eightsleep/ eightsleep/
-COPY beli/ beli/
 
 USER 10001:10001
 EXPOSE 8765

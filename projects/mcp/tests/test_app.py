@@ -7,7 +7,6 @@ from mcp.client.session import ClientSession
 from mcp.client.streamable_http import streamable_http_client
 
 from app import bootstrap_monarch_session, mcp
-from test_beli import EXPECTED as BELI_TOOLS
 from test_eightsleep import EXPECTED as EIGHTSLEEP_TOOLS
 from test_oura import EXPECTED as OURA_TOOLS
 
@@ -58,7 +57,7 @@ async def test_streamable_http_lists_all_tools_at_root(client):
             await session.initialize()
             tools = await session.list_tools()
 
-    assert {tool.name for tool in tools.tools} == MONARCH_TOOLS.union(BELI_TOOLS, EIGHTSLEEP_TOOLS, OURA_TOOLS)
+    assert {tool.name for tool in tools.tools} == MONARCH_TOOLS.union(EIGHTSLEEP_TOOLS, OURA_TOOLS)
 
 
 @pytest.mark.anyio
