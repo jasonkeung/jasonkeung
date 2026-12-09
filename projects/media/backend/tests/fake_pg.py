@@ -84,12 +84,13 @@ class FakePostgres:
         if sql.startswith((
             "SELECT pg_advisory_xact_lock(", "alter table public.media_speakers ",
             "create table if not exists public.media_asset_notes ",
+            "create table if not exists public.media_person_portraits ",
         )):
             return FakeCursor([])
         if sql.startswith("WITH vector_candidates AS"):
             return FakeCursor(self._search_moments(params))
         args = [_unwrap(p) for p in (params or ())]
-        sql = sql.removesuffix(" FOR NO KEY UPDATE").removesuffix(" FOR KEY SHARE")
+        sql = sql.removesuffix(" FOR NO KEY UPDATE").removesuffix(" FOR KEY SHARE").removesuffix(" FOR UPDATE")
 
         if sql == "SELECT id FROM media_assets WHERE owner_id = %s AND id = ANY(%s::uuid[])":
             owner, ids = args
@@ -110,6 +111,13 @@ class FakePostgres:
             "INSERT INTO media_collection", "UPDATE media_collections", "DELETE FROM media_collection",
         )):
             return FakeCursor(self._collections(sql, args))
+
+        if sql.startswith((
+            "SELECT vp.asset_id, vp.frame_ms, vp.speaker_id, vp.score",
+            "SELECT vp.frame_ms, vp.speaker_id", "SELECT DISTINCT s.id AS speaker_id",
+            "DELETE FROM media_visual_people vp", "INSERT INTO media_visual_people",
+        )):
+            return FakeCursor(self._visual_people(sql, args))
 
         if sql.startswith("SELECT s.id, s.name, s.is_recurring"):
             return FakeCursor(self._list_speakers(args[0]))
@@ -356,6 +364,81 @@ class FakePostgres:
             and not row.get("is_background")
         )
 
+    def _visual_people(self, sql, args):
+        rows = self.tables["media_visual_people"]
+        owner_id = args[0]
+        names = {row["id"]: row["name"] for row in self.tables["media_speakers"] if row["owner_id"] == owner_id}
+        owned = [row for row in rows if row["owner_id"] == owner_id]
+        if sql.startswith("SELECT vp.asset_id, vp.frame_ms"):
+            _, limit, offset = args
+            assets = {row["id"]: row for row in self.tables["media_assets"] if row["owner_id"] == owner_id}
+            suggestions = []
+            for row in owned:
+                if row["state"] != "suggested":
+                    continue
+                asset = assets[row["asset_id"]]
+                thumbnail = next((derivative["storage_key"] for derivative in self.tables["media_derivatives"]
+                                  if derivative["owner_id"] == owner_id and derivative["asset_id"] == asset["id"]
+                                  and derivative["kind"] == "thumbnail" and derivative["status"] == "ready"), None)
+                frame = next((moment["metadata"]["frame_key"] for moment in self.tables["media_moments"]
+                              if moment["owner_id"] == owner_id and moment["asset_id"] == asset["id"]
+                              and moment["source_kind"] == "visual" and moment["start_ms"] == row["frame_ms"]
+                              and moment.get("metadata", {}).get("frame_key")), None)
+                suggestions.append({
+                    **self._project(row, "asset_id, frame_ms, speaker_id, score"),
+                    "name": names[row["speaker_id"]], "filename": asset["filename"], "media_type": asset["media_type"],
+                    "frame_key": frame, "thumbnail_key": thumbnail,
+                })
+            suggestions.sort(key=lambda row: (
+                row["score"] is None, -(row["score"] or 0), row["asset_id"], row["frame_ms"], row["speaker_id"],
+            ))
+            return suggestions[offset:offset + limit]
+        if sql.startswith("SELECT vp.frame_ms"):
+            return sorted([
+                dict(self._project(row, "frame_ms, speaker_id, state, score"), name=names[row["speaker_id"]])
+                for row in owned if row["asset_id"] == args[1] and row["state"] in {"confirmed", "suggested"}
+            ], key=lambda row: (row["frame_ms"], row["name"], row["speaker_id"]))
+        if sql.startswith("SELECT DISTINCT s.id AS speaker_id"):
+            return self._presence(owner_id, args[1], "heard")
+        if sql.startswith("DELETE FROM media_visual_people vp"):
+            if not any(row["owner_id"] == owner_id and row["speaker_id"] == args[1] and row["status"] == "ready"
+                       for row in self.tables["media_person_portraits"]):
+                rows[:] = [row for row in rows if row["owner_id"] != owner_id or row["speaker_id"] != args[1]
+                           or row["state"] != "suggested"]
+            return []
+        _, asset_id, frame_ms, speaker_id, state = args
+        existing = next((row for row in owned if (row["asset_id"], row["frame_ms"], row["speaker_id"])
+                         == (asset_id, frame_ms, speaker_id)), None)
+        if existing is None:
+            existing = dict(owner_id=owner_id, asset_id=asset_id, frame_ms=frame_ms, speaker_id=speaker_id,
+                            score=None, model_version="sface_yunet_v1")
+            rows.append(existing)
+        existing.update(state=state, updated_at=self.created)
+        return [self._project(existing, sql.split("RETURNING ")[1])]
+
+    def _presence(self, owner_id, asset_id, kind, moment=None):
+        def applies(row):
+            if row["owner_id"] != owner_id or row["asset_id"] != asset_id:
+                return False
+            if kind == "visible":
+                return row["state"] == "confirmed" and (
+                    moment is None
+                    or (moment["source_kind"] == "visual" and moment["start_ms"] == row["frame_ms"])
+                    or (moment["source_kind"] != "visual"
+                        and row["frame_ms"] < moment["end_ms"] and row["frame_ms"] + 5000 > moment["start_ms"])
+                )
+            return not row.get("is_background") and (moment is None or (
+                row["start_ms"] < moment["end_ms"] and row["end_ms"] > moment["start_ms"]
+            ))
+
+        table = "media_visual_people" if kind == "visible" else "media_utterances"
+        ids = {row.get("speaker_id") for row in self.tables[table] if applies(row)}
+        return sorted(
+            [{"speaker_id": row["id"], "name": row["name"]} for row in self.tables["media_speakers"]
+             if row["owner_id"] == owner_id and row["id"] in ids],
+            key=lambda row: (row["name"], row["speaker_id"]),
+        )
+
     def _list_speakers(self, owner_id):
         counts = defaultdict(list)
         for utterance in self.tables["media_utterances"]:
@@ -365,11 +448,21 @@ class FakePostgres:
         for row in self.tables["media_speakers"]:
             if row["owner_id"] == owner_id:
                 assets = counts[row["id"]]
+                heard_assets = {
+                    u["asset_id"] for u in self.tables["media_utterances"]
+                    if u["owner_id"] == owner_id and u.get("speaker_id") == row["id"] and not u.get("is_background")
+                }
                 rows.append({
                     "aliases": [], "relationship": "", "notes": "", "preferred_languages": [],
                     "updated_at": row["created_at"],
                     **{key: value for key, value in row.items() if key not in {"voice_embedding", "owner_id"}},
-                    "asset_count": len(set(assets)), "utterance_count": len(assets),
+                    "asset_count": len(heard_assets), "utterance_count": len(assets),
+                    "visual_asset_count": len({
+                        vp["asset_id"] for vp in self.tables["media_visual_people"]
+                        if vp["owner_id"] == owner_id and vp["speaker_id"] == row["id"] and vp["state"] == "confirmed"
+                    }),
+                    "portrait_count": sum(p["owner_id"] == owner_id and p["speaker_id"] == row["id"]
+                                          for p in self.tables["media_person_portraits"]),
                 })
         return sorted(rows, key=lambda row: (row["name"], row["id"]))
 
@@ -428,6 +521,20 @@ class FakePostgres:
             and (params["asset_id"] is None or row["asset_id"] == params["asset_id"])
             and (params["source_kind"] is None or row["source_kind"] == params["source_kind"])
         ]
+        people = {
+            row["id"]: {
+                kind: self._presence(row["owner_id"], row["asset_id"], kind, row)
+                for kind in ("visible", "heard")
+            }
+            for row in rows
+        }
+        if person_id := params.get("person_id"):
+            presence = params["presence"]
+            kinds = ("visible", "heard") if presence == "either" else (presence,)
+            rows = [
+                row for row in rows
+                if any(person["speaker_id"] == person_id for kind in kinds for person in people[row["id"]][kind])
+            ]
         summaries = {
             (row["owner_id"], row["asset_id"]): row["auto_summary"] for row in self.tables["media_asset_notes"]
         }
@@ -472,6 +579,8 @@ class FakePostgres:
                     "captured_at": asset.get("captured_at"),
                     "location_label": (asset.get("metadata") or {}).get("location_label"),
                     "clip_summary": summaries.get((row["owner_id"], row["asset_id"])),
+                    "visible_people": people[row["id"]]["visible"],
+                    "heard_people": people[row["id"]]["heard"],
                     "exact_lexical": bool(lex and " ".join(terms) in searchable(row)),
                     "score": (1 / (60 + lex) if lex else 0) + (1 / (60 + vec) if vec else 0),
                 }
@@ -510,7 +619,7 @@ class FakePostgres:
                 if (existing["owner_id"], existing[date_or_asset]) == (row["owner_id"], row[date_or_asset]):
                     existing.update(user_note=row["user_note"], updated_at=self.created)
                     return [self._project(existing, returning)]
-            defaults = {"locations": [], "people_ids": []} if table_name == "media_day_notes" else {"title": ""}
+            defaults = {"locations": [], "people_ids": [], "visible_people_ids": []} if table_name == "media_day_notes" else {"title": ""}
             row.update(defaults, auto_summary="", updated_at=self.created)
             self.tables[table_name].append(row)
             return [self._project(row, returning)]
@@ -551,6 +660,8 @@ class FakePostgres:
                     return []
         if table_name == "media_jobs":
             row.setdefault("status", "queued")
+        elif table_name == "media_person_portraits":
+            row.update(status="pending", model_version=None, error=None, updated_at=self.created)
         elif table_name == "media_speakers":
             row.setdefault("updated_at", self.created)
         self.tables[table_name].append(row)
@@ -601,6 +712,8 @@ class FakePostgres:
             self.tables[table_name].remove(row)
         if table_name == "media_speakers":
             deleted = {row["id"] for row in matched}
+            for table in ("media_person_portraits", "media_visual_people"):
+                self.tables[table][:] = [row for row in self.tables[table] if row["speaker_id"] not in deleted]
             for table in ("media_utterances", "media_speaker_decisions", "media_voice_samples"):
                 for row in self.tables[table]:
                     if row.get("speaker_id") in deleted:
@@ -693,4 +806,7 @@ class FakePostgres:
         if cols_raw == "*":
             return dict(row)
         cols = [c.strip() for c in cols_raw.split(",")]
-        return {col: row.get(col) for col in cols}
+        return {
+            alias or original: row.get(original, [] if original == "visible_people_ids" else None)
+            for original, _, alias in (col.partition(" AS ") for col in cols)
+        }

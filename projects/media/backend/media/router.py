@@ -5,6 +5,8 @@ from base64 import b64decode
 from collections import defaultdict
 from datetime import date
 from hashlib import sha256
+from io import BytesIO
+from math import ceil, floor
 from typing import Annotated, Literal
 from uuid import UUID, uuid4
 
@@ -12,6 +14,7 @@ import httpx
 import psycopg
 from fastapi import APIRouter, Depends, HTTPException, Path, Query, Request, Response
 from fastapi.routing import APIRoute
+from PIL import Image, ImageOps
 from psycopg import errors as pg_errors
 from psycopg.sql import SQL, Identifier
 from psycopg.types.json import Jsonb
@@ -21,9 +24,14 @@ from pydantic import (
     ConfigDict,
     Field,
     StringConstraints,
+    ValidationError,
     field_validator,
     model_validator,
 )
+
+from starlette.concurrency import run_in_threadpool
+from starlette.datastructures import UploadFile
+from starlette.formparsers import MultiPartException, MultiPartParser
 
 from .auth import (
     TOKEN_PREFIX,
@@ -52,6 +60,7 @@ from .indexing import (
     day_asset_anchor,
     invalidate_captions,
     lock_asset_for_transcript,
+    lock_portrait_catalog,
     refresh_transcript_index,
     request_note_job,
     speaker_decision_matches,
@@ -74,6 +83,7 @@ from .storage import (
     keyframe_key,
     normalized_etag,
     original_key,
+    portrait_key,
 )
 
 from .trips import suggest_trips, summarize_members
@@ -1120,12 +1130,37 @@ def _attach_moment_proxy_urls(
     return results
 
 
-def _search_moments(db, owner_id, query, vector, source_kind, asset_id, limit):
+VISIBLE_IN_MOMENT = """
+    vp.owner_id = m.owner_id AND vp.asset_id = m.asset_id AND vp.state = 'confirmed'
+    AND (
+        (m.source_kind = 'visual' AND vp.frame_ms = m.start_ms)
+        OR (m.source_kind <> 'visual' AND vp.frame_ms < m.end_ms AND vp.frame_ms + 5000 > m.start_ms)
+    )
+"""
+HEARD_IN_MOMENT = """
+    u.owner_id = m.owner_id AND u.asset_id = m.asset_id AND NOT u.is_background
+    AND u.start_ms < m.end_ms AND u.end_ms > m.start_ms
+"""
+
+
+def _search_moments(db, owner_id, query, vector, source_kind, asset_id, limit, person_id, presence):
     filters = "m.owner_id = %(owner_id)s"
     if source_kind is not None:
         filters += " AND m.source_kind = %(source_kind)s"
     if asset_id is not None:
         filters += " AND m.asset_id = %(asset_id)s"
+
+    if person_id is not None:
+        visible = f"""EXISTS (
+            SELECT 1 FROM public.media_visual_people vp
+            WHERE {VISIBLE_IN_MOMENT} AND vp.speaker_id = %(person_id)s
+        )"""
+        heard = f"""EXISTS (
+            SELECT 1 FROM public.media_utterances u
+            WHERE {HEARD_IN_MOMENT} AND u.speaker_id = %(person_id)s
+        )"""
+        person_filter = {"visible": visible, "heard": heard, "either": f"({visible} OR {heard})"}[presence]
+        filters += f" AND {person_filter}"
 
     vector_candidates = "SELECT NULL::uuid AS id, NULL::double precision AS distance WHERE false"
     if vector is not None:
@@ -1161,6 +1196,20 @@ def _search_moments(db, owner_id, query, vector, source_kind, asset_id, limit):
             SELECT m.id, m.asset_id, m.start_ms, m.end_ms, m.source_kind, m.description, m.metadata,
                    a.filename, a.captured_at, a.metadata->>'location_label' AS location_label,
                    an.auto_summary AS clip_summary,
+                   ARRAY(
+                       SELECT DISTINCT jsonb_build_object('speaker_id', s.id, 'name', s.name)
+                       FROM public.media_visual_people vp
+                       JOIN public.media_speakers s ON s.owner_id = vp.owner_id AND s.id = vp.speaker_id
+                       WHERE {VISIBLE_IN_MOMENT}
+                       ORDER BY 1
+                   ) AS visible_people,
+                   ARRAY(
+                       SELECT DISTINCT jsonb_build_object('speaker_id', s.id, 'name', s.name)
+                       FROM public.media_utterances u
+                       JOIN public.media_speakers s ON s.owner_id = u.owner_id AND s.id = u.speaker_id
+                       WHERE {HEARD_IN_MOMENT}
+                       ORDER BY 1
+                   ) AS heard_people,
                    l.id IS NOT NULL AND m.search_text @@ phraseto_tsquery('simple'::regconfig, %(query)s)
                        AS exact_lexical,
                    (coalesce(1.0 / (60.0 + v.rn), 0.0) + coalesce(1.0 / (60.0 + l.rn), 0.0))
@@ -1180,6 +1229,8 @@ def _search_moments(db, owner_id, query, vector, source_kind, asset_id, limit):
                 "source_kind": source_kind,
                 "asset_id": str(asset_id) if asset_id else None,
                 "limit": limit,
+                "person_id": str(person_id) if person_id else None,
+                "presence": presence,
             },
         ).fetchall()
     ]
@@ -1212,6 +1263,8 @@ def search_media(
     asset_id: UUID | None = None,
     limit: Annotated[int, Query(ge=1, le=50)] = 20,
     rerank: bool = True,
+    person_id: UUID | None = None,
+    presence: Literal["visible", "heard", "either"] = "either",
 ):
     query = q.strip()
     if not query:
@@ -1232,7 +1285,9 @@ def search_media(
         except (httpx.InvalidURL, ValueError) as exc:
             LOGGER.warning("Media reranker configuration invalid (%s)", type(exc).__name__)
     stage1_limit = max(limit * 2, 60)
-    results = _search_moments(db, principal.owner_id, query, vector, source_kind, asset_id, stage1_limit)
+    results = _search_moments(
+        db, principal.owner_id, query, vector, source_kind, asset_id, stage1_limit, person_id, presence,
+    )
     if reranker and results:
         try:
             reranked = reranker.rerank(query, results[:40])
@@ -1256,7 +1311,10 @@ class NoteEdit(BaseModel):
 
 
 ASSET_NOTE_FIELDS = "asset_id, title, auto_summary, user_note, updated_at"
-DAY_NOTE_FIELDS = "day_date, locations, people_ids, auto_summary, user_note, updated_at"
+DAY_NOTE_FIELDS = (
+    "day_date, locations, people_ids, people_ids AS heard_people_ids, visible_people_ids, "
+    "auto_summary, user_note, updated_at"
+)
 
 
 def _request_note_refresh(db, owner_id, asset_id, job_type, payload=None):
@@ -1436,13 +1494,361 @@ def get_asset_captions(
     )
 
 
+PORTRAIT_MAX_BYTES = 10 * 1024**2
+PORTRAIT_MAX_PIXELS = 25_000_000
+MAX_FRAME_MS = 2**63 - 1
+PortraitFrame = Annotated[int, Field(ge=0, le=MAX_FRAME_MS)]
+
+
+class PortraitCrop(Input):
+    x: Annotated[float, Field(ge=0, le=1)]
+    y: Annotated[float, Field(ge=0, le=1)]
+    width: Annotated[float, Field(gt=0, le=1)]
+    height: Annotated[float, Field(gt=0, le=1)]
+
+    @model_validator(mode="after")
+    def check_bounds(self):
+        if self.x + self.width > 1 or self.y + self.height > 1:
+            raise ValueError("Crop must fit inside the image")
+        return self
+
+
+class PortraitFromAsset(Input):
+    asset_id: UUID
+    frame_ms: PortraitFrame | None = None
+    crop: PortraitCrop | None = None
+
+
+class VisualPersonUpdate(Input):
+    state: Literal["confirmed", "rejected"]
+
+
+PORTRAIT_FIELDS = "id, speaker_id, status, model_version, error, created_at, updated_at"
+
+
+def _portrait_jpeg(data, crop):
+    if len(data) > PORTRAIT_MAX_BYTES:
+        raise HTTPException(413, "Portrait file must be at most 10 MiB")
+    try:
+        with Image.open(BytesIO(data)) as original:
+            if original.width * original.height > PORTRAIT_MAX_PIXELS:
+                raise HTTPException(413, "Portrait must be at most 25 megapixels")
+            image = ImageOps.exif_transpose(original).convert("RGB")
+            if crop is not None:
+                width, height = image.size
+                image = image.crop((
+                    floor(crop.x * width), floor(crop.y * height),
+                    ceil((crop.x + crop.width) * width), ceil((crop.y + crop.height) * height),
+                ))
+            image.thumbnail((1024, 1024), Image.Resampling.LANCZOS)
+            image.info.clear()
+            encoded = BytesIO()
+            image.save(encoded, "JPEG", quality=90)
+            encoded.seek(0)
+            return encoded
+    except Image.DecompressionBombError:
+        raise HTTPException(413, "Portrait must be at most 25 megapixels") from None
+    except (OSError, ValueError, SyntaxError):
+        raise HTTPException(422, "Portrait must be a readable image") from None
+
+
+def _portrait_source_key(db, principal, data):
+    asset = _asset(db, principal, data.asset_id)
+    owner_id, asset_id = str(principal.owner_id), str(data.asset_id)
+    frame_ms = data.frame_ms or 0
+    if asset["media_type"] == "image" and frame_ms == 0:
+        row = db.execute(
+            """
+            SELECT storage_key FROM media_derivatives
+            WHERE owner_id = %s AND asset_id = %s AND kind = %s AND status = 'ready' LIMIT 1
+            """,
+            (owner_id, asset_id, "thumbnail"),
+        ).fetchone()
+        if row:
+            return row["storage_key"]
+    if asset["media_type"] == "video":
+        key = keyframe_key(data.asset_id, frame_ms)
+        frames = db.execute(
+            """
+            SELECT metadata FROM media_moments
+            WHERE owner_id = %s AND asset_id = %s AND source_kind = 'visual' AND start_ms = %s
+            """,
+            (owner_id, asset_id, frame_ms),
+        ).fetchall()
+        if any((row["metadata"] or {}).get("frame_key") == key for row in frames):
+            return key
+    raise HTTPException(404, "Portrait source frame is unavailable")
+
+
+def _save_portrait(speaker_id, request, principal, db, jpeg):
+    owner_id = str(principal.owner_id)
+    portrait_id = uuid4()
+    key = portrait_key(speaker_id, portrait_id)
+    store = _store(request)
+    uploaded = False
+    try:
+        with db.transaction():
+            _checked_speaker_id(db, owner_id, speaker_id)
+            uploaded = store.put_if_absent(key, jpeg, content_type="image/jpeg")
+            if not uploaded:
+                raise HTTPException(409, "Portrait already exists")
+            row = db.execute(
+                f"""
+                INSERT INTO media_person_portraits (id, owner_id, speaker_id, storage_key)
+                VALUES (%s, %s, %s, %s) RETURNING {PORTRAIT_FIELDS}
+                """,
+                (str(portrait_id), owner_id, str(speaker_id), key),
+            ).fetchone()
+    except Exception:
+        if uploaded:
+            try:
+                store.delete(key)
+            except StorageError:
+                LOGGER.warning("Could not clean up portrait upload")
+        raise
+    if principal.permits("media:presign"):
+        row["url"] = store.presign_get(key, expires_in=GET_TTL)
+    return row
+
+
+def create_portrait_from_asset(speaker_id, data, request, principal, db):
+    key = _portrait_source_key(db, principal, data)
+    store = _store(request)
+    blob = store.head(key)
+    if blob is None or blob.size_bytes == 0:
+        raise HTTPException(404, "Portrait source frame is unavailable")
+    if blob.size_bytes > PORTRAIT_MAX_BYTES:
+        raise HTTPException(413, "Portrait source exceeds 10 MiB")
+    jpeg = _portrait_jpeg(store.get_range(key, 0, blob.size_bytes - 1), data.crop)
+    return _save_portrait(speaker_id, request, principal, db, jpeg)
+
+
+@router.get("/speakers/{speaker_id}/portraits")
+def list_person_portraits(speaker_id: UUID, request: Request, principal: CatalogReader, db: CatalogDB):
+    owner_id = str(principal.owner_id)
+    _checked_speaker_id(db, owner_id, speaker_id)
+    rows = db.execute(
+        f"""
+        SELECT {PORTRAIT_FIELDS}, storage_key FROM media_person_portraits
+        WHERE owner_id = %s AND speaker_id = %s ORDER BY created_at, id
+        """,
+        (owner_id, str(speaker_id)),
+    ).fetchall()
+    for row in rows:
+        key = row.pop("storage_key")
+        if principal.permits("media:presign"):
+            row["url"] = _store(request).presign_get(key, expires_in=GET_TTL)
+    return {"portraits": rows}
+
+
+@router.post("/speakers/{speaker_id}/portraits", status_code=201)
+async def upload_person_portrait(speaker_id: UUID, request: Request, principal: AnnotationWriter, db: CatalogDB):
+    content_type = request.headers.get("content-type", "").split(";", 1)[0].strip().lower()
+    if content_type == "application/json":
+        chunks = bytearray()
+        async for chunk in request.stream():
+            chunks.extend(chunk)
+            if len(chunks) > 65536:
+                raise HTTPException(413, "Portrait request body is too large")
+        try:
+            data = PortraitFromAsset.model_validate_json(bytes(chunks))
+        except ValidationError:
+            raise HTTPException(422, "Provide an asset ID and a valid frame or normalized crop") from None
+        return await run_in_threadpool(create_portrait_from_asset, speaker_id, data, request, principal, db)
+    if content_type != "multipart/form-data":
+        raise HTTPException(415, "Send multipart/form-data or application/json")
+
+    async def limited_stream():
+        total = 0
+        async for chunk in request.stream():
+            total += len(chunk)
+            if total > PORTRAIT_MAX_BYTES + 65536:
+                raise MultiPartException("Portrait file must be at most 10 MiB")
+            yield chunk
+
+    try:
+        parser = MultiPartParser(request.headers, limited_stream(), max_files=1, max_fields=0)
+        form = await parser.parse()
+    except MultiPartException as exc:
+        status = 413 if exc.message == "Portrait file must be at most 10 MiB" else 422
+        raise HTTPException(status, exc.message) from None
+    try:
+        file = form.get("file")
+        if not isinstance(file, UploadFile):
+            raise HTTPException(422, "Provide a portrait file")
+        data = await file.read(PORTRAIT_MAX_BYTES + 1)
+    finally:
+        await form.close()
+    jpeg = await run_in_threadpool(_portrait_jpeg, data, None)
+    return await run_in_threadpool(_save_portrait, speaker_id, request, principal, db, jpeg)
+
+
+@router.delete("/speakers/{speaker_id}/portraits/{portrait_id}", status_code=204)
+def delete_person_portrait(
+    speaker_id: UUID, portrait_id: UUID, request: Request, principal: AnnotationWriter, db: CatalogDB,
+):
+    owner_id = str(principal.owner_id)
+    with db.transaction():
+        lock_portrait_catalog(db, owner_id)
+        row = db.execute(
+            """
+            DELETE FROM media_person_portraits WHERE owner_id = %s AND speaker_id = %s AND id = %s
+            RETURNING storage_key
+            """,
+            (owner_id, str(speaker_id), str(portrait_id)),
+        ).fetchone()
+        if row is None:
+            raise HTTPException(404, "Portrait not found")
+        db.execute(
+            """
+            DELETE FROM media_visual_people vp
+            WHERE vp.owner_id = %s AND vp.speaker_id = %s AND vp.state = 'suggested' AND NOT EXISTS (
+                SELECT 1 FROM media_person_portraits p
+                WHERE p.owner_id = vp.owner_id AND p.speaker_id = vp.speaker_id AND p.status = 'ready'
+            )
+            """,
+            (owner_id, str(speaker_id)),
+        )
+        rematch_rows = db.execute(
+            """
+            SELECT DISTINCT asset_id FROM media_visual_people
+            WHERE owner_id = %s AND speaker_id = %s AND state = 'suggested'
+            """,
+            (owner_id, str(speaker_id)),
+        ).fetchall()
+        for rematch in rematch_rows:
+            _request_note_refresh(db, owner_id, rematch["asset_id"], "match_visual_people")
+    _store(request).delete(row["storage_key"])
+
+
+@router.get("/people/visual-inbox")
+def get_visual_inbox(
+    request: Request, principal: CatalogReader, db: CatalogDB,
+    limit: Annotated[int, Query(ge=1, le=100)] = 50, offset: Annotated[int, Query(ge=0)] = 0,
+):
+    rows = db.execute(
+        """
+        SELECT vp.asset_id, vp.frame_ms, vp.speaker_id, vp.score, s.name, a.filename, a.media_type,
+               d.storage_key AS thumbnail_key, frame.frame_key
+        FROM media_visual_people vp
+        JOIN media_speakers s ON s.owner_id = vp.owner_id AND s.id = vp.speaker_id
+        JOIN media_assets a ON a.owner_id = vp.owner_id AND a.id = vp.asset_id
+        LEFT JOIN media_derivatives d ON d.owner_id = a.owner_id AND d.asset_id = a.id
+            AND a.media_type = 'image' AND d.kind = 'thumbnail' AND d.status = 'ready'
+        LEFT JOIN LATERAL (
+            SELECT m.metadata->>'frame_key' AS frame_key FROM media_moments m
+            WHERE m.owner_id = vp.owner_id AND m.asset_id = vp.asset_id AND m.source_kind = 'visual'
+              AND m.start_ms = vp.frame_ms AND m.metadata->>'frame_key' IS NOT NULL
+            ORDER BY m.id LIMIT 1
+        ) frame ON a.media_type = 'video'
+        WHERE vp.owner_id = %s AND vp.state = 'suggested'
+        ORDER BY vp.score DESC NULLS LAST, vp.asset_id, vp.frame_ms, vp.speaker_id
+        LIMIT %s OFFSET %s
+        """,
+        (str(principal.owner_id), limit + 1, offset),
+    ).fetchall()
+    suggestions = rows[:limit]
+    for row in suggestions:
+        key, thumbnail = row.pop("frame_key"), row.pop("thumbnail_key")
+        if row["media_type"] == "image":
+            key = thumbnail
+        elif key != keyframe_key(row["asset_id"], row["frame_ms"]):
+            key = None
+        if key and principal.permits("media:presign"):
+            row["frame_url"] = _store(request).presign_get(key, expires_in=GET_TTL)
+    return {"suggestions": suggestions, "next_offset": offset + limit if len(rows) > limit else None}
+
+
+@router.get("/assets/{asset_id}/people")
+def get_asset_people(asset_id: UUID, principal: CatalogReader, db: CatalogDB):
+    _asset(db, principal, asset_id)
+    key = (str(principal.owner_id), str(asset_id))
+    appearances = db.execute(
+        """
+        SELECT vp.frame_ms, vp.speaker_id, vp.state, vp.score, s.name
+        FROM media_visual_people vp
+        JOIN media_speakers s ON s.owner_id = vp.owner_id AND s.id = vp.speaker_id
+        WHERE vp.owner_id = %s AND vp.asset_id = %s AND vp.state IN ('confirmed', 'suggested')
+        ORDER BY vp.frame_ms, s.name, s.id
+        """,
+        key,
+    ).fetchall()
+    heard = db.execute(
+        """
+        SELECT DISTINCT s.id AS speaker_id, s.name FROM media_utterances u
+        JOIN media_speakers s ON s.owner_id = u.owner_id AND s.id = u.speaker_id
+        WHERE u.owner_id = %s AND u.asset_id = %s AND NOT u.is_background
+        ORDER BY s.name, s.id
+        """, key,
+    ).fetchall()
+    return {
+        "asset_id": asset_id,
+        "visible": [row for row in appearances if row["state"] == "confirmed"],
+        "suggestions": [row for row in appearances if row["state"] == "suggested"],
+        "heard": heard,
+    }
+
+
+def _refresh_visual_notes(db, owner_id, asset_id):
+    _request_note_refresh(db, owner_id, asset_id, "synthesize_clip")
+    _request_note_refresh(db, owner_id, asset_id, "refresh_day_note")
+
+
+@router.put("/assets/{asset_id}/visible-people/{frame_ms}/{speaker_id}")
+def set_visible_person(
+    asset_id: UUID, frame_ms: Annotated[int, Path(ge=0, le=MAX_FRAME_MS)], speaker_id: UUID,
+    data: VisualPersonUpdate, principal: AnnotationWriter, db: CatalogDB,
+):
+    owner_id = str(principal.owner_id)
+    with db.transaction():
+        _checked_speaker_id(db, owner_id, speaker_id)
+        if not lock_asset_for_transcript(db, owner_id, asset_id):
+            raise HTTPException(404, "Media asset not found")
+        row = db.execute(
+            """
+            INSERT INTO media_visual_people (owner_id, asset_id, frame_ms, speaker_id, state)
+            VALUES (%s, %s, %s, %s, %s)
+            ON CONFLICT (owner_id, asset_id, frame_ms, speaker_id) DO UPDATE SET
+                state = EXCLUDED.state, updated_at = now()
+            RETURNING asset_id, frame_ms, speaker_id, state, score, model_version
+            """,
+            (owner_id, str(asset_id), frame_ms, str(speaker_id), data.state),
+        ).fetchone()
+        _refresh_visual_notes(db, owner_id, asset_id)
+    return row
+
+
+@router.delete("/assets/{asset_id}/visible-people/{frame_ms}/{speaker_id}", status_code=204)
+def delete_visible_person(
+    asset_id: UUID, frame_ms: Annotated[int, Path(ge=0, le=MAX_FRAME_MS)], speaker_id: UUID,
+    principal: AnnotationWriter, db: CatalogDB,
+):
+    owner_id = str(principal.owner_id)
+    with db.transaction():
+        _checked_speaker_id(db, owner_id, speaker_id)
+        if not lock_asset_for_transcript(db, owner_id, asset_id):
+            raise HTTPException(404, "Media asset not found")
+        db.execute(
+            """
+            DELETE FROM media_visual_people WHERE owner_id = %s AND asset_id = %s AND frame_ms = %s AND speaker_id = %s
+            """,
+            (owner_id, str(asset_id), frame_ms, str(speaker_id)),
+        )
+        _refresh_visual_notes(db, owner_id, asset_id)
+
+
 @router.get("/speakers")
 def list_speakers(principal: CatalogReader, db: CatalogDB):
     rows = db.execute(
         """
         SELECT s.id, s.name, s.is_recurring, s.aliases, s.relationship, s.notes,
                s.preferred_languages, s.created_at, s.updated_at,
-               count(DISTINCT u.asset_id) AS asset_count, count(u.id) AS utterance_count
+               count(DISTINCT u.asset_id) FILTER (WHERE NOT u.is_background) AS asset_count,
+               count(u.id) AS utterance_count,
+               (SELECT count(DISTINCT vp.asset_id) FROM media_visual_people vp
+                WHERE vp.owner_id = s.owner_id AND vp.speaker_id = s.id AND vp.state = 'confirmed') AS visual_asset_count,
+               (SELECT count(*) FROM media_person_portraits p
+                WHERE p.owner_id = s.owner_id AND p.speaker_id = s.id) AS portrait_count
         FROM media_speakers s
         LEFT JOIN media_utterances u ON u.owner_id = s.owner_id AND u.speaker_id = s.id
         WHERE s.owner_id = %s
@@ -1482,6 +1888,16 @@ def _speaker_asset_ids(db, owner_id, speaker_id):
     ]
 
 
+def _speaker_visual_asset_ids(db, owner_id, speaker_id):
+    return [
+        str(row["asset_id"])
+        for row in db.execute(
+            "SELECT DISTINCT asset_id FROM media_visual_people WHERE owner_id = %s AND speaker_id = %s",
+            (str(owner_id), str(speaker_id)),
+        ).fetchall()
+    ]
+
+
 @router.patch("/speakers/{speaker_id}")
 def update_speaker(
     speaker_id: UUID, data: SpeakerUpdate, principal: AnnotationWriter, db: CatalogDB
@@ -1505,22 +1921,45 @@ def update_speaker(
             invalidate_captions(db, principal.owner_id, asset_ids)
             for asset_id in asset_ids:
                 refresh_transcript_index(db, principal.owner_id, asset_id)
+            for asset_id in _speaker_visual_asset_ids(db, principal.owner_id, speaker_id):
+                _refresh_visual_notes(db, principal.owner_id, asset_id)
     return dict(row)
 
 
 @router.delete("/speakers/{speaker_id}", status_code=204)
-def delete_speaker(speaker_id: UUID, principal: AnnotationWriter, db: CatalogDB):
+def delete_speaker(speaker_id: UUID, request: Request, principal: AnnotationWriter, db: CatalogDB):
+    portrait_keys: list[str] = []
     with db.transaction():
-        asset_ids = _speaker_asset_ids(db, principal.owner_id, speaker_id)
-        row = db.execute(
-            "DELETE FROM media_speakers WHERE owner_id = %s AND id = %s RETURNING id",
+        lock_portrait_catalog(db, principal.owner_id)
+        speaker = db.execute(
+            "SELECT id FROM media_speakers WHERE owner_id = %s AND id = %s FOR UPDATE",
             (str(principal.owner_id), str(speaker_id)),
         ).fetchone()
-        if row is None:
+        if speaker is None:
             raise HTTPException(404, "Speaker not found")
+        asset_ids = _speaker_asset_ids(db, principal.owner_id, speaker_id)
+        visual_ids = _speaker_visual_asset_ids(db, principal.owner_id, speaker_id)
+        portrait_keys = [
+            row["storage_key"]
+            for row in db.execute(
+                "SELECT storage_key FROM media_person_portraits WHERE owner_id = %s AND speaker_id = %s",
+                (str(principal.owner_id), str(speaker_id)),
+            ).fetchall()
+            if row.get("storage_key")
+        ]
+        db.execute(
+            "DELETE FROM media_speakers WHERE owner_id = %s AND id = %s",
+            (str(principal.owner_id), str(speaker_id)),
+        )
         invalidate_captions(db, principal.owner_id, asset_ids)
         for asset_id in asset_ids:
             refresh_transcript_index(db, principal.owner_id, asset_id)
+        for asset_id in sorted(set(asset_ids) | set(visual_ids)):
+            _refresh_visual_notes(db, principal.owner_id, asset_id)
+    if portrait_keys:
+        store = _store(request)
+        for key in portrait_keys:
+            store.delete(key)
 
 
 def _preview_lines(utterances):

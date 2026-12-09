@@ -14,6 +14,7 @@ from .proxy import JPEG, MP4, M4A, photo_preview, video_derivatives
 from .source import download
 from .transcribe import index_transcript, transcribe
 from .understand import refresh_day_note, synthesize_clip
+from .visual_people import match_visual_people, visual_people_enabled
 from .voiceprints import extract_voiceprints, match_voiceprints
 
 Handler = Callable[[MediaQueue, BlobStore, Job, dict, Path], None]
@@ -56,6 +57,10 @@ def generate_proxy(
                 store.put_if_absent(keys[kind], body, content_type=types[kind])
     ready = {kind: key for kind, key in keys.items() if store.head(key) is not None}
     queue.upsert_derivatives(job, ready)
+    if asset["media_type"] == "image" and "thumbnail" in ready:
+        if visual_people_enabled():
+            queue.enqueue_asset_job(job, "match_visual_people", requeue=True)
+        queue.request_clip_understanding(job)
     if "audio" in ready and os.getenv("MEDIA_ENABLE_TRANSCRIBE", "1") != "0":
         queue.enqueue_asset_job(job, "transcribe")
     if "proxy" in ready and os.getenv("MEDIA_ENABLE_KEYFRAMES", "1") != "0":
@@ -67,6 +72,7 @@ HANDLERS: dict[str, Handler] = {
     "generate_proxy": generate_proxy,
     "transcribe": transcribe,
     "extract_voiceprints": extract_voiceprints,
+    "match_visual_people": match_visual_people,
     "match_voiceprints": match_voiceprints,
     "generate_captions": generate_captions,
     "index_transcript": index_transcript,

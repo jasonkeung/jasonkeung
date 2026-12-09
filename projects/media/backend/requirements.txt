@@ -7,3 +7,5 @@ psycopg-pool==3.2.6
 PyJWT[crypto]==2.10.1
 python-dotenv==1.0.1
 uvicorn==0.34.0
+Pillow==12.3.0
+python-multipart==0.0.20

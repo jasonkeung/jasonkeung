@@ -89,7 +89,7 @@ class FakeQueue:
     def request_clip_understanding(self, job):
         self.enqueue_asset_job(job, "synthesize_clip")
 
-    def enqueue_asset_job(self, _job, job_type, payload=None):
+    def enqueue_asset_job(self, _job, job_type, payload=None, *, requeue=False):
         self.enqueued.append((job_type, payload))
 
     def finish(self, job, error):

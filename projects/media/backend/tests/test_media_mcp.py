@@ -39,6 +39,8 @@ ALL_TOOLS = {
     "update_clip_note", "update_speaker_cluster", "create_person", "update_person",
     "delete_person", "resolve_people_inbox", "undo_people_inbox", "create_collection",
     "update_collection", "delete_collection", "add_collection_item", "remove_collection_item",
+    "list_person_portraits", "get_visual_inbox", "get_asset_people", "create_portrait_from_asset",
+    "delete_person_portrait", "set_visible_person", "delete_visible_person",
     "save_trip_suggestion", "get_asset_url", "begin_edit_upload", "complete_edit_upload",
 }
 

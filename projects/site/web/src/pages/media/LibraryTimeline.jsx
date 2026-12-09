@@ -224,15 +224,19 @@ export default function LibraryTimeline({ token, devices }) {
     setRequest((previous) => ({ filter: nextFilter, offset: 0, revision: previous.revision + 1, attempt: 0 }));
   }
 
-  async function runSearch(query, source = search.source) {
+  async function runSearch(query, source = search.source, people = search.people) {
     searchRequest.current?.abort();
     const controller = new AbortController();
     searchRequest.current = controller;
-    const pending = { ...emptySearch, active: true, query, source, loading: true };
+    const pending = { ...emptySearch, active: true, query, source, people, loading: true };
     setSearch(pending);
     closeMoment();
     const params = new URLSearchParams({ q: query, limit: 20 });
     if (source !== 'all') params.set('source_kind', source);
+    if (people?.person && people.person !== 'anyone') {
+      params.set('person_id', people.person);
+      params.set('presence', people.presence);
+    }
     try {
       const { results, mode } = await mediaRequest(token, `/search?${params}`, { signal: controller.signal });
       if (!controller.signal.aborted) setSearch({ ...pending, results, mode, loading: false });
@@ -301,7 +305,7 @@ export default function LibraryTimeline({ token, devices }) {
           <h1 className="font-(family-name:--font-display) text-5xl leading-none font-semibold tracking-tight uppercase sm:text-6xl">Library</h1>
           <p className="mt-2 text-muted-foreground">Your photos and videos, together.</p>
         </div>
-        <SearchBar onSearch={runSearch} onClear={clearSearch} searching={search.loading} active={search.active} />
+        <SearchBar token={token} onSearch={runSearch} onClear={clearSearch} searching={search.loading} active={search.active} />
       </div>
       {!search.active && (
         <div className="mt-6 flex flex-wrap items-center justify-between gap-2 border-b border-border pb-4">

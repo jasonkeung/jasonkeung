@@ -29,6 +29,8 @@ from .router import (
     EditUploadComplete,
     InboxResolution,
     Input,
+    PortraitFrame,
+    PortraitFromAsset,
     NoteEdit,
     PrivateRoute,
     SpeakerClusterUpdate,
@@ -36,25 +38,32 @@ from .router import (
     SpeakerUpdate,
     TripSave,
     UtteranceUpdate,
+    VisualPersonUpdate,
     add_collection_item,
     begin_edit_upload,
     complete_edit_upload,
     create_collection,
     create_edit,
+    create_portrait_from_asset,
     create_speaker,
     delete_collection,
+    delete_person_portrait,
     delete_speaker,
+    delete_visible_person,
     get_asset_captions,
     get_asset_note,
+    get_asset_people,
     get_asset_transcript,
     get_asset_url,
     get_collection,
     get_edit,
     get_edit_captions,
+    get_visual_inbox,
     list_assets,
     list_collections,
     list_day_notes,
     list_edits,
+    list_person_portraits,
     list_speaker_clusters,
     list_speakers,
     list_trip_suggestions,
@@ -65,6 +74,7 @@ from .router import (
     resolve_people_inbox,
     save_trip,
     search_media,
+    set_visible_person,
     undo_people_inbox,
     update_collection,
     update_speaker,
@@ -114,6 +124,8 @@ TOOLS: list[dict[str, Any]] = [
                     "description": "Restrict to one moment source kind.",
                 },
                 "asset_id": _uuid("Restrict results to a single asset."),
+                "person_id": _uuid("Restrict results to appearances or speech by a person."),
+                "presence": {"type": "string", "enum": ["visible", "heard", "either"], "default": "either"},
                 "limit": _number("Maximum results (1-50)."),
                 "rerank": {"type": "boolean", "default": True, "description": "Use AI reranking when configured."},
             },
@@ -367,7 +379,26 @@ class _AssetUrlArgs(_AssetArgs):
     download: bool = False
 
 
+class _PortraitArgs(_SpeakerArgs):
+    portrait_id: UUID
+
+
+class _PortraitFromAssetArgs(PortraitFromAsset, _SpeakerArgs):
+    pass
+
+
+class _VisiblePersonKeyArgs(_AssetArgs, _SpeakerArgs):
+    frame_ms: PortraitFrame
+
+
+class _VisiblePersonArgs(VisualPersonUpdate, _VisiblePersonKeyArgs):
+    pass
+
+
 CATALOG_TOOLS = {
+    "list_person_portraits": (_SpeakerArgs, "List a person's reference portraits."),
+    "get_visual_inbox": (_PageArgs, "List suggested appearances for review."),
+    "get_asset_people": (_AssetArgs, "List visible appearances, suggestions, and heard speakers for a clip."),
     "list_day_notes": (Input, "List day notes."),
     "get_clip_note": (_AssetArgs, "Read a clip note."),
     "list_speaker_clusters": (_AssetArgs, "List speaker clusters for a clip."),
@@ -377,6 +408,10 @@ CATALOG_TOOLS = {
     "list_trip_suggestions": (Input, "List suggested trips."),
 }
 ANNOTATION_TOOLS = {
+    "create_portrait_from_asset": (_PortraitFromAssetArgs, "Create a reference portrait from a private media frame."),
+    "delete_person_portrait": (_PortraitArgs, "Delete a reference portrait."),
+    "set_visible_person": (_VisiblePersonArgs, "Confirm or reject a person's appearance in a frame."),
+    "delete_visible_person": (_VisiblePersonKeyArgs, "Remove a person's appearance decision from a frame."),
     "update_day_note": (_DayNoteArgs, "Update a day note."),
     "update_clip_note": (_ClipNoteArgs, "Update a clip note."),
     "update_speaker_cluster": (_ClusterArgs, "Assign or clear a speaker for a clip cluster."),
@@ -490,6 +525,9 @@ def _dispatch_tool(
         rerank = arguments.get("rerank", True)
         if not isinstance(rerank, bool):
             raise HTTPException(422, "rerank must be a boolean")
+        presence = arguments.get("presence", "either")
+        if presence not in ("visible", "heard", "either"):
+            raise HTTPException(422, "presence must be visible, heard, or either")
         return search_media(
             request,
             principal,
@@ -499,6 +537,8 @@ def _dispatch_tool(
             asset_id=_as_uuid(arguments.get("asset_id")),
             limit=limit,
             rerank=rerank,
+            person_id=_as_uuid(arguments.get("person_id")),
+            presence=presence,
         )
     if name == "list_assets":
         page = _PageArgs.model_validate({k: arguments[k] for k in ("limit", "offset") if k in arguments})
@@ -580,6 +620,25 @@ def _dispatch_parity_tool(request, principal, db, name, arguments):
     model, _ = PARITY_TOOLS[name]
     values = model.model_validate(arguments).model_dump(exclude_unset=True)
     match name:
+        case "list_person_portraits":
+            return list_person_portraits(values["speaker_id"], request, principal, db)
+        case "get_visual_inbox":
+            return get_visual_inbox(request, principal, db, **values)
+        case "get_asset_people":
+            return get_asset_people(values["asset_id"], principal, db)
+        case "create_portrait_from_asset":
+            return create_portrait_from_asset(values.pop("speaker_id"), PortraitFromAsset(**values), request, principal, db)
+        case "delete_person_portrait":
+            delete_person_portrait(values["speaker_id"], values["portrait_id"], request, principal, db)
+            return {"deleted": True}
+        case "set_visible_person":
+            return set_visible_person(
+                values["asset_id"], values["frame_ms"], values["speaker_id"],
+                VisualPersonUpdate(state=values["state"]), principal, db,
+            )
+        case "delete_visible_person":
+            delete_visible_person(values["asset_id"], values["frame_ms"], values["speaker_id"], principal, db)
+            return {"deleted": True}
         case "list_day_notes":
             return list_day_notes(principal, db)
         case "get_clip_note":
@@ -605,7 +664,7 @@ def _dispatch_parity_tool(request, principal, db, name, arguments):
         case "update_person":
             return update_speaker(values.pop("speaker_id"), SpeakerUpdate(**values), principal, db)
         case "delete_person":
-            delete_speaker(values["speaker_id"], principal, db)
+            delete_speaker(values["speaker_id"], request, principal, db)
             return {"deleted": True}
         case "resolve_people_inbox":
             return resolve_people_inbox(InboxResolution(**values), principal, db)

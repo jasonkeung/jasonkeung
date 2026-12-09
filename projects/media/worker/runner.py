@@ -22,6 +22,7 @@ from backend.media.storage import BlobStore, StorageError
 from .backfill_audio import run_startup_backfill
 from .jobs.handlers import HANDLERS, process
 from .jobs.source import MediaError
+from .jobs.visual_people import process_pending_portraits
 from .queue import Job, MediaQueue
 
 LOGGER = logging.getLogger("media-worker")
@@ -71,9 +72,16 @@ def poll(
     job_types = list(HANDLERS)
     tasks = set()
     next_recovery = 0.0
+    next_portrait_check = 0.0
     with ThreadPoolExecutor(max_workers=concurrency) as executor:
         while not shutdown.is_set():
             tasks = {task for task in tasks if not task.done()}
+            if monotonic() >= next_portrait_check:
+                next_portrait_check = monotonic() + 10
+                try:
+                    process_pending_portraits(queue, store)
+                except Exception as exc:
+                    log("portrait_processing_failed", level=logging.ERROR, error=type(exc).__name__)
             if len(tasks) >= concurrency:
                 wait(tasks, timeout=POLL_SECONDS, return_when=FIRST_COMPLETED)
                 continue
@@ -167,6 +175,7 @@ def main() -> int:
                 or os.getenv("MEDIA_PRETRANSLATE_CAPTIONS_ON_START") == "1"
                 or os.getenv("MEDIA_SYNTHESIZE_NOTES_ON_START") == "1"
                 or os.getenv("MEDIA_EXTRACT_VOICEPRINTS_ON_START") == "1"
+                or os.getenv("MEDIA_MATCH_VISUAL_PEOPLE_ON_START") == "1"
                 or os.getenv("MEDIA_GEOCODE_ON_START") == "1"
             )
         ):

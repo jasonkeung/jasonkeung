@@ -11,6 +11,8 @@ import { Input } from '@jasonkeung/design-system/input';
 import { Textarea } from '@jasonkeung/design-system/textarea';
 import { mediaRequest } from './api';
 import PeopleInbox from './PeopleInbox';
+import PersonPortraits from './PersonPortraits';
+import VisualPeopleInbox from './VisualPeopleInbox';
 
 function PersonForm({ person, onSave, onCancel }) {
   const [name, setName] = useState(person?.name ?? '');
@@ -86,7 +88,7 @@ function DeletePerson({ person, onDelete }) {
       </AlertDialogTrigger>
       <AlertDialogContent>
         <AlertDialogTitle>Delete {person.name}?</AlertDialogTitle>
-        <AlertDialogDescription>Their profile will be removed and their transcript lines will become unassigned.</AlertDialogDescription>
+        <AlertDialogDescription>Their profile, reference portraits, and visible appearances will be removed. Their transcript lines will become unassigned.</AlertDialogDescription>
         {error && <p role="alert" className="text-sm text-destructive">{error}</p>}
         <AlertDialogFooter>
           <AlertDialogCancel>Cancel</AlertDialogCancel>
@@ -180,7 +182,7 @@ export default function PeopleView({ token }) {
         <h1 className="flex items-center gap-3 font-(family-name:--font-display) text-5xl font-semibold tracking-tight uppercase">
           <Users aria-hidden="true" className="size-7 text-(--accent-primary-hover)" /> People
         </h1>
-        <p className="mt-2 text-muted-foreground">Names, nicknames, and notes the library uses to recognize speakers.</p>
+        <p className="mt-2 text-muted-foreground">Names, nicknames, and notes the library uses to recognize faces and voices.</p>
       </header>
       {error && (
         <div className="flex items-center gap-3">
@@ -195,6 +197,7 @@ export default function PeopleView({ token }) {
           onUndo={() => updateInbox(`/people/inbox/undo/${notice.operationId}`, undefined,
             () => ({ text: 'Assignment undone.' }))} />
       )}
+      <VisualPeopleInbox token={token} revision={retry} onReview={() => setRetry((current) => current + 1)} />
       {people && (
         <>
           <Card className="gap-4 p-5 sm:p-6">
@@ -204,14 +207,15 @@ export default function PeopleView({ token }) {
           {people.length === 0 && <p className="mt-5 text-muted-foreground">No people added yet.</p>}
           <ul className="mt-5 space-y-3">
             {[...people].sort((a, b) => a.name.localeCompare(b.name)).map((person) => {
-              const count = person.asset_count ?? 0;
+              const heard = person.asset_count ?? 0;
+              const seen = person.visual_asset_count ?? 0;
               return (
                 <li key={person.id}>
                   <Card className="gap-3 p-5">
                     <div className="flex flex-wrap items-start justify-between gap-2">
                       <div className="min-w-0">
                         <h2 className="text-xl font-semibold wrap-anywhere">{person.name}</h2>
-                        <p className="mt-1 font-mono text-xs text-muted-foreground">{count} {count === 1 ? 'clip' : 'clips'}</p>
+                        <p className="mt-1 font-mono text-xs text-muted-foreground">Heard in {heard} {heard === 1 ? 'clip' : 'clips'} · Seen in {seen} {seen === 1 ? 'clip' : 'clips'}</p>
                       </div>
                       {editing !== person.id && (
                         <div className="flex gap-1">
@@ -233,6 +237,7 @@ export default function PeopleView({ token }) {
                         {person.notes && <p className="text-sm wrap-anywhere whitespace-pre-wrap">{person.notes}</p>}
                       </>
                     )}
+                    <PersonPortraits token={token} person={person} onChange={() => setRetry((current) => current + 1)} />
                   </Card>
                 </li>
               );

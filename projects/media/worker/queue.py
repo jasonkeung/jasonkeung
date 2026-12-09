@@ -1,3 +1,5 @@
+import hashlib
+import json
 import os
 from contextlib import contextmanager
 from dataclasses import dataclass, field
@@ -13,12 +15,14 @@ from psycopg_pool import ConnectionPool
 from worker.jobs.geocode import reverse_geocode
 
 from backend.media.captions import cached_track_stale
+from backend.media.faceprints import FACE_MODEL_VERSION
 from backend.media.indexing import (
     RESET_JOB,
     day_asset_anchor,
     enqueue_asset_job,
     invalidate_captions,
     lock_asset_for_transcript,
+    lock_portrait_catalog,
     refresh_transcript_index,
     request_note_job,
     speaker_decision_matches,
@@ -50,7 +54,8 @@ NOTE_TIME = "coalesce(a.captured_at, a.created_at)"
 CLIP_NOTE_FIELDS = f"""
     a.id, a.filename, {NOTE_TIME} AS captured_at, a.metadata->>'location_label' AS location_label,
     n.title, n.auto_summary, n.user_note, speech.transcript,
-    coalesce(speech.people_ids, '{{}}') AS people_ids, coalesce(speech.speakers, '{{}}') AS speakers
+    coalesce(speech.people_ids, '{{}}') AS people_ids, coalesce(speech.speakers, '{{}}') AS speakers,
+    coalesce(vision.visible_people, '[]'::jsonb) AS visible_people
 """
 CLIP_NOTE_JOINS = """
     LEFT JOIN media_asset_notes n ON n.owner_id = a.owner_id AND n.asset_id = a.id
@@ -68,6 +73,15 @@ CLIP_NOTE_JOINS = """
         JOIN media_speakers s ON s.owner_id = u.owner_id AND s.id = u.speaker_id
         WHERE u.owner_id = a.owner_id AND u.asset_id = a.id AND NOT u.is_background
     ) speech ON true
+    LEFT JOIN LATERAL (
+        SELECT jsonb_agg(
+            jsonb_build_object('speaker_id', s.id, 'name', s.name, 'frame_ms', vp.frame_ms)
+            ORDER BY vp.frame_ms, s.name, s.id
+        ) AS visible_people
+        FROM media_visual_people vp
+        JOIN media_speakers s ON s.owner_id = vp.owner_id AND s.id = vp.speaker_id
+        WHERE vp.owner_id = a.owner_id AND vp.asset_id = a.id AND vp.state = 'confirmed'
+    ) vision ON true
 """
 
 
@@ -397,7 +411,7 @@ class MediaQueue:
         requeue_failed: bool = True,
     ) -> None:
         with self._conn() as conn:
-            if job_type == "extract_voiceprints" and requeue:
+            if job_type in {"extract_voiceprints", "match_visual_people"} and requeue:
                 with conn.transaction():
                     request_note_job(conn, job.owner_id, job.asset_id, job_type, payload)
                 return
@@ -410,6 +424,147 @@ class MediaQueue:
                 requeue=requeue,
                 requeue_failed=requeue_failed,
             )
+
+    @contextmanager
+    def pending_portrait(self, skip_ids=()):
+        with self._conn() as conn, conn.transaction():
+            acquired = conn.execute("SELECT pg_try_advisory_xact_lock(73241894) AS acquired").fetchone()
+            if not acquired["acquired"]:
+                portrait = None
+            elif skip_ids:
+                portrait = conn.execute(
+                    """
+                    SELECT id, owner_id, speaker_id, storage_key FROM media_person_portraits
+                    WHERE status = 'pending' AND NOT (id = ANY(%s::uuid[]))
+                    ORDER BY updated_at, id LIMIT 1
+                    """,
+                    ([str(pid) for pid in skip_ids],),
+                ).fetchone()
+            else:
+                portrait = conn.execute(
+                    """
+                    SELECT id, owner_id, speaker_id, storage_key FROM media_person_portraits
+                    WHERE status = 'pending' ORDER BY updated_at, id LIMIT 1
+                    """
+                ).fetchone()
+            yield conn, portrait
+
+    def defer_portrait(self, conn, portrait) -> None:
+        conn.execute(
+            """
+            UPDATE media_person_portraits SET updated_at = clock_timestamp()
+            WHERE owner_id = %s AND id = %s AND status = 'pending'
+            """,
+            (portrait["owner_id"], portrait["id"]),
+        )
+
+    def finish_portrait(self, conn, portrait, embedding, error) -> bool:
+        owner_id = portrait["owner_id"]
+        lock_portrait_catalog(conn, owner_id)
+        row = conn.execute(
+            """
+            UPDATE media_person_portraits
+            SET status = %s, embedding = %s::vector, model_version = %s, error = %s, updated_at = now()
+            WHERE owner_id = %s AND id = %s AND status = 'pending' RETURNING id
+            """,
+            ("ready" if embedding is not None else "unusable", _vector_literal(embedding),
+             FACE_MODEL_VERSION if embedding is not None else None, error, owner_id, portrait["id"]),
+        ).fetchone()
+        if row and embedding is not None:
+            self._enqueue_visual_assets(conn, owner_id)
+        return row is not None
+
+    @staticmethod
+    def _enqueue_visual_assets(conn, owner_id):
+        rows = conn.execute(
+            """
+            SELECT a.id FROM media_assets a
+            WHERE a.owner_id = %s AND EXISTS (
+                SELECT 1 FROM media_person_portraits p
+                WHERE p.owner_id = a.owner_id AND p.status = 'ready' AND p.model_version = %s
+            ) AND (
+                (a.media_type = 'image' AND EXISTS (
+                    SELECT 1 FROM media_derivatives d
+                    WHERE d.owner_id = a.owner_id AND d.asset_id = a.id
+                      AND d.kind = 'thumbnail' AND d.status = 'ready'
+                )) OR (a.media_type = 'video' AND EXISTS (
+                    SELECT 1 FROM media_moments m
+                    WHERE m.owner_id = a.owner_id AND m.asset_id = a.id
+                      AND m.source_kind = 'visual' AND m.metadata->>'frame_key' IS NOT NULL
+                ))
+            ) ORDER BY a.id
+            """,
+            (owner_id, FACE_MODEL_VERSION),
+        ).fetchall()
+        for row in rows:
+            request_note_job(conn, owner_id, row["id"], "match_visual_people")
+        return len(rows)
+
+    def enqueue_visual_assets(self, owner_id):
+        with self._conn() as conn, conn.transaction():
+            return self._enqueue_visual_assets(conn, owner_id)
+
+    @staticmethod
+    def _visual_portraits(conn, owner_id):
+        rows = conn.execute(
+            """
+            SELECT id, speaker_id, embedding::text AS embedding
+            FROM media_person_portraits WHERE owner_id = %s AND status = 'ready'
+              AND model_version = %s AND embedding IS NOT NULL
+            ORDER BY id
+            """,
+            (owner_id, FACE_MODEL_VERSION),
+        ).fetchall()
+        revision = hashlib.sha256(json.dumps(rows, default=str).encode()).hexdigest()
+        return revision, [{**row, "embedding": json.loads(row["embedding"])} for row in rows]
+
+    def visual_portraits(self, owner_id):
+        with self._conn() as conn:
+            return self._visual_portraits(conn, owner_id)
+
+    def visual_frames(self, job, media_type):
+        if media_type == "image":
+            thumbnail = self.derivative(job.owner_id, job.asset_id, "thumbnail")
+            return [{"frame_ms": 0, "frame_key": thumbnail["storage_key"]}] if thumbnail and thumbnail["status"] == "ready" else []
+        if media_type != "video":
+            return []
+        with self._conn() as conn:
+            return conn.execute(
+                """
+                SELECT start_ms AS frame_ms, metadata->>'frame_key' AS frame_key
+                FROM media_moments WHERE owner_id = %s AND asset_id = %s
+                  AND source_kind = 'visual' AND metadata->>'frame_key' IS NOT NULL
+                ORDER BY start_ms, id
+                """,
+                (job.owner_id, job.asset_id),
+            ).fetchall()
+
+    def save_visual_people_suggestions(self, job, portrait_revision, suggestions):
+        with self._conn() as conn, conn.transaction():
+            lock_portrait_catalog(conn, job.owner_id)
+            revision, _ = self._visual_portraits(conn, job.owner_id)
+            if revision != portrait_revision:
+                request_note_job(conn, job.owner_id, job.asset_id, "match_visual_people")
+                return
+            if not lock_asset_for_transcript(conn, job.owner_id, job.asset_id):
+                return
+            conn.execute(
+                """
+                DELETE FROM media_visual_people
+                WHERE owner_id = %s AND asset_id = %s AND state = 'suggested'
+                """,
+                (job.owner_id, job.asset_id),
+            )
+            for suggestion in suggestions:
+                conn.execute(
+                    """
+                    INSERT INTO media_visual_people (owner_id, asset_id, frame_ms, speaker_id, state, score, model_version)
+                    VALUES (%s, %s, %s, %s, 'suggested', %s, %s)
+                    ON CONFLICT (owner_id, asset_id, frame_ms, speaker_id) DO NOTHING
+                    """,
+                    (job.owner_id, job.asset_id, suggestion["frame_ms"], suggestion["speaker_id"],
+                     suggestion["score"], FACE_MODEL_VERSION),
+                )
 
     def request_clip_understanding(self, job: Job) -> None:
         if os.getenv("MEDIA_ENABLE_UNDERSTAND", "1") != "0":
@@ -454,6 +609,14 @@ class MediaQueue:
                 """,
                 key,
             ).fetchall()
+            visible_people = conn.execute(
+                """
+                SELECT vp.frame_ms, vp.speaker_id, s.name FROM media_visual_people vp
+                JOIN media_speakers s ON s.owner_id = vp.owner_id AND s.id = vp.speaker_id
+                WHERE vp.owner_id = %s AND vp.asset_id = %s AND vp.state = 'confirmed'
+                ORDER BY vp.frame_ms, s.name, s.id
+                """, key,
+            ).fetchall()
             neighbors = conn.execute(
                 f"""
                 WITH nearby AS (
@@ -474,7 +637,7 @@ class MediaQueue:
             seed = next((moment["embedding"] for moment in moments if moment["embedding"]), None)
             past = conn.execute(
                 """
-                SELECT day_date, locations, people_ids, auto_summary, user_note, source_hash
+                SELECT day_date, locations, people_ids, visible_people_ids, auto_summary, user_note, source_hash
                 FROM media_day_notes WHERE owner_id = %s AND day_date < %s::date - 3 AND embedding IS NOT NULL
                 ORDER BY embedding <=> %s::vector, day_date DESC
                 LIMIT 2
@@ -482,7 +645,7 @@ class MediaQueue:
                 (job.owner_id, day, seed),
             ).fetchall() if seed else []
             return {
-                "note": notes, "moments": moments, "neighbors": neighbors,
+                "note": notes, "moments": moments, "neighbors": neighbors, "visible_people": visible_people,
                 "current_day": next((row for row in adjacent if row["day_date"] == day), {}),
                 "adjacent_days": [row for row in adjacent if row["day_date"] != day],
                 "past_days": past, "people": self._people_directory(conn, job.owner_id),
@@ -513,7 +676,7 @@ class MediaQueue:
     def _day_notes_near(conn, owner_id, day):
         return conn.execute(
             """
-            SELECT day_date, locations, people_ids, auto_summary, user_note, source_hash
+            SELECT day_date, locations, people_ids, visible_people_ids, auto_summary, user_note, source_hash
             FROM media_day_notes WHERE owner_id = %s AND day_date BETWEEN %s::date - 3 AND %s::date + 3
             ORDER BY day_date
             """,
@@ -547,15 +710,35 @@ class MediaQueue:
                  Jsonb(note["context_json"]), note["context_hash"], note["day_note_hash"]),
             )
             for moment in moments:
+                vector = _vector_literal(moment.get("new_embedding"))
+                if moment.get("id") is None:
+                    if lock_asset_for_transcript(conn, job.owner_id, job.asset_id):
+                        conn.execute(
+                            """
+                            INSERT INTO media_moments (
+                                owner_id, asset_id, source_kind, start_ms, end_ms, description,
+                                search_document, metadata, embedding
+                            )
+                            SELECT %s, %s, 'visual', 0, 1000, %s, %s, %s, %s::vector
+                            WHERE NOT EXISTS (
+                                SELECT 1 FROM media_moments WHERE owner_id = %s AND asset_id = %s
+                                  AND source_kind = 'visual'
+                            )
+                            """,
+                            (job.owner_id, job.asset_id, moment["description"], moment["search_document"],
+                             Jsonb(moment["metadata"]), vector, job.owner_id, job.asset_id),
+                        )
+                    continue
                 conn.execute(
                     """
                     UPDATE media_moments
                     SET description = %s, search_document = %s, metadata = %s,
-                        embedding = coalesce(%s::vector, embedding)
+                        embedding = CASE WHEN search_document IS DISTINCT FROM %s
+                            THEN %s::vector ELSE coalesce(%s::vector, embedding) END
                     WHERE owner_id = %s AND asset_id = %s AND id = %s
                     """,
                     (moment["description"], moment["search_document"], Jsonb(moment["metadata"]),
-                     _vector_literal(moment.get("new_embedding")), job.owner_id, job.asset_id, moment["id"]),
+                     moment["search_document"], vector, vector, job.owner_id, job.asset_id, moment["id"]),
                 )
             anchor = day_asset_anchor(conn, job.owner_id, day)
             if anchor:
@@ -566,15 +749,16 @@ class MediaQueue:
             conn.execute(
                 """
                 INSERT INTO media_day_notes (
-                    owner_id, day_date, locations, people_ids, auto_summary, embedding, source_hash
+                    owner_id, day_date, locations, people_ids, visible_people_ids, auto_summary, embedding, source_hash
                 )
-                VALUES (%s, %s, %s, %s::uuid[], %s, %s::vector, %s)
+                VALUES (%s, %s, %s, %s::uuid[], %s::uuid[], %s, %s::vector, %s)
                 ON CONFLICT (owner_id, day_date) DO UPDATE SET
                     locations = EXCLUDED.locations, people_ids = EXCLUDED.people_ids,
+                    visible_people_ids = EXCLUDED.visible_people_ids,
                     auto_summary = EXCLUDED.auto_summary, embedding = EXCLUDED.embedding,
                     source_hash = EXCLUDED.source_hash, updated_at = now()
                 """,
-                (job.owner_id, day, note["locations"], note["people_ids"], note["auto_summary"],
+                (job.owner_id, day, note["locations"], note["people_ids"], note["visible_people_ids"], note["auto_summary"],
                  _vector_literal(note["embedding"]), note["source_hash"]),
             )
             for asset_id in clips_to_refresh:
@@ -1002,7 +1186,7 @@ class MediaQueue:
         with self._conn() as conn:
             refreshed = (
                 "job_type IN ('index_transcript', 'synthesize_clip', 'refresh_day_note', "
-                "'extract_voiceprints', 'match_voiceprints') "
+                "'extract_voiceprints', 'match_voiceprints', 'match_visual_people') "
                 "AND payload ? 'refresh_requested'"
             )
             row = conn.execute(

@@ -25,6 +25,10 @@ def derivative_key(asset_id: UUID, kind: str) -> str:
     return f"derivatives/{asset_id}/{DERIVATIVE_FILENAMES[kind]}"
 
 
+def portrait_key(speaker_id: UUID, portrait_id: UUID) -> str:
+    return f"portraits/{speaker_id}/{portrait_id}.jpg"
+
+
 def keyframe_key(asset_id: UUID, timestamp_ms: int) -> str:
     return f"derivatives/{asset_id}/keyframes/kf_{max(0, int(timestamp_ms))}.jpg"
 
@@ -72,6 +76,10 @@ class BlobStore(ABC):
     @abstractmethod
     def head(self, key: str) -> Blob | None:
         """Return object metadata, or None if the key does not exist."""
+
+    @abstractmethod
+    def delete(self, key: str) -> None:
+        """Delete the object if it exists."""
 
     @abstractmethod
     def get_range(self, key: str, start: int, end: int) -> bytes:
@@ -147,6 +155,15 @@ class R2BlobStore(BlobStore):
             result.get("ContentType"),
             result.get("Metadata", {}).get("sha256"),
         )
+
+    def delete(self, key: str) -> None:
+        try:
+            self._client.delete_object(Bucket=self._bucket, Key=key)
+        except ClientError as exc:
+            if exc.response["ResponseMetadata"]["HTTPStatusCode"] != 404:
+                raise StorageError("Could not delete object") from None
+        except BotoCoreError:
+            raise StorageError("Could not delete object") from None
 
     def get_range(self, key: str, start: int, end: int) -> bytes:
         if start < 0 or end < start:
