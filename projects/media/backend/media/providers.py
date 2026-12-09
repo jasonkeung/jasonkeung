@@ -220,6 +220,15 @@ class DecisionReranker:
         return [{**candidate, "score": score} for score, _, candidate in ranked]
 
 
+def openrouter_reasoning_options(base_url: str) -> dict[str, Any]:
+    host = httpx.URL(base_url).host or ""
+    if host == "openrouter.ai" or host.endswith(".openrouter.ai"):
+        effort = os.getenv("MEDIA_OPENROUTER_REASONING_EFFORT", "none").strip()
+        if effort:
+            return {"reasoning": {"effort": effort}}
+    return {}
+
+
 class TranslationProvider:
     """OpenAI-compatible caption translation in bounded batches."""
 
@@ -271,6 +280,7 @@ class TranslationProvider:
             json={
                 "model": self.model,
                 "response_format": {"type": "json_object"},
+                **openrouter_reasoning_options(self.base_url),
                 "messages": [
                     {"role": "system", "content": system_prompt},
                     {
