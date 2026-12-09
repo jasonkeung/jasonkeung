@@ -30,7 +30,7 @@ const coffeeWindows = coffeeCuts.slice(1).map((endFrame, index) => ({
 }))
 
 const help = `Usage:
-  node projects/tiny-world/build-episode.mjs <coffee|career> --mode <vo|stills|draft|qa|final>
+  node projects/content/build-episode.mjs <coffee|career> --mode <vo|stills|draft|qa|final>
     [--seed 42] [--trace path/to/trace.json] [--concurrency N]
     [--gl angle|swangle|vulkan|metal] [--keep-tmp]
 

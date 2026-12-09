@@ -1,6 +1,6 @@
 /**
  * Ambient type surface for the zero-dependency Episode 2 career simulation
- * that lives outside the studio package (`projects/tiny-world/career-sim.mjs`).
+ * that lives outside the studio package (`projects/content/career-sim.mjs`).
  *
  * Same convention as `simulation.d.ts`: the engine is plain ESM JavaScript and
  * a relative ambient module declaration is not resolvable by TypeScript, so we

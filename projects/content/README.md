@@ -13,15 +13,15 @@ replay tooling are plain ES modules.
 ## Run locally
 
 ```bash
-node projects/tiny-world/serve.mjs
+node projects/content/serve.mjs
 ```
 
 Then open <http://localhost:4173/>. The port defaults to `4173` and can be
 changed with a CLI argument or the `PORT` environment variable:
 
 ```bash
-node projects/tiny-world/serve.mjs 5000
-PORT=5000 node projects/tiny-world/serve.mjs
+node projects/content/serve.mjs 5000
+PORT=5000 node projects/content/serve.mjs
 ```
 
 The server is a zero-dependency static file server for `.html`, `.css`, `.mjs`,
@@ -34,16 +34,16 @@ time, and pipes the frames into ffmpeg — a 1080×1920 H.264 MP4 with no npm
 dependencies.
 
 ```bash
-node projects/tiny-world/render.mjs
+node projects/content/render.mjs
 ```
 
-That writes `projects/tiny-world/coffee-street.mp4` (1080×1920, 30 fps, H.264
+That writes `projects/content/coffee-street.mp4` (1080×1920, 30 fps, H.264
 yuv420p with `+faststart`). Requirements: `google-chrome` and `ffmpeg` must be
 installed (override with `CHROME_PATH` / `FFMPEG_PATH`).
 
 | Flag | Meaning |
 | --- | --- |
-| `--out <path>` | Output MP4. Default `projects/tiny-world/coffee-street.mp4`; relative paths resolve against the current directory. |
+| `--out <path>` | Output MP4. Default `projects/content/coffee-street.mp4`; relative paths resolve against the current directory. |
 | `--fps <n>` | Integer 1–60, default `30`. |
 | `--seed <n>` | Seed for the built-in demo strategies, default `42`. |
 | `--trace <path>` | Render a generated/exported trace instead of the built-in demo. |
@@ -54,10 +54,10 @@ installed (override with `CHROME_PATH` / `FFMPEG_PATH`).
 
 ```bash
 # Quick 2-second smoke test
-node projects/tiny-world/render.mjs --max-seconds 2 --out /tmp/smoke.mp4
+node projects/content/render.mjs --max-seconds 2 --out /tmp/smoke.mp4
 
 # A generated LLM run with music, 60 fps
-node projects/tiny-world/render.mjs --trace trace.json --audio bed.mp3 --fps 60
+node projects/content/render.mjs --trace trace.json --audio bed.mp3 --fps 60
 ```
 
 Progress is logged every 30 frames; the final line reports resolution, fps,
@@ -68,7 +68,7 @@ same video.
 ## Run tests
 
 ```bash
-node --test projects/tiny-world/simulation.test.mjs
+node --test projects/content/simulation.test.mjs
 ```
 
 The suite covers determinism, input validation, per-day accounting invariants
@@ -80,7 +80,7 @@ The generator asks three models (one per shop) for a daily decision over seven
 days, then writes the resulting world as JSON:
 
 ```bash
-OPENROUTER_API_KEY=... node projects/tiny-world/generate.mjs trace.json \
+OPENROUTER_API_KEY=... node projects/content/generate.mjs trace.json \
   <model1> <model2> <model3>
 ```
 

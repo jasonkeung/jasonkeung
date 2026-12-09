@@ -23,7 +23,7 @@ jobs:
       web: ${{ steps.select.outputs.web }}
       personal_agent: ${{ steps.select.outputs.personal_agent }}
       media: ${{ steps.select.outputs.media }}
-      tiny_world: ${{ steps.select.outputs.tiny_world }}
+      content: ${{ steps.select.outputs.content }}
       macos_swift: ${{ steps.select.outputs.macos_swift }}
       images: ${{ steps.select.outputs.images }}
       image_matrix: ${{ steps.select.outputs.image_matrix }}
@@ -204,9 +204,9 @@ jobs:
       - run: python -m unittest discover -s Tests -v
         working-directory: projects/media/macos
 
-  tiny_world:
+  content:
     needs: changes
-    if: needs.changes.outputs.tiny_world == 'true'
+    if: needs.changes.outputs.content == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
@@ -223,7 +223,7 @@ jobs:
             sudo apt-get update
             sudo apt-get install -y ffmpeg
           fi
-      - run: node --test projects/tiny-world/*.test.mjs
+      - run: node --test projects/content/*.test.mjs
 
   macos_swift:
     needs: changes
@@ -272,7 +272,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 5
     if: always()
-    needs: [changes, lint, web, personal_agent, media, tiny_world, macos_swift, images]
+    needs: [changes, lint, web, personal_agent, media, content, macos_swift, images]
     env:
       JOBS: ${{ toJSON(needs) }}
     steps:
@@ -283,7 +283,7 @@ jobs:
             echo "changes: expected success, got $changes_result" >&2
             exit 1
           fi
-          for job in lint web personal_agent media tiny_world macos_swift images; do
+          for job in lint web personal_agent media content macos_swift images; do
             flag=$(jq -r --arg job "$job" '.changes.outputs[$job]' <<< "$JOBS")
             result=$(jq -r --arg job "$job" '.[$job].result' <<< "$JOBS")
             case "$flag:$result" in

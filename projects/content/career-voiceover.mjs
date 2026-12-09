@@ -384,7 +384,7 @@ async function main() {
       [
         'edge-tts is not on PATH. Install it, then re-run:',
         '  pip install edge-tts',
-        '  PATH="$HOME/.local/bin:$PATH" node projects/tiny-world/career-voiceover.mjs',
+        '  PATH="$HOME/.local/bin:$PATH" node projects/content/career-voiceover.mjs',
         '',
         'Or preview the script with --dry-run.',
       ].join('\n'),

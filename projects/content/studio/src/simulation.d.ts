@@ -1,6 +1,6 @@
 /**
  * Ambient type surface for the zero-dependency simulation engine that lives
- * outside the studio package (`projects/tiny-world/simulation.mjs`).
+ * outside the studio package (`projects/content/simulation.mjs`).
  *
  * The engine is plain ESM JavaScript. A relative ambient module declaration is
  * not resolvable by TypeScript, so we match the `.mjs` specifier with a

@@ -3,7 +3,7 @@ import { appendFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
 
-const linuxJobs = ['lint', 'web', 'personal_agent', 'media', 'tiny_world'];
+const linuxJobs = ['lint', 'web', 'personal_agent', 'media', 'content'];
 const images = {
   image_web: { service: 'web', dockerfile: 'projects/site/web/Dockerfile', context: '.' },
   image_personal_agent: { service: 'personal-agent', dockerfile: 'projects/personal-agent/Dockerfile', context: '.' },
@@ -54,8 +54,8 @@ export function selectJobs(changedFiles, { eventName, forceAll = false } = {}) {
       selected.add('macos_swift');
     } else if (file.startsWith('projects/media/agent/') || file === 'projects/media/requirements-ci.txt') {
       add(['lint', 'media']);
-    } else if (file.startsWith('projects/tiny-world/')) {
-      add(['lint', 'tiny_world']);
+    } else if (file.startsWith('projects/content/')) {
+      add(['lint', 'content']);
     } else {
       add(allLinux);
     }

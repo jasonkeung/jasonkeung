@@ -5,9 +5,9 @@
 // frame by frame over the DevTools protocol, and pipes 1080×1920 PNG frames
 // straight into ffmpeg. No npm packages: Node 24 built-ins only.
 //
-//   node projects/tiny-world/render.mjs --out coffee-street.mp4
-//   node projects/tiny-world/render.mjs --seed 7 --audio music.mp3
-//   node projects/tiny-world/render.mjs --trace trace.json --max-seconds 2
+//   node projects/content/render.mjs --out coffee-street.mp4
+//   node projects/content/render.mjs --seed 7 --audio music.mp3
+//   node projects/content/render.mjs --trace trace.json --max-seconds 2
 import { createServer } from 'node:http'
 import { createReadStream } from 'node:fs'
 import { mkdir, mkdtemp, readFile, rm, stat } from 'node:fs/promises'
@@ -31,10 +31,10 @@ const OUTPUT_HEIGHT = HEIGHT * SCALE
 const USAGE = `Tiny World · Coffee Street — MP4 exporter
 
 Usage:
-  node projects/tiny-world/render.mjs [options]
+  node projects/content/render.mjs [options]
 
 Options:
-  --out <path>          Output MP4 (default: projects/tiny-world/coffee-street.mp4)
+  --out <path>          Output MP4 (default: projects/content/coffee-street.mp4)
   --fps <n>             Frames per second, integer 1–60 (default: 30)
   --seed <n>            Seed for the built-in demo strategy (default: 42)
   --trace <path>        Load a generated/exported trace JSON instead of a seed
@@ -48,10 +48,10 @@ Environment:
   FFMPEG_PATH           ffmpeg binary (default: /usr/bin/ffmpeg)
 
 Examples:
-  node projects/tiny-world/render.mjs
-  node projects/tiny-world/render.mjs --out out/street.mp4 --fps 60 --seed 7
-  node projects/tiny-world/render.mjs --trace trace.json --audio bed.mp3
-  node projects/tiny-world/render.mjs --max-seconds 2 --out smoke.mp4
+  node projects/content/render.mjs
+  node projects/content/render.mjs --out out/street.mp4 --fps 60 --seed 7
+  node projects/content/render.mjs --trace trace.json --audio bed.mp3
+  node projects/content/render.mjs --max-seconds 2 --out smoke.mp4
 `
 
 const CONTENT_TYPES = {

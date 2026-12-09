@@ -7,7 +7,7 @@
     "**/dist/**",
     "**/vendor/**",
     "**/external/**",
-    "projects/tiny-world/studio/out/**",
+    "projects/content/studio/out/**",
     "projects/media/macos/.build/**"
   ]
 }
