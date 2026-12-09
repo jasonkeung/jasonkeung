@@ -39,7 +39,7 @@ const bridge = defineProvider({
       fields: object({
         baseUrl: plain(string({
           title: "Bridge URL",
-          description: "Tailscale URL of aside-bridge, e.g. http://100.x.y.z:8787",
+          description: "Tailscale URL of aside-bridge, e.g. `http://100.x.y.z:8787`.",
         })),
         token: raw(string({
           title: "Bridge Token",
