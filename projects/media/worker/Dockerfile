@@ -11,8 +11,8 @@ RUN python -c "from hashlib import sha256; from pathlib import Path; from urllib
     path = Path('/app/models/campplus_zh_en.onnx'); path.parent.mkdir(); \
     data = urlopen('https://github.com/k2-fsa/sherpa-onnx/releases/download/speaker-recongition-models/3dspeaker_speech_campplus_sv_zh_en_16k-common_advanced.onnx', timeout=120).read(); \
     assert sha256(data).hexdigest() == '53cab20ba8f2eb2f6e2d89ecc18e88ef3222169b61b4419cbc13666744a4574b', 'CAM++ checksum mismatch'; \
-    path.write_bytes(data)"
-RUN python -c "from hashlib import sha256; from pathlib import Path; from urllib.request import urlopen; \
+    path.write_bytes(data)" \
+    && python -c "from hashlib import sha256; from pathlib import Path; from urllib.request import urlopen; \
     base = 'https://media.githubusercontent.com/media/opencv/opencv_zoo/48b10fa505aeb51fbd127fc60a5c660040e823b7/models/'; \
     yunet = urlopen(base + 'face_detection_yunet/face_detection_yunet_2023mar.onnx', timeout=120).read(); \
     sface = urlopen(base + 'face_recognition_sface/face_recognition_sface_2021dec.onnx', timeout=120).read(); \
