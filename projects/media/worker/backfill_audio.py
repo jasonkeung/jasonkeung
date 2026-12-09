@@ -193,6 +193,9 @@ def run_startup_backfill(
     if os.getenv("MEDIA_EXTRACT_VOICEPRINTS_ON_START") == "1" and os.getenv("MEDIA_ENABLE_VOICEPRINTS", "1") != "0":
         enqueued = queue.enqueue_missing_voiceprints(owner_id)
         logger("voiceprint_backfill_enqueued", owner=str(owner_id), enqueued=enqueued)
+    if os.getenv("MEDIA_GEOCODE_ON_START") == "1":
+        summary = queue.geocode_existing_assets(owner_id)
+        logger("geocode_backfill_complete", owner=str(owner_id), **summary)
     if not include_audio:
         return {}
     logger("backfill_started", owner=str(owner_id))

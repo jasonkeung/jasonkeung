@@ -74,6 +74,7 @@ from .storage import (
     original_key,
 )
 
+from .trips import suggest_trips, summarize_members
 from .voiceprint_catalog import (
     apply_voice_assignment,
     confirmed_profiles,
@@ -464,6 +465,315 @@ def _with_derivatives(
                 url = store.presign_get(derivative["storage_key"], expires_in=GET_TTL)
             asset["derivatives"][kind] = {"status": derivative["status"], "url": url}
     return rows
+
+
+CollectionKind = Literal["collection", "trip"]
+CollectionDescription = Annotated[str, Field(max_length=2000)]
+
+
+class CollectionCreate(Input):
+    name: TITLE
+    kind: CollectionKind = "collection"
+    description: CollectionDescription = ""
+    asset_ids: list[UUID] = Field(default_factory=list, max_length=500)
+
+
+class CollectionUpdate(Input):
+    name: TITLE | None = None
+    description: CollectionDescription | None = None
+
+    @model_validator(mode="after")
+    def check_fields(self):
+        if not self.model_fields_set or any(getattr(self, field) is None for field in self.model_fields_set):
+            raise ValueError("Provide a name or description")
+        return self
+
+
+class TripSave(Input):
+    key: Annotated[str, Field(min_length=1, max_length=100)]
+    revision: Annotated[str, Field(min_length=1, max_length=100)]
+    name: TITLE | None = None
+
+
+def _collection(db, owner_id, collection_id, *, lock=False):
+    row = db.execute(
+        "SELECT * FROM media_collections WHERE owner_id = %s AND id = %s"
+        + (" FOR UPDATE" if lock else ""),
+        (owner_id, collection_id),
+    ).fetchone()
+    if row is None:
+        raise HTTPException(404, "Collection not found")
+    return row
+
+
+def _collection_members(db, owner_id, collection_ids):
+    members = defaultdict(list)
+    if collection_ids:
+        for row in db.execute(
+            """
+            SELECT i.collection_id, a.id, a.captured_at, a.metadata, d.storage_key AS thumbnail_key
+            FROM media_collection_items i
+            JOIN media_assets a ON a.owner_id = i.owner_id AND a.id = i.asset_id
+            LEFT JOIN media_derivatives d ON d.owner_id = a.owner_id AND d.asset_id = a.id
+                AND d.kind = 'thumbnail' AND d.status = 'ready'
+            WHERE i.owner_id = %s AND i.collection_id = ANY(%s::uuid[])
+            ORDER BY i.collection_id, i.position, i.asset_id
+            """,
+            (owner_id, collection_ids),
+        ).fetchall():
+            members[str(row["collection_id"])].append(row)
+    return members
+
+
+def _sign_cover(request, principal, summary, members):
+    cover_id = summary["cover_asset_id"]
+    key = next((row.get("thumbnail_key") for row in members if str(row["id"]) == cover_id), None)
+    summary["cover_thumbnail_url"] = (
+        _store(request).presign_get(key, expires_in=GET_TTL)
+        if key and principal.permits("media:presign") else None
+    )
+    return summary
+
+
+def _collection_summary(request, principal, row, members):
+    summary = {field: row[field] for field in (
+        "id", "name", "kind", "description", "suggestion_key", "created_at", "updated_at"
+    )}
+    return _sign_cover(request, principal, {**summary, **summarize_members(members)}, members)
+
+
+def _summarize_collection(request, principal, db, row):
+    collection_id = str(row["id"])
+    members = _collection_members(db, str(principal.owner_id), [collection_id])
+    return _collection_summary(request, principal, row, members[collection_id])
+
+
+def _insert_collection(db, owner_id, name, kind, description, asset_ids, suggestion_key=None):
+    if asset_ids:
+        owned = db.execute(
+            "SELECT id FROM media_assets WHERE owner_id = %s AND id = ANY(%s::uuid[]) FOR KEY SHARE",
+            (owner_id, asset_ids),
+        ).fetchall()
+        if len(owned) != len(asset_ids):
+            raise HTTPException(404, "Media asset not found")
+    row = db.execute(
+        """
+        INSERT INTO media_collections (owner_id, name, kind, description, suggestion_key)
+        VALUES (%s, %s, %s, %s, %s)
+        ON CONFLICT (owner_id, suggestion_key) WHERE suggestion_key IS NOT NULL DO NOTHING
+        RETURNING *
+        """,
+        (owner_id, name, kind, description, suggestion_key),
+    ).fetchone()
+    if row and asset_ids:
+        db.execute(
+            """
+            INSERT INTO media_collection_items (owner_id, collection_id, asset_id, position)
+            SELECT %s, %s, item.asset_id, item.ordinality - 1
+            FROM unnest(%s::uuid[]) WITH ORDINALITY AS item(asset_id, ordinality)
+            """,
+            (owner_id, str(row["id"]), asset_ids),
+        )
+    return row
+
+
+@router.get("/collections")
+def list_collections(
+    request: Request, principal: CatalogReader, db: CatalogDB,
+    kind: CollectionKind | None = None,
+    offset: Annotated[int, Query(ge=0)] = 0,
+    limit: Annotated[int, Query(ge=1, le=100)] = 50,
+    asset_id: UUID | None = None,
+):
+    owner_id = str(principal.owner_id)
+    rows = db.execute(
+        """
+        SELECT * FROM media_collections WHERE owner_id = %s
+        AND (%s::text IS NULL OR kind = %s)
+        ORDER BY updated_at DESC, id DESC LIMIT %s OFFSET %s
+        """,
+        (owner_id, kind, kind, limit + 1, offset),
+    ).fetchall()
+    members = _collection_members(db, owner_id, [str(row["id"]) for row in rows[:limit]])
+    collections = []
+    for row in rows[:limit]:
+        items = members[str(row["id"])]
+        summary = _collection_summary(request, principal, row, items)
+        if asset_id is not None:
+            summary["contains_asset"] = any(str(item["id"]) == str(asset_id) for item in items)
+        collections.append(summary)
+    return {"collections": collections, "next_offset": offset + limit if len(rows) > limit else None}
+
+
+@router.post("/collections", status_code=201)
+def create_collection(data: CollectionCreate, request: Request, principal: AnnotationWriter, db: CatalogDB):
+    with db.transaction():
+        row = _insert_collection(
+            db, str(principal.owner_id), data.name, data.kind, data.description,
+            list(dict.fromkeys(map(str, data.asset_ids))),
+        )
+    return _summarize_collection(request, principal, db, row)
+
+
+@router.get("/collections/{collection_id}")
+def get_collection(
+    collection_id: UUID, request: Request, principal: CatalogReader, db: CatalogDB,
+    offset: Annotated[int, Query(ge=0)] = 0,
+    limit: Annotated[int, Query(ge=1, le=100)] = 50,
+):
+    owner_id, collection_id_str = str(principal.owner_id), str(collection_id)
+    row = _collection(db, owner_id, collection_id_str)
+    assets = db.execute(
+        """
+        SELECT a.* FROM media_collection_items i
+        JOIN media_assets a ON a.owner_id = i.owner_id AND a.id = i.asset_id
+        WHERE i.owner_id = %s AND i.collection_id = %s
+        ORDER BY i.position, i.asset_id LIMIT %s OFFSET %s
+        """,
+        (owner_id, collection_id_str, limit + 1, offset),
+    ).fetchall()
+    return {
+        **_summarize_collection(request, principal, db, row),
+        "assets": _with_derivatives(request, assets[:limit], principal, db),
+        "next_offset": offset + limit if len(assets) > limit else None,
+    }
+
+
+@router.patch("/collections/{collection_id}")
+def update_collection(
+    collection_id: UUID, data: CollectionUpdate, request: Request, principal: AnnotationWriter, db: CatalogDB,
+):
+    row = db.execute(
+        """
+        UPDATE media_collections SET name = coalesce(%s, name), description = coalesce(%s, description),
+            updated_at = clock_timestamp()
+        WHERE owner_id = %s AND id = %s RETURNING *
+        """,
+        (data.name, data.description, str(principal.owner_id), str(collection_id)),
+    ).fetchone()
+    if row is None:
+        raise HTTPException(404, "Collection not found")
+    return _summarize_collection(request, principal, db, row)
+
+
+@router.delete("/collections/{collection_id}", status_code=204)
+def delete_collection(collection_id: UUID, principal: AnnotationWriter, db: CatalogDB):
+    row = db.execute(
+        "DELETE FROM media_collections WHERE owner_id = %s AND id = %s RETURNING id",
+        (str(principal.owner_id), str(collection_id)),
+    ).fetchone()
+    if row is None:
+        raise HTTPException(404, "Collection not found")
+
+
+def _touch_collection(db, owner_id, collection_id):
+    db.execute(
+        "UPDATE media_collections SET updated_at = clock_timestamp() WHERE owner_id = %s AND id = %s",
+        (owner_id, collection_id),
+    )
+
+
+@router.put("/collections/{collection_id}/items/{asset_id}", status_code=204)
+def add_collection_item(collection_id: UUID, asset_id: UUID, principal: AnnotationWriter, db: CatalogDB):
+    owner_id, collection_id_str, asset_id_str = str(principal.owner_id), str(collection_id), str(asset_id)
+    with db.transaction():
+        _collection(db, owner_id, collection_id_str, lock=True)
+        owned = db.execute(
+            "SELECT id FROM media_assets WHERE owner_id = %s AND id = ANY(%s::uuid[]) FOR KEY SHARE",
+            (owner_id, [asset_id_str]),
+        ).fetchone()
+        if owned is None:
+            raise HTTPException(404, "Media asset not found")
+        inserted = db.execute(
+            """
+            INSERT INTO media_collection_items (owner_id, collection_id, asset_id, position)
+            SELECT %s, %s, %s, coalesce(max(position) + 1, 0)
+            FROM media_collection_items WHERE owner_id = %s AND collection_id = %s
+            ON CONFLICT (owner_id, collection_id, asset_id) DO NOTHING RETURNING asset_id
+            """,
+            (owner_id, collection_id_str, asset_id_str, owner_id, collection_id_str),
+        ).fetchone()
+        if inserted:
+            _touch_collection(db, owner_id, collection_id_str)
+
+
+@router.delete("/collections/{collection_id}/items/{asset_id}", status_code=204)
+def remove_collection_item(collection_id: UUID, asset_id: UUID, principal: AnnotationWriter, db: CatalogDB):
+    owner_id, collection_id_str = str(principal.owner_id), str(collection_id)
+    with db.transaction():
+        _collection(db, owner_id, collection_id_str, lock=True)
+        deleted = db.execute(
+            """
+            DELETE FROM media_collection_items WHERE owner_id = %s AND collection_id = %s AND asset_id = %s
+            RETURNING asset_id
+            """,
+            (owner_id, collection_id_str, str(asset_id)),
+        ).fetchone()
+        if deleted:
+            _touch_collection(db, owner_id, collection_id_str)
+
+
+def _trip_suggestions(db, owner_id):
+    assets = db.execute(
+        """
+        SELECT a.id, a.captured_at, a.metadata, d.storage_key AS thumbnail_key
+        FROM media_assets a
+        LEFT JOIN media_derivatives d ON d.owner_id = a.owner_id AND d.asset_id = a.id
+            AND d.kind = 'thumbnail' AND d.status = 'ready'
+        WHERE a.owner_id = %s AND a.captured_at IS NOT NULL
+        """,
+        (owner_id,),
+    ).fetchall()
+    trips = db.execute(
+        "SELECT id, suggestion_key FROM media_collections WHERE owner_id = %s AND kind = 'trip'",
+        (owner_id,),
+    ).fetchall()
+    members = _collection_members(db, owner_id, [str(trip["id"]) for trip in trips])
+    for trip in trips:
+        trip["asset_ids"] = [asset["id"] for asset in members[str(trip["id"])]]
+    return suggest_trips(assets, trips), assets
+
+
+@router.get("/trips/suggestions")
+def list_trip_suggestions(request: Request, principal: CatalogReader, db: CatalogDB):
+    suggestions, assets = _trip_suggestions(db, str(principal.owner_id))
+    by_id = {str(asset["id"]): asset for asset in assets}
+    for suggestion in suggestions:
+        _sign_cover(request, principal, suggestion, [by_id[suggestion["cover_asset_id"]]])
+    return {"suggestions": suggestions}
+
+
+def _saved_suggestion(db, owner_id, key):
+    return db.execute(
+        "SELECT * FROM media_collections WHERE owner_id = %s AND suggestion_key = %s",
+        (owner_id, key),
+    ).fetchone()
+
+
+@router.post("/trips/suggestions/save")
+def save_trip(data: TripSave, request: Request, response: Response, principal: AnnotationWriter, db: CatalogDB):
+    owner_id = str(principal.owner_id)
+    with db.transaction():
+        row = _saved_suggestion(db, owner_id, data.key)
+        if row is None:
+            suggestions, _ = _trip_suggestions(db, owner_id)
+            suggestion = next((item for item in suggestions if item["key"] == data.key), None)
+            if suggestion and suggestion["revision"] == data.revision:
+                try:
+                    row = _insert_collection(
+                        db, owner_id, data.name or suggestion["name"], "trip", "", suggestion["asset_ids"], data.key,
+                    )
+                except HTTPException as exc:
+                    if exc.status_code != 404:
+                        raise
+                    row = None
+                if row is not None:
+                    response.status_code = 201
+            if row is None:
+                row = _saved_suggestion(db, owner_id, data.key)
+            if row is None:
+                raise HTTPException(409, "Trip suggestion changed. Refresh suggestions and try again.")
+    return _summarize_collection(request, principal, db, row)
 
 
 @router.get("/assets")

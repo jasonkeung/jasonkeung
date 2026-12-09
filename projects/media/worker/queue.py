@@ -10,6 +10,8 @@ from psycopg.sql import SQL, Identifier
 from psycopg.types.json import Jsonb
 from psycopg_pool import ConnectionPool
 
+from worker.jobs.geocode import reverse_geocode
+
 from backend.media.captions import cached_track_stale
 from backend.media.indexing import (
     RESET_JOB,
@@ -891,7 +893,9 @@ class MediaQueue:
         if not values:
             return
         assignments = SQL(", ").join(
-            SQL("{} = %s").format(Identifier(column)) for column in values
+            SQL("metadata = coalesce(metadata, '{}'::jsonb) || %s::jsonb")
+            if column == "metadata" else SQL("{} = %s").format(Identifier(column))
+            for column in values
         )
         query = SQL(
             "UPDATE media_assets SET {} WHERE id = %s AND owner_id = %s"
@@ -903,6 +907,57 @@ class MediaQueue:
         ]
         with self._conn() as conn:
             conn.execute(query, params)
+
+    def geocode_existing_assets(self, owner_id: UUID, geocoder=reverse_geocode, batch_size: int = 100) -> dict:
+        if batch_size < 1:
+            raise ValueError("batch_size must be positive")
+        cursor = None
+        scanned = updated = 0
+        while True:
+            with self._conn() as conn, conn.transaction():
+                rows = conn.execute(
+                    """
+                    SELECT id, metadata->>'gps_lat' AS lat, metadata->>'gps_lon' AS lon
+                    FROM media_assets
+                    WHERE owner_id = %s AND (%s::uuid IS NULL OR id > %s::uuid)
+                      AND metadata ? 'gps_lat' AND metadata ? 'gps_lon'
+                      AND coalesce(metadata->>'location_label', '') = ''
+                    ORDER BY id LIMIT %s
+                    """,
+                    (owner_id, cursor, cursor, batch_size),
+                ).fetchall()
+                if not rows:
+                    return {"scanned": scanned, "updated": updated}
+                scanned += len(rows)
+                cursor = rows[-1]["id"]
+                days = set()
+                for row in rows:
+                    try:
+                        lat, lon = float(row["lat"]), float(row["lon"])
+                    except (TypeError, ValueError):
+                        continue
+                    location = geocoder(lat, lon)
+                    if not location:
+                        continue
+                    changed = conn.execute(
+                        """
+                        UPDATE media_assets SET metadata = metadata || %s::jsonb
+                        WHERE owner_id = %s AND id = %s
+                          AND coalesce(metadata->>'location_label', '') = ''
+                          AND metadata->>'gps_lat' = %s AND metadata->>'gps_lon' = %s
+                        RETURNING (coalesce(captured_at, created_at) AT TIME ZONE 'UTC')::date AS day
+                        """,
+                        (Jsonb(location), owner_id, row["id"], row["lat"], row["lon"]),
+                    ).fetchone()
+                    if changed:
+                        updated += 1
+                        request_note_job(conn, owner_id, row["id"], "synthesize_clip")
+                        if changed["day"] is not None:
+                            days.add(changed["day"])
+                for day in sorted(days):
+                    anchor = day_asset_anchor(conn, owner_id, day)
+                    if anchor:
+                        request_note_job(conn, owner_id, anchor["id"], "refresh_day_note", {"day_date": day.isoformat()})
 
     def upsert_derivatives(self, job: Job, keys: dict[str, str]) -> None:
         if not keys:

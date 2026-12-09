@@ -34,3 +34,21 @@ export function presignedUrl(value) {
     return null;
   }
 }
+
+export function collectionPath(id) {
+  return `/collections/${encodeURIComponent(id)}`;
+}
+
+export async function collectionPages(token, path, field, { signal, query } = {}) {
+  const params = new URLSearchParams(query);
+  const items = [];
+  let page;
+  let first;
+  do {
+    params.set('offset', page?.next_offset ?? 0);
+    page = await mediaRequest(token, `${path}?${params}`, { signal });
+    first ??= page;
+    items.push(...page[field]);
+  } while (page.next_offset != null);
+  return { ...first, [field]: items };
+}

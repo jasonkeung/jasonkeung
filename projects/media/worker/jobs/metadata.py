@@ -5,6 +5,7 @@ from pathlib import Path
 
 from PIL.ExifTags import GPS, IFD, Base
 
+from .geocode import reverse_geocode
 from .images import open_image
 from .source import display_dimensions, probe, video_stream
 
@@ -102,7 +103,11 @@ def extract_metadata(source: Path, asset: dict) -> dict:
             if gps:
                 details.update(gps)
                 break
-    values = {"metadata": {**asset["metadata"], **details}}
+    if "gps_lat" in details and "gps_lon" in details and not (asset.get("metadata") or {}).get("location_label"):
+        location = reverse_geocode(details["gps_lat"], details["gps_lon"])
+        if location:
+            details.update(location)
+    values = {"metadata": details}
     if captured and not asset.get("captured_at"):
         values["captured_at"] = captured
     return values

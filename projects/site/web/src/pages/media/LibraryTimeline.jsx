@@ -4,6 +4,7 @@ import { Card } from '@jasonkeung/design-system/card';
 import { assetPath, mediaRequest, presignedUrl } from './api';
 import { displayDate, mediaGroups, readableMetadata } from './format';
 import MediaViewer from './MediaViewer';
+import TripsView from './TripsView';
 import NoteEditor from './NoteEditor';
 import SearchBar from './SearchBar';
 import SearchResults from './SearchResults';
@@ -108,6 +109,7 @@ export default function LibraryTimeline({ token, devices }) {
   const [result, setResult] = useState(null);
   const [notes, setNotes] = useState(null);
   const [notesError, setNotesError] = useState(false);
+  const [showTrips, setShowTrips] = useState(false);
   const [search, setSearch] = useState(emptySearch);
   const [moment, setMoment] = useState(null);
   const [momentBusy, setMomentBusy] = useState(false);
@@ -301,24 +303,29 @@ export default function LibraryTimeline({ token, devices }) {
         </div>
         <SearchBar onSearch={runSearch} onClear={clearSearch} searching={search.loading} active={search.active} />
       </div>
+      {!search.active && (
+        <div className="mt-6 flex flex-wrap items-center justify-between gap-2 border-b border-border pb-4">
+          {!showTrips && <div className="flex items-center gap-1.5" role="group" aria-label="Media type">
+            {filters.map(([value, label]) => (
+              <Button key={value} size="sm" variant={filter === value ? 'secondary' : 'ghost'} className="rounded-full px-4" aria-pressed={filter === value} onClick={() => choose(value)}>
+                {label}
+              </Button>
+            ))}
+          </div>}
+          <div className="ml-auto flex gap-1">
+            <Button variant={showTrips ? 'secondary' : 'ghost'} size="sm" aria-pressed={showTrips}
+              onClick={() => setShowTrips(!showTrips)}>Trips</Button>
+            {!showTrips && <Button variant="ghost" size="icon" aria-label="Refresh library" onClick={() => refresh()} disabled={loading} title="Refresh library"><RefreshCw aria-hidden="true" /></Button>}
+          </div>
+        </div>
+      )}
       {search.active ? (
         <SearchResults search={search} onSearch={runSearch} openMoment={playMoment}
           momentBusy={momentBusy && !moment} openingError={momentError && !moment} />
+      ) : showTrips ? (
+        <TripsView token={token} devices={devices} back={() => setShowTrips(false)} />
       ) : (
         <>
-          <div className="mt-6 flex flex-wrap items-center justify-between gap-2 border-b border-border pb-4">
-            <div className="flex items-center gap-1.5" role="group" aria-label="Media type">
-              {filters.map(([value, label]) => (
-                <Button key={value} size="sm" variant={filter === value ? 'secondary' : 'ghost'} className="rounded-full px-4" aria-pressed={filter === value} onClick={() => choose(value)}>
-                  {label}
-                </Button>
-              ))}
-            </div>
-            <div className="flex gap-1">
-              <Button variant="ghost" size="sm" disabled title="Trips are coming later">Trips <span className="sr-only">(coming later)</span></Button>
-              <Button variant="ghost" size="icon" aria-label="Refresh library" onClick={() => refresh()} disabled={loading} title="Refresh library"><RefreshCw aria-hidden="true" /></Button>
-            </div>
-          </div>
           {notesError && <p role="status" className="mt-3 text-sm text-muted-foreground">Could not load day notes. Refresh the library to try again.</p>}
           <Timeline groups={groups} select={setSelectedId} token={token} notes={notes} updateNote={updateNote} />
           <p role="status" className={loading ? 'mt-8 text-sm text-muted-foreground' : 'sr-only'}>

@@ -167,6 +167,7 @@ def main() -> int:
                 or os.getenv("MEDIA_PRETRANSLATE_CAPTIONS_ON_START") == "1"
                 or os.getenv("MEDIA_SYNTHESIZE_NOTES_ON_START") == "1"
                 or os.getenv("MEDIA_EXTRACT_VOICEPRINTS_ON_START") == "1"
+                or os.getenv("MEDIA_GEOCODE_ON_START") == "1"
             )
         ):
             Thread(
