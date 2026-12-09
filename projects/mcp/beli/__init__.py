@@ -35,11 +35,10 @@ import httpx
 ONBOARD_URL = "https://backoffice-service-onboarding-t57o3dxfca-nn.a.run.app"
 API_URL = "https://backoffice-service-t57o3dxfca-nn.a.run.app"
 
-# Beli's backend 403s any request without an Origin header (reference: the
-# reverse-engineered OpenAPI spec's shared OriginHeader parameter).
+# Beli's backend 403s requests without the Capacitor mobile app Origin header.
 _DEFAULT_HEADERS = {
     "content-type": "application/json",
-    "origin": "https://localhost",
+    "origin": "capacitor://localhost",
 }
 
 # In-memory session cache so we don't re-authenticate on every tool call
