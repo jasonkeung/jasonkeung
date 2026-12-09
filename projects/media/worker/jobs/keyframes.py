@@ -1,10 +1,12 @@
 import base64
 import json
 import os
+import re
 from pathlib import Path
 
 import httpx
 
+from backend.media.providers import openrouter_reasoning_options
 from backend.media.storage import BlobStore, derivative_key, keyframe_key
 
 from ..queue import Job, MediaQueue
@@ -136,11 +138,17 @@ class OpenAIVisionDescriber:
                 "model": self.model,
                 "messages": [{"role": "user", "content": content}],
                 "response_format": {"type": "json_object"},
+                **openrouter_reasoning_options(self.base_url),
             },
         )
         response.raise_for_status()
         try:
-            result = json.loads(response.json()["choices"][0]["message"]["content"])
+            raw = response.json()["choices"][0]["message"]["content"]
+            if isinstance(raw, str):
+                fenced = re.fullmatch(r"```(?:json)?\s*(.*?)\s*```", raw.strip(), re.IGNORECASE | re.DOTALL)
+                if fenced:
+                    raw = fenced[1]
+            result = json.loads(raw)
         except (ValueError, KeyError, TypeError, IndexError) as exc:
             raise MediaError("Vision provider returned invalid JSON") from exc
         if not isinstance(result, dict):

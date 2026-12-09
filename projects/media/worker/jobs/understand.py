@@ -9,6 +9,7 @@ import httpx
 
 from backend.media.captions import cue_needs_translation
 from backend.media.languages import normalize_language
+from backend.media.providers import openrouter_reasoning_options
 
 from .source import MediaError
 from .transcribe import configured_embedder
@@ -77,6 +78,7 @@ class UnderstandingClient:
             json={
                 "model": self.model,
                 "response_format": {"type": "json_object"},
+                **openrouter_reasoning_options(self.base_url),
                 "messages": [
                     {"role": "system", "content": instructions},
                     {"role": "user", "content": _json(evidence)},

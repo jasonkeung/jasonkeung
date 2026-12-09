@@ -1510,3 +1510,13 @@ def test_visual_search_reranks_adjacent_candidates_with_fused_context(setup):
     assert best["start_ms"] == 6000
     assert best["clip_summary"] == "Maya orders dim sum."
     assert best["metadata"]["heard_context"] == heard
+
+
+def test_openrouter_reasoning_options_disable_thinking_only_on_openrouter(monkeypatch):
+    from media.providers import openrouter_reasoning_options
+
+    monkeypatch.delenv("MEDIA_OPENROUTER_REASONING_EFFORT", raising=False)
+    assert openrouter_reasoning_options("https://openrouter.ai/api/v1") == {"reasoning": {"effort": "none"}}
+    assert openrouter_reasoning_options("https://api.openai.com/v1") == {}
+    monkeypatch.setenv("MEDIA_OPENROUTER_REASONING_EFFORT", "low")
+    assert openrouter_reasoning_options("https://openrouter.ai/api/v1") == {"reasoning": {"effort": "low"}}
