@@ -532,3 +532,108 @@ describe('Media edits', () => {
     expect(screen.getByText('Untitled cut')).toBeVisible();
   });
 });
+
+describe('Media edit builder and external renders', () => {
+  it('paginates videos, reorders clips, and queues the edit after a failed attempt', async () => {
+    const user = userEvent.setup();
+    const submitted = [];
+    endpoints((route, params, options) => {
+      if (route === '/assets' && params.get('media_type') === 'video' && params.get('limit') === '20') {
+        return params.get('offset') === '20'
+          ? reply({ assets: [otherVideo], next_offset: null })
+          : reply({ assets: [video], next_offset: 20 });
+      }
+      if (route === '/edits' && options.method === 'POST') {
+        const body = JSON.parse(options.body);
+        submitted.push(body);
+        if (submitted.length === 1) return reply({}, 503);
+        return reply({
+          id: 'new-edit', title: body.title, status: 'queued', instructions: body,
+          created_at: '2026-11-24T12:00:00Z',
+        }, 201);
+      }
+    });
+    await start();
+    await user.click(screen.getByRole('button', { name: 'Edits' }));
+    await screen.findByText('Highlights');
+    await user.click(screen.getByRole('button', { name: 'New edit' }));
+    const builder = within(screen.getByRole('form', { name: 'New edit' }));
+    await user.type(builder.getByRole('textbox', { name: 'Title' }), 'Two cuts');
+    await user.click(await builder.findByRole('button', { name: 'Add clip from Coast.mp4' }));
+    await user.click(builder.getByRole('button', { name: 'Load more videos' }));
+    await user.click(await builder.findByRole('button', { name: 'Add clip from Other.mp4' }));
+    await user.click(builder.getAllByRole('button', { name: 'Move up' })[1]);
+    expect(builder.getByText('1. Other.mp4')).toBeVisible();
+    const [end] = builder.getAllByRole('textbox', { name: 'End' });
+    await user.clear(end);
+    await user.type(end, '0:10');
+    expect(builder.getByText('Total runtime 1:33')).toBeVisible();
+
+    await user.click(builder.getByRole('button', { name: 'Queue edit' }));
+    expect(await builder.findByRole('alert')).toHaveTextContent('Could not queue the edit.');
+    expect(builder.getByRole('textbox', { name: 'Title' })).toHaveValue('Two cuts');
+    expect(end).toHaveValue('0:10');
+    await user.click(builder.getByRole('button', { name: 'Queue edit' }));
+
+    expect(await screen.findByText('Two cuts')).toBeVisible();
+    expect(screen.getAllByRole('listitem')[0]).toHaveTextContent('Two cutsqueued');
+    expect(screen.queryByRole('form', { name: 'New edit' })).toBeNull();
+    expect(screen.getByText('Edit queued for rendering.')).toHaveAttribute('role', 'status');
+    expect(submitted).toEqual(Array(2).fill({
+      title: 'Two cuts', quality: 'proxy',
+      clips: [
+        { asset_id: 'other-clip', start_ms: 0, end_ms: 10000 },
+        { asset_id: 'clip', start_ms: 0, end_ms: 83000 },
+      ],
+      captions: { enabled: true, burn_in: false, language: null, exclude_background: true },
+    }));
+  });
+
+  it('polls active edits every four seconds and stops when the queue settles', async () => {
+    let calls = 0;
+    endpoints((route) => {
+      if (route === '/edits') {
+        calls += 1;
+        return reply({ edits: [{ ...queuedEdit, title: 'Processing', status: calls === 1 ? 'queued' : 'ready' }] });
+      }
+    });
+    await start();
+
+    vi.useFakeTimers();
+    try {
+      await act(async () => fireEvent.click(screen.getByRole('button', { name: 'Edits' })));
+      expect(screen.getByText('queued')).toBeVisible();
+      await act(async () => vi.advanceTimersByTimeAsync(3999));
+      expect(calls).toBe(1);
+      await act(async () => vi.advanceTimersByTimeAsync(1));
+      expect(screen.getByText('ready')).toBeVisible();
+      await act(async () => vi.advanceTimersByTimeAsync(8000));
+      expect(calls).toBe(2);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('shows upload drafts and plays a clipless external render without captions', async () => {
+    const user = userEvent.setup();
+    const renderEdit = {
+      ...edit, id: 'external', title: 'Imported render', duration_ms: 68000,
+      instructions: { source: 'external', clips: [] },
+    };
+    const draft = { ...renderEdit, id: 'draft', title: 'Pending render', status: 'draft', duration_ms: null };
+    endpoints((route) => {
+      if (route === '/edits') return reply({ edits: [draft, renderEdit] });
+      if (route === '/edits/external') return reply({ ...renderEdit, output_url: `${storage}/external.mp4` });
+    });
+    await start();
+    await user.click(screen.getByRole('button', { name: 'Edits' }));
+    expect(await screen.findByText('Awaiting upload')).toBeVisible();
+    expect(screen.getByText('1:08')).toBeVisible();
+    expect(screen.queryByText('0 clips')).toBeNull();
+    await user.click(screen.getByRole('button', { name: 'Play' }));
+    const dialog = within(await screen.findByRole('dialog', { name: 'Imported render' }));
+    expect(await dialog.findByLabelText('Imported render')).toHaveAttribute('src', `${storage}/external.mp4`);
+    expect(dialog.queryByRole('button', { name: /Captions/ })).toBeNull();
+    expect(fetchMock.mock.calls.some(([url]) => url.includes('/edits/external/captions'))).toBe(false);
+  });
+});

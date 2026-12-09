@@ -6,6 +6,7 @@ import json
 import re
 from collections import defaultdict
 from contextlib import contextmanager
+from copy import deepcopy
 from datetime import UTC, datetime
 from itertools import combinations, count
 from math import hypot
@@ -60,7 +61,23 @@ class FakePostgres:
     def connection(self):
         yield self
 
-    transaction = connection
+    @contextmanager
+    def transaction(self):
+        snapshot = {
+            name: (rows, [(row, deepcopy(row)) for row in rows])
+            for name, rows in self.tables.items()
+        }
+        try:
+            yield self
+        except Exception:
+            self.tables.clear()
+            for name, (rows, entries) in snapshot.items():
+                for row, original in entries:
+                    row.clear()
+                    row.update(original)
+                rows[:] = [row for row, _ in entries]
+                self.tables[name] = rows
+            raise
 
     def execute(self, query, params=()):
         sql = " ".join(_render_sql(query).split())
@@ -510,6 +527,11 @@ class FakePostgres:
                                         is_confirmed=bool(confirmed) and row["quality"] >= 0.5)
                         return [self._project(existing, returning)] if returning else []
                     return []
+        if conflict and table_name == "media_edits":
+            if any(existing["id"] == row["id"] for existing in self.tables[table_name]):
+                return []
+            returning = "*"
+            conflict = ""
         if conflict and table_name != "media_voice_samples":
             keys = (
                 ("owner_id", "asset_id", "job_type")
