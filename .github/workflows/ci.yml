@@ -21,14 +21,12 @@ jobs:
     outputs:
       lint: ${{ steps.select.outputs.lint }}
       web: ${{ steps.select.outputs.web }}
-      personal_agent: ${{ steps.select.outputs.personal_agent }}
       media: ${{ steps.select.outputs.media }}
       content: ${{ steps.select.outputs.content }}
       macos_swift: ${{ steps.select.outputs.macos_swift }}
       images: ${{ steps.select.outputs.images }}
       image_matrix: ${{ steps.select.outputs.image_matrix }}
       image_web: ${{ steps.select.outputs.image_web }}
-      image_personal_agent: ${{ steps.select.outputs.image_personal_agent }}
       image_api: ${{ steps.select.outputs.image_api }}
       image_worker: ${{ steps.select.outputs.image_worker }}
     steps:
@@ -88,7 +86,7 @@ jobs:
           echo "c7187db94eeeeca956519a6af171adc31453941a1e777961f6e680f697c8c507  $RUNNER_TEMP/hadolint" | sha256sum -c -
           chmod +x "$RUNNER_TEMP/hadolint"
           "$RUNNER_TEMP/hadolint" --config .hadolint.yaml \
-            projects/site/web/Dockerfile projects/personal-agent/Dockerfile \
+            projects/site/web/Dockerfile \
             projects/media/backend/Dockerfile projects/media/worker/Dockerfile
 
   web:
@@ -107,37 +105,6 @@ jobs:
       - run: npm ci
       - run: npm test
       - run: npm run build
-
-  personal_agent:
-    needs: changes
-    if: needs.changes.outputs.personal_agent == 'true'
-    runs-on: ubuntu-latest
-    timeout-minutes: 10
-    services:
-      postgres:
-        image: pgvector/pgvector:pg16
-        env:
-          POSTGRES_PASSWORD: ci-test
-        ports: ['5432:5432']
-        options: >-
-          --health-cmd "pg_isready -U postgres"
-          --health-interval 5s
-          --health-timeout 5s
-          --health-retries 10
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
-        with:
-          node-version: '24'
-          cache: npm
-      - run: npm ci
-      - run: npm run typecheck -w @jasonkeung/personal-agent
-      - run: npm test -w @jasonkeung/personal-agent
-        env:
-          DATABASE_URL: postgresql://postgres:ci-test@127.0.0.1:5432/postgres
-      - run: npm run build -w @jasonkeung/personal-agent
 
   media:
     needs: changes
@@ -272,7 +239,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 5
     if: always()
-    needs: [changes, lint, web, personal_agent, media, content, macos_swift, images]
+    needs: [changes, lint, web, media, content, macos_swift, images]
     env:
       JOBS: ${{ toJSON(needs) }}
     steps:
@@ -283,7 +250,7 @@ jobs:
             echo "changes: expected success, got $changes_result" >&2
             exit 1
           fi
-          for job in lint web personal_agent media content macos_swift images; do
+          for job in lint web media content macos_swift images; do
             flag=$(jq -r --arg job "$job" '.changes.outputs[$job]' <<< "$JOBS")
             result=$(jq -r --arg job "$job" '.[$job].result' <<< "$JOBS")
             case "$flag:$result" in
@@ -293,7 +260,7 @@ jobs:
           done
 
           expected_images=()
-          for service in web personal-agent api worker; do
+          for service in web api worker; do
             flag=$(jq -r --arg key "image_${service//-/_}" '.changes.outputs[$key]' <<< "$JOBS")
             case "$flag" in
               true) expected_images+=("$service") ;;

@@ -27,7 +27,7 @@ Fix the most frequent classes in separate, reviewable changes. Recover a real pa
 
 ## Repository verification
 
-- Run `npm run lint` for JavaScript and design-system checks, `npm run lint:design-system` for design rules alone, and `npm run typecheck` for the personal agent.
+- Run `npm run lint` for JavaScript and design-system checks and `npm run lint:design-system` for design rules alone.
 - Run `ruff check projects/media` for Python, `actionlint` for GitHub Actions, and `hadolint` for Dockerfiles. See [the CI workflow](../../../.github/workflows/ci.yml) for options and [the CI selector](../../../scripts/ci-select.mjs) for job routing.
 - Use Vitest for workspace behavior, pytest for media behavior, and `node --test scripts/ci-select.test.mjs` for routing regressions.
 

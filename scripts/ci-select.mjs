@@ -3,16 +3,14 @@ import { appendFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
 
-const linuxJobs = ['lint', 'web', 'personal_agent', 'media', 'content'];
+const linuxJobs = ['lint', 'web', 'media', 'content'];
 const images = {
   image_web: { service: 'web', dockerfile: 'projects/site/web/Dockerfile', context: '.' },
-  image_personal_agent: { service: 'personal-agent', dockerfile: 'projects/personal-agent/Dockerfile', context: '.' },
   image_api: { service: 'api', dockerfile: 'projects/media/backend/Dockerfile', context: 'projects/media/backend' },
   image_worker: { service: 'worker', dockerfile: 'projects/media/worker/Dockerfile', context: 'projects/media' },
 };
 
 const allLinux = [...linuxJobs, ...Object.keys(images)];
-const webWorkspaces = ['lint', 'web', 'personal_agent', 'image_web', 'image_personal_agent'];
 const rootConfig = new Set([
   '.npmrc', '.oxlintrc.json', '.hadolint.yaml', 'pyproject.toml',
   'package.json', 'package-lock.json', 'scripts/lint-design-system.mjs',
@@ -31,13 +29,8 @@ export function selectJobs(changedFiles, { eventName, forceAll = false } = {}) {
       add(allLinux);
     } else if (file.startsWith('docs/') || file.startsWith('.agents/') || file.endsWith('.md')) {
       continue;
-    } else if (file.startsWith('packages/design-system/') ||
-               file === 'projects/site/web/package.json' || file === 'projects/personal-agent/package.json') {
-      add(webWorkspaces);
-    } else if (file.startsWith('projects/site/web/')) {
+    } else if (file.startsWith('packages/design-system/') || file.startsWith('projects/site/web/')) {
       add(['lint', 'web', 'image_web']);
-    } else if (file.startsWith('projects/personal-agent/')) {
-      add(['lint', 'personal_agent', 'image_personal_agent']);
     } else if (file.startsWith('projects/media/backend/migrations/')) {
       add(['lint', 'media', 'image_api', 'image_worker']);
     } else if (file.startsWith('projects/media/backend/')) {

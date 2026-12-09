@@ -1,7 +1,7 @@
 {
   "name": "jasonkeung",
   "private": true,
-  "workspaces": ["projects/site/web", "projects/personal-agent", "packages/design-system"],
+  "workspaces": ["projects/site/web", "packages/design-system"],
   "engines": { "node": ">=24" },
   "scripts": {
     "dev": "npm run dev -w @jasonkeung/web",
@@ -9,8 +9,7 @@
     "test": "npm run test -w @jasonkeung/web",
     "lint:design-system": "node scripts/lint-design-system.mjs",
     "lint": "npm run lint:js && npm run lint:design-system",
-    "lint:js": "oxlint",
-    "typecheck": "npm run typecheck -w @jasonkeung/personal-agent"
+    "lint:js": "oxlint"
   },
   "devDependencies": {
     "oxlint": "1.96.0",

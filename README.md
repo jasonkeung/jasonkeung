@@ -1,11 +1,10 @@
 # Jason Keung
 
-A small monorepo for a private media library, six games, the Design Field Guide, and a self-hosted personal agent platform.
+A small monorepo for a private media library, six games, and the Design Field Guide.
 
 | Directory | Contents |
 | --- | --- |
 | `projects/site/web` | Vite site with Media, Games, and the Design Field Guide |
-| `projects/personal-agent` | Self-hosted personal agent control plane and channel-based PWA on Boat compute |
 | `projects/media/backend` | FastAPI Media and Games API and database migrations |
 | `projects/media/worker` | Background metadata, thumbnail, and playback processing |
 | `projects/media/macos` | macOS companion and camera sync daemon |
