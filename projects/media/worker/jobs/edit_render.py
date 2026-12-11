@@ -1,4 +1,5 @@
 from pathlib import Path
+from time import monotonic
 from uuid import UUID
 
 from backend.media.storage import BlobStore, StorageError
@@ -8,6 +9,7 @@ from .proxy import has_audio_stream
 from .source import (
     RANGE_BYTES,
     MediaError,
+    display_dimensions,
     ensure_space,
     input_args,
     probe,
@@ -18,6 +20,9 @@ from .source import (
 PROXY_WIDTH = 1280
 PROXY_HEIGHT = 720
 RENDER_CONTENT_TYPE = "video/mp4"
+FPS = 30
+SAMPLE_RATE = 48000
+FADE_SAMPLES = SAMPLE_RATE * 15 // 1000
 
 
 def _output_key(edit_id: UUID, quality: str) -> str:
@@ -82,89 +87,84 @@ def _download_sources(
 def _max_resolution(infos: list[dict]) -> tuple[int, int]:
     width = height = 0
     for info in infos:
-        stream = video_stream(info)
-        width = max(width, stream.get("width", 0))
-        height = max(height, stream.get("height", 0))
-    if width <= 0 or height <= 0:
-        raise MediaError("video stream missing")
+        w, h = display_dimensions(video_stream(info))
+        width = max(width, w)
+        height = max(height, h)
     return width + width % 2, height + height % 2
 
 
-def _build_filter_complex(
-    clips: list[dict], has_audio: list[bool], width: int, height: int
-) -> str:
-    parts: list[str] = []
-    labels: list[str] = []
-    for index, (clip, audio) in enumerate(zip(clips, has_audio)):
-        start = clip["start_ms"] / 1000
-        end = clip["end_ms"] / 1000
-        duration = end - start
-        parts.append(
-            f"[{index}:v]trim=start={start}:end={end},setpts=PTS-STARTPTS,"
-            f"scale={width}:{height}:force_original_aspect_ratio=decrease,"
-            f"pad={width}:{height}:(ow-iw)/2:(oh-ih)/2,setsar=1,fps=30,"
-            f"format=yuv420p[v{index}]"
-        )
-        if audio:
-            parts.append(
-                f"[{index}:a]atrim=start={start}:end={end},asetpts=PTS-STARTPTS,"
-                f"aresample=48000,aformat=sample_fmts=fltp:"
-                f"channel_layouts=stereo[a{index}]"
-            )
-        else:
-            parts.append(
-                f"anullsrc=channel_layout=stereo:sample_rate=48000,"
-                f"atrim=duration={duration},asetpts=PTS-STARTPTS,"
-                f"aformat=sample_fmts=fltp:channel_layouts=stereo[a{index}]"
-            )
-        labels.append(f"[v{index}][a{index}]")
-    parts.append(f"{''.join(labels)}concat=n={len(clips)}:v=1:a=1[v][a]")
-    return ";".join(parts)
-
-
-def _render_command(
-    sources: list[Path], filter_complex: str, output: Path
+def _segment_command(
+    source: Path, info: dict, clip: dict, frames: int, width: int, height: int, output: Path
 ) -> list[str]:
+    stream = video_stream(info)
+    duration_ms = clip["end_ms"] - clip["start_ms"]
+    samples = frames * (SAMPLE_RATE // FPS)
+    fade = min(FADE_SAMPLES, samples // 2)
     command = [
-        "ffmpeg",
-        "-nostdin",
-        "-v",
-        "error",
-        "-max_alloc",
-        "134217728",
-        "-threads",
-        "2",
-        "-filter_threads",
-        "1",
+        "ffmpeg", "-nostdin", "-v", "error", "-max_alloc", "134217728",
+        "-threads", "2", "-filter_threads", "1", "-abort_on", "empty_output_stream",
+        "-ss", f"{clip['start_ms']}ms", "-t", f"{duration_ms}ms",
+        *input_args(source),
     ]
-    for source in sources:
-        command.extend(input_args(source))
-    command.extend(
+    audio = "0:a:0"
+    if not has_audio_stream(info):
+        command.extend(["-f", "lavfi", "-i", f"anullsrc=cl=stereo:r={SAMPLE_RATE}"])
+        audio = "1:a:0"
+    # Keep audio uncompressed until the final mux to pay AAC encoder delay only once.
+    return [
+        *command,
+        "-map", f"0:{stream['index']}", "-map", audio,
+        "-map_metadata", "-1", "-map_chapters", "-1",
+        "-vf", (
+            f"fps={FPS}:start_time=0,tpad=stop_mode=clone:stop=-1,trim=end_frame={frames},"
+            f"scale={width}:{height}:force_original_aspect_ratio=decrease:force_divisible_by=2,"
+            f"pad={width}:{height}:(ow-iw)/2:(oh-ih)/2,setsar=1"
+        ),
+        "-af", (
+            f"aresample={SAMPLE_RATE}:async=1:first_pts=0,apad=whole_len={samples},atrim=end_sample={samples},"
+            f"afade=t=in:ns={fade},afade=t=out:ss={samples - fade}:ns={fade}"
+        ),
+        "-c:v", "libx264", "-pix_fmt", "yuv420p", "-threads", "2",
+        "-preset", "fast", "-crf", "23", "-c:a", "pcm_s16le", "-ac", "2",
+        str(output),
+    ]
+
+
+def _render_segments(
+    clips: list[dict], sources: list[Path], infos: list[dict], width: int, height: int, output: Path
+) -> None:
+    deadline = monotonic() + 3600
+    manifest = output.parent / "segments.ffconcat"
+    segments = []
+    last_use = {source: index for index, source in enumerate(sources)}
+    elapsed_ms = frame_count = 0
+    for index, (clip, source, info) in enumerate(zip(clips, sources, infos, strict=True)):
+        elapsed_ms += clip["end_ms"] - clip["start_ms"]
+        # Round timeline boundaries, so fractional frames never accumulate across cuts.
+        end_frame = (elapsed_ms * FPS + 500) // 1000
+        frames = end_frame - frame_count
+        duration = video_stream(info).get("duration") or info["format"]["duration"]
+        if frames <= 0 or clip["end_ms"] > float(duration) * 1000 + 100:
+            raise MediaError("invalid clip window")
+        frame_count = end_frame
+        segment = output.parent / f"clip_{index}.mov"
+        ensure_space(output.parent, frames * (SAMPLE_RATE // FPS) * 4)
+        command = _segment_command(source, info, clip, frames, width, height, segment)
+        run_media(command, max(0, int(deadline - monotonic())))
+        if index == last_use[source]:
+            source.unlink()
+        segments.append(segment)
+
+    ensure_space(output.parent, sum(segment.stat().st_size for segment in segments))
+    manifest.write_text("".join(f"file {segment.name}\n" for segment in segments), encoding="ascii")
+    run_media(
         [
-            "-filter_complex",
-            filter_complex,
-            "-map",
-            "[v]",
-            "-map",
-            "[a]",
-            "-c:v",
-            "libx264",
-            "-pix_fmt",
-            "yuv420p",
-            "-preset",
-            "fast",
-            "-crf",
-            "23",
-            "-c:a",
-            "aac",
-            "-b:a",
-            "128k",
-            "-movflags",
-            "+faststart",
-            str(output),
-        ]
+            "ffmpeg", "-nostdin", "-v", "error", "-max_alloc", "134217728",
+            "-protocol_whitelist", "file", "-f", "concat", "-safe", "1", "-i", str(manifest),
+            "-c:v", "copy", "-c:a", "aac", "-b:a", "128k", "-movflags", "+faststart", str(output),
+        ],
+        max(0, int(deadline - monotonic())),
     )
-    return command
 
 
 def render_edit(
@@ -182,14 +182,12 @@ def render_edit(
             if source not in probe_cache:
                 probe_cache[source] = probe(source)
         infos = [probe_cache[source] for source in sources]
-        has_audio = [has_audio_stream(info) for info in infos]
         if quality == "original":
             width, height = _max_resolution(infos)
         else:
             width, height = PROXY_WIDTH, PROXY_HEIGHT
-        filter_complex = _build_filter_complex(clips, has_audio, width, height)
         output = scratch / "render.mp4"
-        run_media(_render_command(sources, filter_complex, output), 3600)
+        _render_segments(clips, sources, infos, width, height, output)
         info = probe(output)
         video_stream(info)
         duration_ms = int(round(float(info["format"]["duration"]) * 1000))

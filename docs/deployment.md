@@ -75,6 +75,10 @@ credentials. Coolify passes build-time variables into the build environment.
 Keep `https://drive.jasonkeung.com/` as the canonical Media origin. The web
 application renders Media at `/` for this hostname, so preserve the original
 Host in the Drive proxy. Route both `/` and `/assets/*` to the web image.
+Preserve the query string on the root route. Private links use `/?video=<id>`,
+`/?photo=<id>`, and `/?edit=<id>`. They require existing library access. Google
+sign-in returns to the allowlisted root and the app restores the selection
+from session storage. No additional OAuth redirect URLs are required.
 The Drive manifest at `/assets/manifest-media-drive.json` starts at and is
 scoped to `/`. The apex site links to Drive. Local and temporary hosts can use
 `/media` and `/assets/manifest-media.json`.

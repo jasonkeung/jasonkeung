@@ -30,6 +30,7 @@ FOREIGN_SPEAKER = str(uuid4())
 ALL_TOOLS = {
     "search_media",
     "list_assets",
+    "get_asset",
     "get_transcript",
     "get_captions",
     "create_edit",
@@ -313,6 +314,39 @@ def test_tools_call_list_assets(internal_mcp):
     client, _, _, _, _ = internal_mcp
     data = tool_data(tool_call(client, SERVICE_SECRET, "list_assets"))
     assert {asset["id"] for asset in data["assets"]} == {ASSET_A, ASSET_B}
+
+
+def test_get_asset_respects_catalog_and_presign_scopes(internal_mcp, monkeypatch):
+    client, _, tables, store, _ = internal_mcp
+    tables["media_assets"][0]["metadata"] = {"duration_sec": 12.345}
+    tables["media_derivatives"].append(dict(
+        owner_id=OWNER, asset_id=ASSET_A, kind="proxy", status="ready", storage_key="proxy.mp4",
+    ))
+    store.presign_get.return_value = "https://blob.test/proxy"
+
+    def lookup():
+        return tool_call(client, SERVICE_SECRET, "get_asset", {"asset_id": ASSET_A})
+
+    asset = tool_data(lookup())
+    assert asset["id"] == ASSET_A
+    assert asset["metadata"]["duration_sec"] == 12.345
+    assert asset["derivatives"]["proxy"]["url"] == store.presign_get.return_value
+
+    monkeypatch.setattr(media_auth, "INTERNAL_MCP_SCOPES", frozenset({"catalog:read"}))
+    assert tool_data(lookup())["derivatives"]["proxy"] == {"status": "ready", "url": None}
+    store.presign_get.assert_called_once()
+
+    monkeypatch.setattr(media_auth, "INTERNAL_MCP_SCOPES", frozenset({"media:presign"}))
+    assert tool_data(lookup(), is_error=True) == "Token scope is insufficient"
+
+
+def test_get_asset_rejects_foreign_and_invalid_ids(internal_mcp):
+    client, *_ = internal_mcp
+    for asset_id in (FOREIGN, str(uuid4())):
+        response = tool_call(client, SERVICE_SECRET, "get_asset", {"asset_id": asset_id})
+        assert tool_data(response, is_error=True) == "Media asset not found"
+    invalid = tool_call(client, SERVICE_SECRET, "get_asset", {"asset_id": "invalid"})
+    assert "asset_id" in tool_data(invalid, is_error=True)
 
 
 def test_tools_call_get_transcript(internal_mcp):

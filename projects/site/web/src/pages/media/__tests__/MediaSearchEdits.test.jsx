@@ -1,3 +1,4 @@
+import { MemoryRouter } from 'react-router-dom';
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
@@ -126,7 +127,7 @@ function endpoints(handle = () => undefined) {
 }
 
 async function start() {
-  render(<MediaApp />);
+  render(<MemoryRouter><MediaApp /></MemoryRouter>);
   session(owner);
   await screen.findByRole('button', { name: /Coast.mp4/ });
 }
@@ -490,7 +491,7 @@ describe('Media edits', () => {
     });
     await start();
 
-    await user.click(screen.getByRole('button', { name: 'Edits' }));
+    await user.click(screen.getByRole('link', { name: 'Edits' }));
     expect(await screen.findByText('Highlights')).toBeVisible();
     expect(screen.getByText('Untitled cut')).toBeVisible();
     expect(screen.getByText('ready')).toBeVisible();
@@ -526,7 +527,7 @@ describe('Media edits', () => {
   it('does not offer a player for a non-ready edit', async () => {
     const user = userEvent.setup();
     await start();
-    await user.click(screen.getByRole('button', { name: 'Edits' }));
+    await user.click(screen.getByRole('link', { name: 'Edits' }));
     await screen.findByText('Highlights');
     expect(screen.getAllByRole('button', { name: 'Play' })).toHaveLength(1);
     expect(screen.getByText('Untitled cut')).toBeVisible();
@@ -554,7 +555,7 @@ describe('Media edit builder and external renders', () => {
       }
     });
     await start();
-    await user.click(screen.getByRole('button', { name: 'Edits' }));
+    await user.click(screen.getByRole('link', { name: 'Edits' }));
     await screen.findByText('Highlights');
     await user.click(screen.getByRole('button', { name: 'New edit' }));
     const builder = within(screen.getByRole('form', { name: 'New edit' }));
@@ -601,7 +602,7 @@ describe('Media edit builder and external renders', () => {
 
     vi.useFakeTimers();
     try {
-      await act(async () => fireEvent.click(screen.getByRole('button', { name: 'Edits' })));
+      await act(async () => fireEvent.click(screen.getByRole('link', { name: 'Edits' })));
       expect(screen.getByText('queued')).toBeVisible();
       await act(async () => vi.advanceTimersByTimeAsync(3999));
       expect(calls).toBe(1);
@@ -626,7 +627,7 @@ describe('Media edit builder and external renders', () => {
       if (route === '/edits/external') return reply({ ...renderEdit, output_url: `${storage}/external.mp4` });
     });
     await start();
-    await user.click(screen.getByRole('button', { name: 'Edits' }));
+    await user.click(screen.getByRole('link', { name: 'Edits' }));
     expect(await screen.findByText('Awaiting upload')).toBeVisible();
     expect(screen.getByText('1:08')).toBeVisible();
     expect(screen.queryByText('0 clips')).toBeNull();

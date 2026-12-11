@@ -1,3 +1,4 @@
+import { MemoryRouter } from 'react-router-dom';
 import { cleanup, render, screen, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
@@ -80,7 +81,7 @@ afterEach(() => {
 it('switches from the timeline, saves a trip, and manages a collection', async () => {
   mockServer();
   const user = userEvent.setup();
-  render(<div id="media-app"><LibraryTimeline token="owner" devices={[]} /></div>);
+  render(<div id="media-app"><MemoryRouter><LibraryTimeline token="owner" devices={[]} /></MemoryRouter></div>);
 
   const trips = screen.getByRole('button', { name: 'Trips' });
   expect(trips).toBeEnabled();
