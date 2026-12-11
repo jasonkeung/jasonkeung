@@ -104,3 +104,15 @@ Keep the previous route available until the replacement passes verification.
    Coordinate any schema reversal or backup restore separately with the
    database operator to protect writes made since deployment. Repeat the smoke
    checks before resuming traffic and job processing.
+
+## Media MCP in Executor
+
+On `jasonkeung-api`, set `MEDIA_MCP_SERVICE_SECRET` through Coolify's secret
+settings and set `MEDIA_OWNER_ID` to the archive owner's UUID. The backend
+starts an internal listener on port `8001` alongside the API on port `8000`.
+Keep port `8001` on the shared `coolify` network without publishing it or
+assigning a proxy route. In Executor, configure the `media` Streamable HTTP
+upstream at `http://jasonkeung-api:8001/mcp` with the header
+`Authorization: Bearer <MEDIA_MCP_SERVICE_SECRET>`. Drive's public API no
+longer exposes `/api/media/mcp`. Agents connect to Executor's authenticated
+`/mcp` endpoint.

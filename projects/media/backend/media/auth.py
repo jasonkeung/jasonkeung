@@ -1,4 +1,6 @@
 import hashlib
+import hmac
+import os
 import re
 from dataclasses import dataclass
 from typing import Annotated, Literal
@@ -16,6 +18,9 @@ from .config import configured_owner_id
 Scope = Literal[
     "ingest:write", "catalog:read", "annotations:write", "edits:write", "media:presign"
 ]
+INTERNAL_MCP_SCOPES: frozenset[str] = frozenset(
+    {"catalog:read", "annotations:write", "edits:write", "media:presign"}
+)
 TOKEN_PREFIX = "dm_"
 _bearer = HTTPBearer(auto_error=False)
 
@@ -43,12 +48,44 @@ def unauthorized() -> HTTPException:
     )
 
 
-def authenticate(credentials: BearerCredentials, db: CatalogDB) -> Principal:
+def configured_mcp_service_secret() -> str | None:
+    return os.getenv("MEDIA_MCP_SERVICE_SECRET", "").strip() or None
+
+
+def _matches_mcp_secret(token: str, secret: str | None) -> bool:
+    return (
+        secret is not None
+        and secret.isascii()
+        and token.isascii()
+        and hmac.compare_digest(token.encode("ascii"), secret.encode("ascii"))
+    )
+
+
+def authenticate_internal_mcp(credentials: BearerCredentials) -> Principal:
+    secret = configured_mcp_service_secret()
+    if secret is None:
+        raise HTTPException(503, "Internal MCP is not configured")
+    if credentials is None or not _matches_mcp_secret(credentials.credentials, secret):
+        raise unauthorized()
+    owner_id = configured_owner_id()
+    if owner_id is None:
+        raise HTTPException(503, "Internal MCP is not configured")
+    return Principal(owner_id, INTERNAL_MCP_SCOPES)
+
+
+InternalMcpAuthenticated = Annotated[Principal, Depends(authenticate_internal_mcp)]
+
+
+def public_token(credentials: BearerCredentials) -> str:
     if credentials is None:
         raise unauthorized()
     token = credentials.credentials
-    if not token.isascii():
+    if not token.isascii() or _matches_mcp_secret(token, configured_mcp_service_secret()):
         raise unauthorized()
+    return token
+
+
+def authenticate(token: Annotated[str, Depends(public_token)], db: CatalogDB) -> Principal:
     if token.startswith(TOKEN_PREFIX):
         if not re.fullmatch(r"dm_[a-zA-Z0-9_-]{43}", token):
             raise unauthorized()

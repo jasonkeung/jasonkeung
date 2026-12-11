@@ -1,6 +1,7 @@
 **
 !requirements.txt
 !main.py
+!serve.py
 !db.py
 !supabase_auth.py
 !media/**

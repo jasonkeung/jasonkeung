@@ -49,7 +49,7 @@ test('shared Python modules and backend migrations select both Media images', ()
 test('other Media changes select only the images they affect', () => {
   check(['projects/media/backend/main.py'], ['lint', 'media', 'image_api', 'images'], ['api']);
   check(['projects/media/worker/backfill_audio.py'], ['lint', 'media', 'image_worker', 'images'], ['worker']);
-  for (const file of ['requirements-ci.txt', 'agent/client.py', 'macos/bundle.py']) {
+  for (const file of ['requirements-ci.txt', 'macos/bundle.py']) {
     check([`projects/media/${file}`], ['lint', 'media']);
   }
 });

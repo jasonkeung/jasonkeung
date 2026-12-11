@@ -169,8 +169,6 @@ jobs:
         working-directory: projects/media/backend
       - run: python -m unittest discover -s worker/tests -v
         working-directory: projects/media
-      - run: python -m unittest discover -s agent/tests -v
-        working-directory: projects/media
       - run: python -m unittest discover -s Tests -v
         working-directory: projects/media/macos
 

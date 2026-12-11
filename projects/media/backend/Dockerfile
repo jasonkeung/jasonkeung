@@ -11,7 +11,7 @@ RUN apt-get update \
 COPY requirements.txt .
 RUN pip install --no-cache-dir -r requirements.txt && useradd --uid 10001 --create-home media
 
-COPY main.py db.py supabase_auth.py ./
+COPY main.py serve.py db.py supabase_auth.py ./
 COPY media/ media/
 COPY migrations/0083_media_people_and_speaker_decisions.sql migrations/
 COPY migrations/0084_media_living_notes_and_multimodal_search.sql migrations/
@@ -24,4 +24,4 @@ COPY wordle/ wordle/
 
 USER 10001
 EXPOSE 8000
-CMD ["uvicorn", "main:app", "--host", "0.0.0.0", "--port", "8000"]
+CMD ["python", "serve.py"]

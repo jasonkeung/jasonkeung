@@ -70,3 +70,14 @@ their jobs. The command checks that the supplied Auth user is the allowlisted
 owner before writing. It preserves exact `<source-prefix>/DCIM/...` keys,
 does not download or upload objects, and leaves SHA-256 unset. A rerun does
 not duplicate catalog rows or jobs.
+
+## Media tools in Executor
+
+Set `MEDIA_MCP_SERVICE_SECRET` and a valid `MEDIA_OWNER_ID` on the backend
+to enable the internal listener started by `python serve.py`.
+`MEDIA_MCP_PORT` defaults to `8001`. Configure the Executor upstream named
+`media` with `http://jasonkeung-api:8001/mcp` and
+`Authorization: Bearer <MEDIA_MCP_SERVICE_SECRET>`. The service principal is
+bound to the configured owner and can read the catalog, write annotations
+and edits, and presign media URLs. The public API on port `8000` does not
+serve `/api/media/mcp`. Drive and macOS sync still use the public REST API.
