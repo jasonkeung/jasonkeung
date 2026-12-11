@@ -89,6 +89,16 @@ OAuth redirect URL and add `https://drive.jasonkeung.com` to the API's
 origin, and its own `com.jasonkeung.dummimedia://auth/callback` redirect.
 Keep the previous route available until the replacement passes verification.
 
+### Edit sharing
+
+Deploy the media API with migration `0088_media_edit_sharing.sql` before using the sharing controls. Existing edits and new renders default to private. The owner opens `?edit=<id>` to manage an edit. Share → Copy viewer link produces a separate playback page.
+
+- Private viewer links (`?watch=<id>`) require sign-in. Invitations match the verified email returned by Supabase Auth using the API's `SUPABASE_URL` and `SUPABASE_ANON_KEY`. The mail button opens a draft for the owner to send.
+- Anyone with the link can watch without signing in. Keep the entire `#key=…` fragment when copying. Treat it as a secret and exclude it from logs and analytics. Resetting the link or changing modes invalidates the key.
+- Public edits also appear at `/?tab=public`. Only the finished render is shared.
+
+Revocation prevents new playback grants. Previously issued playback URLs remain valid for up to five minutes.
+
 ## Verify and roll back
 
 1. Verify web `/healthz`, `/games/wordle`, `/design`, and the Drive root.

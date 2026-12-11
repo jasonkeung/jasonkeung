@@ -6,10 +6,13 @@ import { captureDay, displayDate, formatTimestamp } from './format';
 import { useCaptions, useSyncVideoTrack } from './captions';
 import CaptionsBar from './CaptionsBar';
 import CopyLink from './CopyLink';
+import ShareEdit from './ShareEdit';
 import { editLink, useMediaRoute } from './routes';
 import EditBuilder from './EditBuilder';
 import { Dialog, DialogClose, DialogContent, DialogTitle } from '@jasonkeung/design-system/dialog';
 import { Button } from '@jasonkeung/design-system/button';
+
+const sharingLabels = { private: 'Private', link: 'Anyone with the link', public: 'Public' };
 
 const statusStyles = {
   draft: 'bg-muted text-muted-foreground',
@@ -79,7 +82,7 @@ function CaptionedEditVideo({ token, edit, outputUrl, error }) {
   );
 }
 
-function EditPlayer({ token, editId, summary, close }) {
+function EditPlayer({ token, editId, summary, close, onSharingChange }) {
   const [detail, setDetail] = useState(null);
   const [error, setError] = useState(false);
   const [download, setDownload] = useState('idle');
@@ -140,7 +143,11 @@ function EditPlayer({ token, editId, summary, close }) {
           <EditVideo edit={edit} outputUrl={outputUrl} error={error} />
         )}
         <div className="mt-4 flex flex-wrap items-center gap-2">
-          <CopyLink path={editLink(editId)} />
+          {edit.status === 'ready' && <ShareEdit token={token} edit={edit} onSaved={onSharingChange} />}
+          <div className="flex items-center gap-2">
+            <CopyLink path={editLink(editId)} />
+            <span className="text-xs text-muted-foreground">Owner only</span>
+          </div>
           <Button onClick={downloadMp4} disabled={download === 'requested' || !outputUrl}>
             <Download aria-hidden="true" /> {download === 'requested' ? 'Preparing download…' : 'Download MP4'}
           </Button>
@@ -204,6 +211,10 @@ export default function EditsView({ token }) {
     };
   }, [token, rendering]);
 
+  function onSharingChange(id, mode) {
+    setEdits((rows) => rows?.map((row) => row.id === id ? { ...row, sharing_mode: mode } : row) ?? null);
+  }
+
   function closeBuilder() {
     setBuilding(false);
     newEditButton.current?.focus();
@@ -256,20 +267,28 @@ export default function EditsView({ token }) {
                   <p className="font-medium">{edit.title || 'Untitled cut'}</p>
                   <p className="mt-1 flex flex-wrap items-center gap-2 text-sm text-muted-foreground">
                     <StatusPill status={edit.status} />
+                    {ready && edit.sharing_mode && (
+                      <span>{sharingLabels[edit.sharing_mode]}</span>
+                    )}
                     {clipCount > 0 && <span>{clipCount} clip{clipCount === 1 ? '' : 's'}</span>}
                     {clipCount === 0 && edit.instructions?.source === 'external' && <span>External render</span>}
                     {durationMs > 0 && <span>{formatTimestamp(durationMs)}</span>}
                     <span>{displayDate(captureDay(edit.created_at), true)}</span>
                   </p>
                 </div>
-                {ready ? <Button size="sm" onClick={() => openItem(editLink(edit.id))}><Play aria-hidden="true" /> Play</Button> : <CopyLink path={editLink(edit.id)} />}
+                {ready ? (
+                  <div className="flex flex-wrap items-center gap-2">
+                    <ShareEdit token={token} edit={edit} onSaved={onSharingChange} />
+                    <Button size="sm" onClick={() => openItem(editLink(edit.id))}><Play aria-hidden="true" /> Play</Button>
+                  </div>
+                ) : <CopyLink path={editLink(edit.id)} />}
               </li>
             );
           })}
         </ul>
       )}
       {itemId && <EditPlayer key={itemId} token={token} editId={itemId}
-        summary={edits?.find((row) => row.id === itemId)} close={closeItem} />}
+        summary={edits?.find((row) => row.id === itemId)} close={closeItem} onSharingChange={onSharingChange} />}
     </div>
   );
 }

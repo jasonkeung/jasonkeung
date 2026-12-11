@@ -13,7 +13,7 @@ from psycopg import Connection
 
 from backend.media.storage import Blob
 from worker.jobs.edit_overlays import Overlay, prepare_overlays, video_args
-from worker.jobs.edit_render import _max_resolution, render_edit
+from worker.jobs.edit_render import _max_resolution, _segment_command, render_edit
 from worker.jobs.handlers import generate_proxy
 from worker.jobs.source import MediaError, probe
 from worker.jobs.transcribe import (
@@ -650,6 +650,15 @@ class RenderEditTest(TestCase):
         with self.assertRaisesRegex(MediaError, "exceed segment pixel limit"):
             video_args(0, "null", layers, 0, 60, 1)
         self.assertEqual(video_args(0, "null", layers, 60, 30, 1), ["-map", "0:0", "-vf", "null"])
+
+    def test_large_segments_limit_encoder_buffering_without_resizing(self):
+        for width, height in [(3840, 2160), (2160, 3840), (1280, 720)]:
+            command = _segment_command(
+                self.scratch / "source.mp4", {"streams": [{"codec_type": "video", "index": 0}]},
+                {"start_ms": 0, "end_ms": 1000}, 30, width, height, self.scratch / "clip.mov", [], 0,
+            )
+            self.assertIn(f"scale={width}:{height}:", command[command.index("-vf") + 1])
+            self.assertEqual("zerolatency" in command, max(width, height) == 3840)
 
     def test_original_resolution_uses_display_rotation(self):
         info = {"streams": [{

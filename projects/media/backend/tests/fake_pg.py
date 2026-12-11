@@ -85,6 +85,7 @@ class FakePostgres:
             "SELECT pg_advisory_xact_lock(", "alter table public.media_speakers ",
             "create table if not exists public.media_asset_notes ",
             "create table if not exists public.media_person_portraits ",
+            "create table if not exists public.media_edit_sharing ",
         )):
             return FakeCursor([])
         if sql.startswith("WITH vector_candidates AS"):
@@ -97,6 +98,17 @@ class FakePostgres:
             return FakeCursor([
                 {"id": row["id"]} for row in self.tables["media_assets"]
                 if row["owner_id"] == owner and row["id"] in ids
+            ])
+
+        if sql.startswith("SELECT e.id, e.title, e.duration_ms FROM media_edits e JOIN media_edit_sharing"):
+            shared = {
+                row["edit_id"] for row in self.tables["media_edit_sharing"]
+                if row["owner_id"] == args[0] and row["mode"] == "public"
+            }
+            return FakeCursor([
+                self._project(row, "id, title, duration_ms") for row in self.tables["media_edits"]
+                if row["owner_id"] == args[0] and row["id"] in shared
+                and row["status"] == "ready" and row.get("output_storage_key")
             ])
 
         if sql.startswith("SELECT a.id, a.captured_at, a.metadata, d.storage_key AS thumbnail_key"):

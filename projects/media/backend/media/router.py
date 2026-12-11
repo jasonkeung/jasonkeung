@@ -2580,6 +2580,14 @@ def list_edits(
             (str(principal.owner_id), limit + 1, offset),
         ).fetchall()
     ]
+    if principal.scopes is None and rows:
+        access = db.execute(
+            "SELECT edit_id, mode FROM media_edit_sharing WHERE owner_id = %s AND edit_id = ANY(%s::uuid[])",
+            (str(principal.owner_id), [str(row["id"]) for row in rows[:limit]]),
+        ).fetchall()
+        modes = {str(item["edit_id"]): item["mode"] for item in access}
+        for row in rows[:limit]:
+            row["sharing_mode"] = modes.get(str(row["id"]), "private")
     return {
         "edits": rows[:limit],
         "next_offset": offset + limit if len(rows) > limit else None,

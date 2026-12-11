@@ -6,6 +6,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from connections.routes import router as connections_router
 from media.resources import lifespan
 from media.router import router
+from media.sharing import router as sharing_router
 from wordhunt.routes import router as wordhunt_router
 from wordle.routes import router as wordle_router
 
@@ -25,6 +26,7 @@ app.add_middleware(
     max_age=86400,
 )
 app.include_router(router, prefix="/api/media")
+app.include_router(sharing_router, prefix="/api/media")
 app.include_router(connections_router, prefix="/connections")
 app.include_router(wordhunt_router, prefix="/wordhunt")
 app.include_router(wordle_router, prefix="/wordle")

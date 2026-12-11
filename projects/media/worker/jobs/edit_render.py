@@ -118,6 +118,11 @@ def _segment_command(
         f"scale={width}:{height}:force_original_aspect_ratio=decrease:force_divisible_by=2,"
         f"pad={width}:{height}:(ow-iw)/2:(oh-ih)/2,setsar=1"
     )
+    # The default x264 lookahead alone can exhaust the 1 GiB worker at 4K.
+    encoder = (
+        ["-tune", "zerolatency", "-refs", "2", "-crf", "20"]
+        if width * height > 1920 * 1080 else ["-crf", "23"]
+    )
     # Keep audio uncompressed until the final mux to pay AAC encoder delay only once.
     return [
         *command,
@@ -129,7 +134,7 @@ def _segment_command(
             f"afade=t=in:ns={fade},afade=t=out:ss={samples - fade}:ns={fade}"
         ),
         "-c:v", "libx264", "-pix_fmt", "yuv420p", "-threads", "2",
-        "-preset", "fast", "-crf", "23", "-c:a", "pcm_s16le", "-ac", "2",
+        "-preset", "fast", *encoder, "-c:a", "pcm_s16le", "-ac", "2",
         str(output),
     ]
 

@@ -18,6 +18,7 @@ COPY migrations/0084_media_living_notes_and_multimodal_search.sql migrations/
 COPY migrations/0085_media_voiceprints_and_inbox.sql migrations/
 COPY migrations/0086_media_collections_and_priority.sql migrations/
 COPY migrations/0087_media_visual_people.sql migrations/
+COPY migrations/0088_media_edit_sharing.sql migrations/
 COPY connections/ connections/
 COPY wordhunt/ wordhunt/
 COPY wordle/ wordle/
