@@ -2,7 +2,7 @@ FROM python:3.12-slim-bookworm
 LABEL org.opencontainers.image.source="https://github.com/jasonkeung/jasonkeung"
 
 RUN apt-get update \
-    && apt-get install -y --no-install-recommends ffmpeg libgomp1 \
+    && apt-get install -y --no-install-recommends ffmpeg libgomp1 fonts-noto-cjk \
     && rm -rf /var/lib/apt/lists/* \
     && useradd --system --uid 10001 --no-create-home mediaworker
 

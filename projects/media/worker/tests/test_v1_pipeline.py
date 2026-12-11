@@ -7,12 +7,15 @@ from unittest.mock import MagicMock, patch
 from uuid import UUID
 
 import httpx
+import numpy as np
+from PIL import Image
 from psycopg import Connection
 
 from backend.media.storage import Blob
+from worker.jobs.edit_overlays import Overlay, prepare_overlays, video_args
 from worker.jobs.edit_render import _max_resolution, render_edit
 from worker.jobs.handlers import generate_proxy
-from worker.jobs.source import probe
+from worker.jobs.source import MediaError, probe
 from worker.jobs.transcribe import (
     DeepgramTranscriber,
     OpenAIEmbedder,
@@ -557,6 +560,96 @@ class RenderEditTest(TestCase):
         duration = float(info["format"]["duration"])
         self.assertAlmostEqual(duration, 2.5, delta=0.034)
         self.assertAlmostEqual(queue.edits[EDIT_ID]["duration_ms"], duration * 1000, delta=1)
+
+    def test_timed_layers_cross_cuts_and_keep_alpha_and_sound(self):
+        queue, store = FakeQueue(), FakeBlobStore()
+        for asset_id, color in [(ASSET_ID_1, "red"), (ASSET_ID_2, "blue")]:
+            source = self.scratch / f"{color}.mp4"
+            command = ["ffmpeg", "-v", "error", "-f", "lavfi", "-i", f"color={color}:s=320x180:r=30:d=1"]
+            if asset_id == ASSET_ID_1:
+                command.extend(["-f", "lavfi", "-i", "sine=frequency=600:duration=1", "-c:a", "aac"])
+            subprocess.run([*command, "-c:v", "libx264", str(source)], check=True)
+            register_asset(queue, store, asset_id, source.read_bytes(), "video", source.name)
+
+        logo = self.scratch / "logo.png"
+        with Image.new("RGBA", (90, 160), (0, 255, 0, 255)) as image:
+            image.paste((0, 0, 0, 0), (0, 0, 90, 80))
+            exif = Image.Exif()
+            exif[274] = 6
+            image.save(logo, exif=exif)
+        register_asset(queue, store, UUID(int=4), logo.read_bytes(), "image", logo.name)
+        clips = [
+            {"asset_id": str(asset_id), "start_ms": 0, "end_ms": 1000}
+            for asset_id in (ASSET_ID_1, ASSET_ID_2)
+        ]
+        layers = [
+            {"kind": "image", "asset_id": str(UUID(int=4)), "x": 0, "y": 0, "width": 0.5,
+             "start_ms": 500, "end_ms": 1500},
+            {"kind": "text", "text": "Meals: 100% '[];\n香港", "x": 0, "y": 0, "width": 0.75,
+             "font_size": 0.16, "color": "white", "background": "black", "start_ms": 900, "end_ms": 1100},
+        ]
+        edit = {"instructions": {"clips": clips, "quality": "original", "overlays": layers}}
+        queue.edits[EDIT_ID] = edit
+        render_edit(queue, store, make_job("render_edit", edit_id=EDIT_ID), edit, self.scratch)
+        output = self.scratch / "render.mp4"
+        video, audio = probe(output)["streams"]
+        for stream in (video, audio):
+            self.assertAlmostEqual(float(stream["duration"]), 2, delta=0.017)
+
+        rgb = subprocess.check_output(["ffmpeg", "-v", "error", "-i", str(output), "-pix_fmt", "rgb24", "-f", "rawvideo", "-"])
+        pixels = np.frombuffer(rgb, dtype=np.uint8).reshape((-1, 180, 320, 3))
+        self.assertEqual(len(pixels), 60)
+        for frame in [14, 15, 26, 27, 29, 30, 32, 33, 44, 45]:
+            image = pixels[frame]
+            base_color = 0 if frame < 30 else 2
+            self.assertGreater(image[84, 130, base_color], 240)
+            self.assertGreater(image[84, 30, 1 if 15 <= frame < 45 else base_color], 240)
+            self.assertEqual(bool((image.min(axis=2) > 220).any()), 27 <= frame < 33)
+            if 27 <= frame < 33:
+                self.assertLess(image[2, 2].max(), 20)
+
+        pcm = subprocess.check_output([
+            "ffmpeg", "-v", "error", "-i", str(output), "-ac", "1", "-ar", "48000", "-f", "s16le", "-"
+        ])
+        samples = memoryview(pcm).cast("h")
+        self.assertGreater(max(map(abs, samples[24000:36000])), 1000)
+        self.assertLess(max(map(abs, samples[60000:84000])), 10)
+
+    def test_image_overlay_requires_owners_verified_bounded_image(self):
+        queue, store = FakeQueue(), FakeBlobStore()
+        job = make_job("render_edit", edit_id=EDIT_ID)
+        item = {"kind": "image", "asset_id": str(ASSET_ID_2), "x": 0, "y": 0, "width": 1,
+                "start_ms": 0, "end_ms": 1000}
+        queue.asset_by_id = MagicMock(wraps=queue.asset_by_id)
+
+        def prepare():
+            prepare_overlays(queue, store, job, self.scratch, [item], 320, 180, 30)
+
+        with self.assertRaisesRegex(MediaError, "overlay image missing"):
+            prepare()
+        queue.asset_by_id.assert_called_once_with(OWNER, ASSET_ID_2)
+        register_asset(queue, store, ASSET_ID_2, b"video", "video", "clip.mp4")
+        with self.assertRaisesRegex(MediaError, "overlay image missing"):
+            prepare()
+        register_asset(queue, store, ASSET_ID_2, b"png", "image", "logo.png")
+        queue.assets[ASSET_ID_2]["etag"] = "stale"
+        with self.assertRaisesRegex(MediaError, "missing or changed"):
+            prepare()
+        queue.assets[ASSET_ID_2]["size_bytes"] = 65 * 1024**2
+        with self.assertRaisesRegex(MediaError, "exceeds size limit"):
+            prepare()
+
+    def test_overlay_budget_is_scoped_to_each_encoded_segment(self):
+        layers = [
+            Overlay(self.scratch / f"{index}.png", 0, 0, index * 30, (index + 1) * 30, 3840 * 2160)
+            for index in range(2)
+        ]
+        first = video_args(0, "null", layers, 0, 30, 1)
+        self.assertIn(str(layers[0].path), first)
+        self.assertNotIn(str(layers[1].path), first)
+        with self.assertRaisesRegex(MediaError, "exceed segment pixel limit"):
+            video_args(0, "null", layers, 0, 60, 1)
+        self.assertEqual(video_args(0, "null", layers, 60, 30, 1), ["-map", "0:0", "-vf", "null"])
 
     def test_original_resolution_uses_display_rotation(self):
         info = {"streams": [{

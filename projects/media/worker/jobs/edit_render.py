@@ -5,6 +5,7 @@ from uuid import UUID
 from backend.media.storage import BlobStore, StorageError
 
 from ..queue import Job, MediaQueue
+from .edit_overlays import Overlay, prepare_overlays, video_args
 from .proxy import has_audio_stream
 from .source import (
     RANGE_BYTES,
@@ -94,7 +95,8 @@ def _max_resolution(infos: list[dict]) -> tuple[int, int]:
 
 
 def _segment_command(
-    source: Path, info: dict, clip: dict, frames: int, width: int, height: int, output: Path
+    source: Path, info: dict, clip: dict, frames: int, width: int, height: int, output: Path,
+    overlays: list[Overlay], first_frame: int,
 ) -> list[str]:
     stream = video_stream(info)
     duration_ms = clip["end_ms"] - clip["start_ms"]
@@ -107,19 +109,21 @@ def _segment_command(
         *input_args(source),
     ]
     audio = "0:a:0"
-    if not has_audio_stream(info):
+    has_audio = has_audio_stream(info)
+    if not has_audio:
         command.extend(["-f", "lavfi", "-i", f"anullsrc=cl=stereo:r={SAMPLE_RATE}"])
         audio = "1:a:0"
+    filters = (
+        f"fps={FPS}:start_time=0,tpad=stop_mode=clone:stop=-1,trim=end_frame={frames},"
+        f"scale={width}:{height}:force_original_aspect_ratio=decrease:force_divisible_by=2,"
+        f"pad={width}:{height}:(ow-iw)/2:(oh-ih)/2,setsar=1"
+    )
     # Keep audio uncompressed until the final mux to pay AAC encoder delay only once.
     return [
         *command,
-        "-map", f"0:{stream['index']}", "-map", audio,
+        *video_args(stream["index"], filters, overlays, first_frame, frames, first_input=1 if has_audio else 2),
+        "-map", audio,
         "-map_metadata", "-1", "-map_chapters", "-1",
-        "-vf", (
-            f"fps={FPS}:start_time=0,tpad=stop_mode=clone:stop=-1,trim=end_frame={frames},"
-            f"scale={width}:{height}:force_original_aspect_ratio=decrease:force_divisible_by=2,"
-            f"pad={width}:{height}:(ow-iw)/2:(oh-ih)/2,setsar=1"
-        ),
         "-af", (
             f"aresample={SAMPLE_RATE}:async=1:first_pts=0,apad=whole_len={samples},atrim=end_sample={samples},"
             f"afade=t=in:ns={fade},afade=t=out:ss={samples - fade}:ns={fade}"
@@ -131,7 +135,8 @@ def _segment_command(
 
 
 def _render_segments(
-    clips: list[dict], sources: list[Path], infos: list[dict], width: int, height: int, output: Path
+    clips: list[dict], sources: list[Path], infos: list[dict], width: int, height: int, output: Path,
+    overlays: list[Overlay],
 ) -> None:
     deadline = monotonic() + 3600
     manifest = output.parent / "segments.ffconcat"
@@ -146,10 +151,10 @@ def _render_segments(
         duration = video_stream(info).get("duration") or info["format"]["duration"]
         if frames <= 0 or clip["end_ms"] > float(duration) * 1000 + 100:
             raise MediaError("invalid clip window")
-        frame_count = end_frame
         segment = output.parent / f"clip_{index}.mov"
         ensure_space(output.parent, frames * (SAMPLE_RATE // FPS) * 4)
-        command = _segment_command(source, info, clip, frames, width, height, segment)
+        command = _segment_command(source, info, clip, frames, width, height, segment, overlays, frame_count)
+        frame_count = end_frame
         run_media(command, max(0, int(deadline - monotonic())))
         if index == last_use[source]:
             source.unlink()
@@ -187,7 +192,10 @@ def render_edit(
         else:
             width, height = PROXY_WIDTH, PROXY_HEIGHT
         output = scratch / "render.mp4"
-        _render_segments(clips, sources, infos, width, height, output)
+        overlays = prepare_overlays(
+            queue, store, job, scratch, edit["instructions"].get("overlays", []), width, height, FPS
+        )
+        _render_segments(clips, sources, infos, width, height, output, overlays)
         info = probe(output)
         video_stream(info)
         duration_ms = int(round(float(info["format"]["duration"]) * 1000))

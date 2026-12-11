@@ -35,3 +35,53 @@ Add a custom MCP app named `media` in Executor with Streamable HTTP URL
 the Media backend. Executor reaches the internal listener over the shared
 `coolify` network. Keep the listener off public ingress. Drive's public API
 no longer serves `/api/media/mcp`. Connect agents through Executor's `/mcp`.
+
+### Editing with Media
+
+Use the `tools.media` namespace through Executor. Times are milliseconds.
+A short highlight cut can be built and checked as follows.
+
+1. Find candidate moments with `search_media`. Use both visual and transcript
+   searches. Check `get_asset` for duration and proxy readiness.
+2. Call `review_media` with one `asset_id` and a window around the moment.
+   The result includes timestamped JPEG frames and matching mono WAV audio
+   when present. Try `frames: 1` for a larger still at the window midpoint.
+   Use `get_transcript` to refine speech boundaries.
+3. Pass ordered source windows to `plan_edit` with `target_ms: 60000`.
+   Inspect missing proxies, estimated cuts through speech, and
+   `over_target_ms` (negative means time to spare). Planning writes nothing.
+4. Send the clips and optional layers to `create_edit` without `target_ms`.
+   Keep the default proxy quality while iterating. Check `get_edit` for
+   readiness and use `drive_url` for a private link.
+5. Call `review_media` with the ready `edit_id`. Four 15-second windows cover
+   a minute. Sample more densely at joins, for example 12 frames across
+   2 seconds. The returned source windows map the selection to zero-based
+   clip indices and original timestamps. Review blocks contain private
+   media. Use the MCP client's image and audio support to inspect them.
+6. Try an `edit_id` and a splice in `plan_edit`, then send the same change to
+   `revise_edit`. Each revision creates a new render linked to its parent.
+   To export from the originals, revise with `quality: "original"`.
+   Uploaded external renders can be reviewed but lack an editable timeline.
+
+For example, replace the second clip and set a title over the first two
+seconds of the assembled cut. Substitute actual Drive IDs.
+
+```json
+{
+  "edit_id": "<previous edit UUID>",
+  "splice": {
+    "index": 1,
+    "delete_count": 1,
+    "insert": [{"asset_id": "<video UUID>", "start_ms": 4200, "end_ms": 7900}]
+  },
+  "overlays": [
+    {"kind": "text", "text": "Hanoi", "start_ms": 0, "end_ms": 2000, "x": 0.06, "y": 0.75},
+    {"kind": "image", "asset_id": "<image UUID>", "start_ms": 2000, "end_ms": 3500, "x": 0.65, "y": 0.08, "width": 0.28}
+  ]
+}
+```
+
+Omit `overlays` to inherit all layers at their original timeline times, or
+send an empty array to clear them. For a reorder, pass a full replacement
+`clips` list instead of a splice. See the [worker limits](../media/worker/README.md)
+for image formats, dimensions, and placement.

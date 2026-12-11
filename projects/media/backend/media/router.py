@@ -184,11 +184,66 @@ class CaptionOptions(Input):
     exclude_background: bool = True
 
 
+def edit_frame(ms: int) -> int:
+    return (ms * 30 + 500) // 1000
+
+
+class OverlayPlacement(Input):
+    start_ms: int = Field(ge=0, description="Start on the assembled timeline, in milliseconds.")
+    end_ms: int = Field(gt=0, description="Exclusive end on the assembled timeline.")
+    x: float = Field(default=0.1, ge=0, lt=1, description="Left edge as a fraction of frame width.")
+    y: float = Field(default=0.1, ge=0, le=0.99, description="Top edge as a fraction of frame height.")
+    width: float = Field(default=0.8, ge=0.05, le=1, description="Maximum fraction of frame width.")
+
+    @model_validator(mode="after")
+    def check_placement(self):
+        if edit_frame(self.end_ms) <= edit_frame(self.start_ms):
+            raise ValueError("Overlay must span at least one frame at 30 fps")
+        if self.x + self.width > 1:
+            raise ValueError("Overlay x + width must be at most 1")
+        return self
+
+
+class TextOverlay(OverlayPlacement):
+    kind: Literal["text"]
+    text: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=240)]
+    font_size: float = Field(default=0.055, ge=0.02, le=0.2, description="Fraction of frame height.")
+    color: Literal["white", "black"] = "white"
+    background: Literal["black", "white", "none"] = "black"
+
+    @model_validator(mode="after")
+    def check_text(self):
+        if self.color == self.background or any(ord(char) < 32 and char != "\n" for char in self.text):
+            raise ValueError("Use contrasting text and background colors and plain text with optional newlines")
+        return self
+
+
+class ImageOverlay(OverlayPlacement):
+    kind: Literal["image"]
+    asset_id: UUID = Field(description="A verified image in this Drive, up to 64 MiB.")
+
+
+Overlay = Annotated[TextOverlay | ImageOverlay, Field(discriminator="kind")]
+
+
 class EditCreate(Input):
     title: TITLE
     clips: list[Clip] = Field(min_length=1, max_length=100)
     captions: CaptionOptions = Field(default_factory=CaptionOptions)
     quality: Literal["proxy", "original"] = "proxy"
+    overlays: list[Overlay] = Field(default_factory=list, max_length=16)
+
+    @model_validator(mode="after")
+    def check_timeline(self):
+        duration = 0
+        for index, clip in enumerate(self.clips):
+            end = duration + clip.end_ms - clip.start_ms
+            if edit_frame(end) <= edit_frame(duration):
+                raise ValueError(f"Clip {index} must span at least one frame at 30 fps")
+            duration = end
+        if any(layer.end_ms > duration for layer in self.overlays):
+            raise ValueError("Overlay extends past the edit duration")
+        return self
 
 
 class SpeakerProfile(Input):
@@ -473,17 +528,7 @@ def _with_derivatives(
     if not rows:
         return rows
     asset_ids = [str(row["id"]) for row in rows]
-    derivatives = db.execute(
-        """
-        SELECT asset_id, kind, status, storage_key
-        FROM media_derivatives
-        WHERE owner_id = %s
-          AND asset_id = ANY(%s::uuid[])
-          AND kind = ANY(%s)
-        """,
-        (str(principal.owner_id), asset_ids, list(kinds)),
-    ).fetchall()
-    by_asset_kind = {(str(row["asset_id"]), row["kind"]): row for row in derivatives}
+    by_asset_kind = derivative_rows(db, principal, asset_ids, kinds)
     store = None
     for asset in rows:
         asset["derivatives"] = {}
@@ -497,6 +542,20 @@ def _with_derivatives(
                 url = store.presign_get(derivative["storage_key"], expires_in=GET_TTL)
             asset["derivatives"][kind] = {"status": derivative["status"], "url": url}
     return rows
+
+
+def derivative_rows(db, principal, asset_ids, kinds):
+    derivatives = db.execute(
+        """
+        SELECT asset_id, kind, status, storage_key
+        FROM media_derivatives
+        WHERE owner_id = %s
+          AND asset_id = ANY(%s::uuid[])
+          AND kind = ANY(%s)
+        """,
+        (str(principal.owner_id), asset_ids, list(kinds)),
+    ).fetchall()
+    return {(str(row["asset_id"]), row["kind"]): row for row in derivatives}
 
 
 CollectionKind = Literal["collection", "trip"]
@@ -2358,22 +2417,32 @@ def update_utterance(
     return utterance
 
 
+def validate_edit_sources(data: EditCreate, principal: Principal, db):
+    assets = {asset_id: _asset(db, principal, asset_id) for asset_id in dict.fromkeys(c.asset_id for c in data.clips)}
+    for index, clip in enumerate(data.clips):
+        asset = assets[clip.asset_id]
+        if asset["media_type"] != "video":
+            raise HTTPException(422, f"Clip {index} must be a video")
+        seconds = (asset.get("metadata") or {}).get("duration_sec")
+        if isinstance(seconds, (float, int)) and seconds > 0 and clip.end_ms > seconds * 1000 + 100:
+            raise HTTPException(422, f"Clip {index} exceeds source duration of {round(seconds * 1000)} ms")
+    for layer in data.overlays:
+        if isinstance(layer, ImageOverlay):
+            image = _asset(db, principal, layer.asset_id)
+            if image["media_type"] != "image" or image["status"] != "verified" or image["size_bytes"] > 64 * 1024**2:
+                raise HTTPException(422, "Overlay requires a verified Drive image up to 64 MiB")
+
+
 @router.post("/edits", status_code=201)
 def create_edit(data: EditCreate, principal: EditWriter, db: CatalogDB):
-    for clip in data.clips:
-        _asset(db, principal, clip.asset_id)
-    instructions = {
-        "clips": [
-            {
-                "asset_id": str(clip.asset_id),
-                "start_ms": clip.start_ms,
-                "end_ms": clip.end_ms,
-            }
-            for clip in data.clips
-        ],
-        "captions": data.captions.model_dump(),
-        "quality": data.quality,
-    }
+    return enqueue_edit(data, principal, db)
+
+
+def enqueue_edit(data: EditCreate, principal: Principal, db, *, parent_edit_id: UUID | None = None):
+    validate_edit_sources(data, principal, db)
+    instructions = data.model_dump(mode="json", exclude={"title"})
+    if parent_edit_id is not None:
+        instructions["parent_edit_id"] = str(parent_edit_id)
     with db.transaction():
         edit = dict(
             db.execute(
