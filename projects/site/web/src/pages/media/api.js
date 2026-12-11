@@ -9,7 +9,7 @@ export async function mediaRequest(token, path, { method = 'GET', body, signal }
     credentials: 'omit',
     redirect: 'error',
     headers: {
-      Authorization: `Bearer ${token}`,
+      ...(token && { Authorization: `Bearer ${token}` }),
       ...(body && !multipart && { 'Content-Type': 'application/json' }),
     },
     ...(body && { body: multipart ? body : JSON.stringify(body) }),

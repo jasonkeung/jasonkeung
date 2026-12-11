@@ -5,6 +5,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { toast } from '@jasonkeung/design-system/toast';
 import Site from '@/App';
 import MediaApp from '../App';
+import { sharedEditUrl } from '../routes';
 
 const { auth, supabase } = vi.hoisted(() => ({
   auth: { signInWithGoogle: vi.fn(), signOut: vi.fn() },
@@ -130,6 +131,84 @@ describe('Media', () => {
     await waitFor(() => expect(supabase.auth.onAuthStateChange).toHaveBeenCalled());
     return app;
   }
+
+  const film = { id: 'film', title: 'The Eighth Floor', duration_ms: 60002 };
+  const playable = { ...film, output_url: `${storage}/film.mp4`, expires_in: 300 };
+
+  it('shows only public films and plays one without authentication or library requests', async () => {
+    endpoints((route) => {
+      if (route === '/shared/edits') return reply({ edits: [film] });
+      if (route === '/shared/edits/film') return reply(playable);
+    });
+    await drive('/');
+    session(null);
+    const user = userEvent.setup();
+    await user.click(screen.getByRole('link', { name: 'Browse public films' }));
+    await user.click(await screen.findByRole('link', { name: /The Eighth Floor/ }));
+    expect(await screen.findByLabelText(film.title)).toHaveAttribute('src', playable.output_url);
+    expect(screen.getByText('1:00')).toBeVisible();
+    expect(window.location.search).toBe('?watch=film');
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+    for (const [, options] of fetchMock.mock.calls) expect(options.headers).not.toHaveProperty('Authorization');
+  });
+
+  it('keeps link keys out of request URLs and rechecks access if playback expires', async () => {
+    const key = 'x'.repeat(43);
+    const url = new URL(sharedEditUrl('film', key));
+    expect(url.search).toBe('?watch=film');
+    expect(url.hash).toBe(`#key=${key}`);
+    let revoked = false;
+    endpoints((route) => {
+      if (route === '/shared/edits/film') return revoked ? reply({}, 401) : reply(playable);
+    });
+    await drive(url.search + url.hash);
+    session(null);
+    const video = await screen.findByLabelText(film.title);
+    const [request, options] = fetchMock.mock.calls[0];
+    expect(request).not.toContain(key);
+    expect(options.method).toBe('POST');
+    expect(JSON.parse(options.body)).toEqual({ token: key });
+    revoked = true;
+    fireEvent.error(video);
+    await userEvent.click(screen.getByRole('button', { name: 'Reload film' }));
+    expect(await screen.findByText('Access required')).toBeVisible();
+    expect(screen.queryByText(film.title)).toBeNull();
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+  });
+
+  it('restores only the invited film after OAuth without requesting library access', async () => {
+    endpoints((route, params, options) => {
+      if (route === '/shared/edits/film') {
+        return options.headers.Authorization === 'Bearer invited' ? reply(playable) : reply({}, 401);
+      }
+    });
+    const first = await drive('/?watch=film&video=clip');
+    session(null);
+    await userEvent.click(await screen.findByRole('button', { name: 'Sign in with Google' }));
+    expect(sessionStorage.getItem('media.returnSearch')).toBe('?watch=film');
+    expect(auth.signInWithGoogle).toHaveBeenCalledWith(`${window.location.origin}/`);
+    first.unmount();
+    supabase.auth.onAuthStateChange.mockClear();
+    await drive('/');
+    session({ access_token: 'invited', user: { id: 'guest' } });
+    expect(await screen.findByLabelText(film.title)).toHaveAttribute('src', playable.output_url);
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+    expect(screen.queryByRole('button', { name: 'Download MP4' })).toBeNull();
+    session(null);
+    expect(await screen.findByText('Access required')).toBeVisible();
+    expect(screen.queryByLabelText(film.title)).toBeNull();
+  });
+
+  it('offers account switching on denied private invites and hides the title', async () => {
+    endpoints((route) => route === '/shared/edits/film' ? reply({}, 403) : undefined);
+    await drive('/?watch=film');
+    session({ access_token: 'denied', user: { id: 'other', email: 'other@example.test' } });
+    expect(await screen.findByText(/other@example\.test/)).toHaveAttribute('role', 'alert');
+    expect(screen.queryByText(film.title)).toBeNull();
+    await userEvent.click(screen.getByRole('button', { name: 'Sign out' }));
+    expect(auth.signOut).toHaveBeenCalledOnce();
+    expect(fetchMock).toHaveBeenCalledOnce();
+  });
 
   it('restores a private video outside the first page after Google sign-in', async () => {
     const user = userEvent.setup();

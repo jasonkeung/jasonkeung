@@ -6,6 +6,8 @@ import { useSupabase } from '@/contexts/SupabaseContext';
 import { Link, useLocation, useNavigate } from 'react-router-dom';
 import { mediaSearch, useMediaRoute } from './routes';
 import { mediaRequest } from './api';
+import GoogleSignIn from './GoogleSignIn';
+import SharedEdits from './SharedEdits';
 import CameraBanner from './CameraBanner';
 import EditsView from './EditsView';
 import LibraryTimeline from './LibraryTimeline';
@@ -16,21 +18,6 @@ const PeopleView = lazy(() => import('./PeopleView'));
 const heading = 'font-(family-name:--font-display) font-semibold tracking-tight uppercase';
 
 function SignedOut({ signIn }) {
-  const [opening, setOpening] = useState(false);
-  const [failed, setFailed] = useState(false);
-
-  async function openSignIn() {
-    setOpening(true);
-    setFailed(false);
-    try {
-      await signIn();
-    } catch {
-      setFailed(true);
-    } finally {
-      setOpening(false);
-    }
-  }
-
   return (
     <main className="grid min-h-dvh place-items-center p-5">
       <Card className="w-full max-w-sm p-8 text-center">
@@ -38,10 +25,8 @@ function SignedOut({ signIn }) {
           <Images aria-hidden="true" className="mx-auto mb-5 size-10 text-(--accent-primary-hover)" />
           <h1 className={`${heading} text-5xl`}>Media</h1>
           <p className="mt-3 text-muted-foreground">A private library for your photos and videos.</p>
-          <Button size="lg" className="mt-6" onClick={openSignIn} disabled={opening}>
-            {opening ? 'Opening Google…' : 'Sign in with Google'}
-          </Button>
-          {failed && <p className="mt-3 text-sm text-destructive" role="alert">Could not sign in. Try again.</p>}
+          <div className="mt-6"><GoogleSignIn signIn={signIn} /></div>
+          <p className="mt-5 text-sm"><Link className="underline" to="?tab=public">Browse public films</Link></p>
         </CardContent>
       </Card>
     </main>
@@ -93,6 +78,7 @@ function SignedIn({ token, bridge, signOut }) {
             <Button variant={view === 'edits' ? 'secondary' : 'ghost'} aria-current={view === 'edits' ? 'page' : undefined} render={<Link to={pathFor('edits')} />}>
               <Clapperboard aria-hidden="true" /> Edits
             </Button>
+            <Button variant="ghost" render={<Link to="?tab=public" />}>Public films</Button>
             <Button variant={view === 'people' ? 'secondary' : 'ghost'} aria-current={view === 'people' ? 'page' : undefined} render={<Link to={pathFor('people')} />}>
               <Users aria-hidden="true" /> People
             </Button>
@@ -126,15 +112,27 @@ export default function MediaApp({ returnPath = '/' }) {
   const [container, setContainer] = useState(null);
   const bridge = window.dummiMacBridge;
   const { search } = useLocation();
+  const route = mediaSearch(search);
   const navigate = useNavigate();
   const returnKey = 'media.returnSearch';
+  const [pendingReturn] = useState(() => {
+    if (bridge || route.search) return '';
+    try {
+      return mediaSearch(sessionStorage.getItem(returnKey)).search;
+    } catch {
+      return '';
+    }
+  });
+  const [restoring, setRestoring] = useState(Boolean(pendingReturn && !route.search));
 
   useEffect(() => {
     if (!session?.access_token || bridge) return;
-    const saved = mediaSearch(sessionStorage.getItem(returnKey)).search;
-    sessionStorage.removeItem(returnKey);
-    if (saved && !mediaSearch(search).search) navigate({ search: saved }, { replace: true });
-  }, [session, search, navigate, bridge]);
+    if (restoring) {
+      sessionStorage.removeItem(returnKey);
+      setRestoring(false);
+      if (!route.search) navigate({ search: pendingReturn }, { replace: true });
+    }
+  }, [session, route.search, navigate, bridge, restoring, pendingReturn]);
 
   useEffect(() => {
     const { data: { subscription } } = supabase.auth.onAuthStateChange((_event, current) => setSession(current));
@@ -180,8 +178,10 @@ export default function MediaApp({ returnPath = '/' }) {
       <meta name="description" content="Media is your private library for photos and videos." />
       <meta name="application-name" content="Media" />
       {container && <Toaster container={container} side="bottom" align="center" />}
-      {session === undefined ? <main className="grid min-h-dvh place-items-center"><p role="status">Opening your library…</p></main>
-        : session?.access_token ? <SignedIn key={session.user?.id} token={session.access_token} bridge={bridge} signOut={signOut} />
+      {session === undefined || (session?.access_token && restoring) ? <main className="grid min-h-dvh place-items-center"><p role="status">Opening your library…</p></main>
+        : route.view === 'watch' || route.view === 'public' ? (
+          <SharedEdits editId={route.itemId} session={session} signIn={signIn} signOut={signOut} />
+        ) : session?.access_token ? <SignedIn key={session.user?.id} token={session.access_token} bridge={bridge} signOut={signOut} />
           : <SignedOut signIn={signIn} />}
     </div>
   );

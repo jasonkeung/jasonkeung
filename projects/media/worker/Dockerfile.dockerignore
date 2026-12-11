@@ -17,6 +17,7 @@
 !backend/migrations/0085_media_voiceprints_and_inbox.sql
 !backend/migrations/0086_media_collections_and_priority.sql
 !backend/migrations/0087_media_visual_people.sql
+!backend/migrations/0088_media_edit_sharing.sql
 !backend/media/voiceprints.py
 !backend/media/faceprints.py
 !backend/media/voiceprint_catalog.py

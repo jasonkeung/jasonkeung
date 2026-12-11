@@ -35,7 +35,8 @@ def _jwks_client(jwks_url: str) -> PyJWKClient:
     return PyJWKClient(jwks_url, cache_keys=True, lifespan=300)
 
 
-def _verify_via_auth_api(supabase_url: str, token: str) -> UUID:
+def verified_supabase_user(token: str) -> tuple[UUID, str | None]:
+    supabase_url = _supabase_url()
     apikey = (
         os.getenv("SUPABASE_ANON_KEY")
         or os.getenv("SUPABASE_PUBLISHABLE_KEY")
@@ -57,9 +58,11 @@ def _verify_via_auth_api(supabase_url: str, token: str) -> UUID:
     if response.status_code != 200:
         raise AuthVerificationError("Invalid authentication token")
     try:
-        user_id = response.json().get("id")
-        return UUID(str(user_id))
-    except (ValueError, TypeError) as exc:
+        user = response.json()
+        user_id = UUID(str(user["id"]))
+        email = user.get("email") if user.get("email_confirmed_at") and not user.get("is_anonymous") else None
+        return user_id, email.strip().lower() if isinstance(email, str) else None
+    except (ValueError, KeyError, TypeError) as exc:
         raise AuthVerificationError("Invalid user id in auth response") from exc
 
 
@@ -94,7 +97,7 @@ def verify_supabase_token(token: str) -> UUID:
     elif alg == "HS256":
         secret = os.getenv("SUPABASE_JWT_SECRET", "").strip()
         if not secret:
-            return _verify_via_auth_api(supabase_url, token)
+            return verified_supabase_user(token)[0]
         try:
             claims = jwt.decode(
                 token,
