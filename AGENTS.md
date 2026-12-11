@@ -29,3 +29,9 @@ Before using or extending UI SDK primitives:
 - [correct](.agents/skills/correct/SKILL.md) addresses recurring mistakes with architecture, types, actionable lint checks, or behavioral tests.
 - [blast-radius](.agents/skills/blast-radius/SKILL.md) traces what a change could break across boundaries and tests the claim its safety depends on.
 - [typescript-best-practices](.agents/skills/typescript-best-practices/SKILL.md) applies whenever you read or edit `.ts` or `.tsx` files.
+
+## Content & Video Production
+
+Start video work with [content agent guidance](projects/content/AGENTS.md) and choose a [format](projects/content/FORMATS.md).
+Draft with the [scripting guide](projects/content/SCRIPTING_GUIDE.md) and [hook library](docs/resources/tiktok-viral-hooks-dec-2026.md).
+For measured explainers, follow the [Kurzgesagt skill](.agents/skills/kurzgesagt-style-explainer/SKILL.md). Use Astra for scripts and Sol or Astra for scenes.
