@@ -3,6 +3,7 @@ import { Film, Images, MapPin, Play, RefreshCw } from 'lucide-react';
 import { Card } from '@jasonkeung/design-system/card';
 import { assetPath, mediaRequest, presignedUrl } from './api';
 import { displayDate, mediaGroups, readableMetadata } from './format';
+import { assetLink, useMediaRoute } from './routes';
 import MediaViewer from './MediaViewer';
 import TripsView from './TripsView';
 import NoteEditor from './NoteEditor';
@@ -90,7 +91,7 @@ function Timeline({ groups, select, token, notes, updateNote }) {
         <ul className="grid grid-cols-2 gap-3 sm:grid-cols-3 sm:gap-4 lg:grid-cols-4 xl:grid-cols-5">
           {assets.map((asset) => (
             <li key={asset.id} className="min-w-0">
-              <button type="button" onClick={() => select(asset.id)} aria-haspopup="dialog" className="group block w-full cursor-pointer rounded-xl text-left focus-visible:outline-2 focus-visible:outline-offset-4 focus-visible:outline-ring">
+              <button type="button" onClick={() => select(asset)} aria-haspopup="dialog" className="group block w-full cursor-pointer rounded-xl text-left focus-visible:outline-2 focus-visible:outline-offset-4 focus-visible:outline-ring">
                 <Thumbnail key={asset.derivatives?.thumbnail?.url} asset={asset} token={token} />
                 <span className="mt-1.5 block truncate px-0.5 text-sm text-muted-foreground" title={asset.filename}>{asset.filename}</span>
               </button>
@@ -102,10 +103,32 @@ function Timeline({ groups, select, token, notes, updateNote }) {
   });
 }
 
+function LinkedAsset({ token, id, devices, close }) {
+  const [asset, setAsset] = useState(null);
+  const [failed, setFailed] = useState(false);
+
+  useEffect(() => {
+    const controller = new AbortController();
+    mediaRequest(token, assetPath(id), { signal: controller.signal })
+      .then((item) => { if (!controller.signal.aborted) setAsset(item); })
+      .catch(() => { if (!controller.signal.aborted) setFailed(true); });
+    return () => controller.abort();
+  }, [token, id]);
+
+  if (asset) return <MediaViewer token={token} asset={asset} devices={devices} close={close} loaded />;
+  return (
+    <div className="mt-4 flex flex-wrap items-center gap-2">
+      {failed ? <p role="alert">This item is unavailable.</p> : <p role="status">Opening item…</p>}
+      <Button variant="outline" onClick={close}>Back to library</Button>
+    </div>
+  );
+}
+
 export default function LibraryTimeline({ token, devices }) {
   const [request, setRequest] = useState({ filter: 'all', offset: 0, revision: 0, attempt: 0 });
   const { filter, offset, revision, attempt } = request;
-  const [selectedId, setSelectedId] = useState(null);
+  const { itemId: selectedId, openItem, closeItem } = useMediaRoute();
+  const select = (asset) => openItem(assetLink(asset));
   const [result, setResult] = useState(null);
   const [notes, setNotes] = useState(null);
   const [notesError, setNotesError] = useState(false);
@@ -220,7 +243,6 @@ export default function LibraryTimeline({ token, devices }) {
   }
 
   function refresh(nextFilter = filter) {
-    setSelectedId(null);
     setRequest((previous) => ({ filter: nextFilter, offset: 0, revision: previous.revision + 1, attempt: 0 }));
   }
 
@@ -268,6 +290,7 @@ export default function LibraryTimeline({ token, devices }) {
     const existing = moment?.asset.id === item.asset_id ? moment.asset : ordered.find(({ id }) => id === item.asset_id);
     if (existing) {
       pendingMomentIndex.current = null;
+      select(existing);
       setMoment({ asset: existing, index, id: item.id, initialTimeMs: item.start_ms });
       setMomentBusy(false);
       return;
@@ -279,6 +302,7 @@ export default function LibraryTimeline({ token, devices }) {
       const asset = await mediaRequest(token, assetPath(item.asset_id), { signal: controller.signal });
       if (!controller.signal.aborted) {
         pendingMomentIndex.current = null;
+        select(asset);
         setMoment({ asset, index, id: item.id, initialTimeMs: item.start_ms });
       }
     } catch {
@@ -290,6 +314,10 @@ export default function LibraryTimeline({ token, devices }) {
       if (!controller.signal.aborted) setMomentBusy(false);
     }
   }
+
+  useEffect(() => {
+    if (!selectedId && moment) closeMoment();
+  }, [selectedId, moment]);
 
   function stepMoment(delta) {
     const base = pendingMomentIndex.current ?? moment?.index;
@@ -307,6 +335,9 @@ export default function LibraryTimeline({ token, devices }) {
         </div>
         <SearchBar token={token} onSearch={runSearch} onClear={clearSearch} searching={search.loading} active={search.active} />
       </div>
+      {selectedId && !showTrips && selection < 0 && !moment && (
+        <LinkedAsset key={selectedId} id={selectedId} token={token} devices={devices} close={closeItem} />
+      )}
       {!search.active && (
         <div className="mt-6 flex flex-wrap items-center justify-between gap-2 border-b border-border pb-4">
           {!showTrips && <div className="flex items-center gap-1.5" role="group" aria-label="Media type">
@@ -331,7 +362,7 @@ export default function LibraryTimeline({ token, devices }) {
       ) : (
         <>
           {notesError && <p role="status" className="mt-3 text-sm text-muted-foreground">Could not load day notes. Refresh the library to try again.</p>}
-          <Timeline groups={groups} select={setSelectedId} token={token} notes={notes} updateNote={updateNote} />
+          <Timeline groups={groups} select={select} token={token} notes={notes} updateNote={updateNote} />
           <p role="status" className={loading ? 'mt-8 text-sm text-muted-foreground' : 'sr-only'}>
             {loading ? `Loading ${offset ? 'more items' : 'your library'}…` : ''}
           </p>
@@ -356,13 +387,13 @@ export default function LibraryTimeline({ token, devices }) {
           )}
         </>
       )}
-      {selection >= 0 && (
-        <MediaViewer token={token} asset={ordered[selection]} devices={devices} close={() => setSelectedId(null)}
-          previous={selection > 0 ? () => setSelectedId(ordered[selection - 1].id) : null}
-          next={selection < ordered.length - 1 ? () => setSelectedId(ordered[selection + 1].id) : null} />
+      {selection >= 0 && !showTrips && !moment && (
+        <MediaViewer token={token} asset={ordered[selection]} devices={devices} close={closeItem}
+          previous={selection > 0 ? () => select(ordered[selection - 1]) : null}
+          next={selection < ordered.length - 1 ? () => select(ordered[selection + 1]) : null} />
       )}
-      {moment && (
-        <MediaViewer token={token} asset={moment.asset} devices={devices} close={closeMoment} initialTimeMs={moment.initialTimeMs} seekKey={moment.id}
+      {moment && selectedId && (
+        <MediaViewer token={token} asset={moment.asset} devices={devices} close={closeItem} initialTimeMs={moment.initialTimeMs} seekKey={moment.id}
           previous={moment.index > 0 ? () => stepMoment(-1) : null}
           next={moment.index < search.results.length - 1 ? () => stepMoment(1) : null}
           navigationBusy={momentBusy} navigationError={momentError} />

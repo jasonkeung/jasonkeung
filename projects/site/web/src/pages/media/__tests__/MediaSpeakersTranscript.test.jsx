@@ -1,3 +1,4 @@
+import { MemoryRouter } from 'react-router-dom';
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
@@ -92,7 +93,7 @@ function endpoints(handle = () => undefined) {
 }
 
 async function start() {
-  render(<MediaApp />);
+  render(<MemoryRouter><MediaApp /></MemoryRouter>);
   session(owner);
   await screen.findByRole('button', { name: /Coast.mp4/ });
 }
@@ -314,7 +315,7 @@ describe('Media transcript & speakers', () => {
       if (route === '/speakers/ada' && options.method === 'DELETE') return reply(null, 204);
     });
     await start();
-    await user.click(screen.getByRole('button', { name: 'People' }));
+    await user.click(screen.getByRole('link', { name: 'People' }));
     expect(await screen.findByRole('heading', { name: 'People' })).toBeVisible();
     const add = within(await screen.findByRole('form', { name: 'Add a person' }));
     expect(add.getByRole('button', { name: 'Add person' })).toBeDisabled();
@@ -367,7 +368,7 @@ describe('People Inbox', () => {
 
   async function openInbox() {
     await start();
-    await userEvent.click(screen.getByRole('button', { name: 'People' }));
+    await userEvent.click(screen.getByRole('link', { name: 'People' }));
     return within(await screen.findByRole('region', { name: 'Recurring voices' }));
   }
 

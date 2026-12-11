@@ -41,6 +41,7 @@ from .router import (
     delete_person_portrait,
     delete_speaker,
     delete_visible_person,
+    get_asset,
     get_asset_captions,
     get_asset_note,
     get_asset_people,
@@ -388,6 +389,7 @@ class _VisiblePersonArgs(VisualPersonUpdate, _VisiblePersonKeyArgs):
 
 
 CATALOG_TOOLS = {
+    "get_asset": (_AssetArgs, "Get one asset by ID, including metadata, duration_sec when available, and derivative status."),
     "list_person_portraits": (_SpeakerArgs, "List a person's reference portraits."),
     "get_visual_inbox": (_PageArgs, "List suggested appearances for review."),
     "get_asset_people": (_AssetArgs, "List visible appearances, suggestions, and heard speakers for a clip."),
@@ -615,6 +617,8 @@ def _dispatch_parity_tool(request, principal, db, name, arguments):
     model, _ = PARITY_TOOLS[name]
     values = model.model_validate(arguments).model_dump(exclude_unset=True)
     match name:
+        case "get_asset":
+            return get_asset(request, values["asset_id"], principal, db)
         case "list_person_portraits":
             return list_person_portraits(values["speaker_id"], request, principal, db)
         case "get_visual_inbox":

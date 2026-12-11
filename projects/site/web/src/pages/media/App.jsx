@@ -3,6 +3,8 @@ import { Clapperboard, Images, Library, Settings2, Users } from 'lucide-react';
 import { Toaster, toast } from '@jasonkeung/design-system/toast';
 import { Card, CardContent } from '@jasonkeung/design-system/card';
 import { useSupabase } from '@/contexts/SupabaseContext';
+import { Link, useLocation, useNavigate } from 'react-router-dom';
+import { mediaSearch, useMediaRoute } from './routes';
 import { mediaRequest } from './api';
 import CameraBanner from './CameraBanner';
 import EditsView from './EditsView';
@@ -47,7 +49,7 @@ function SignedOut({ signIn }) {
 }
 
 function SignedIn({ token, bridge, signOut }) {
-  const [view, setView] = useState('library');
+  const { view, pathFor } = useMediaRoute();
   const [access, setAccess] = useState(null);
   const [retry, setRetry] = useState(0);
 
@@ -81,20 +83,20 @@ function SignedIn({ token, bridge, signOut }) {
       <a href="#media-main" className="sr-only focus:not-sr-only focus:absolute focus:z-10 focus:bg-card focus:p-3">Skip to content</a>
       <header className="border-b border-border bg-card">
         <div className="mx-auto flex max-w-7xl flex-wrap items-center justify-between gap-2 px-4 py-3 sm:px-8">
-          <Button variant="ghost" onClick={() => setView('library')} className={`${heading} gap-2 px-2 text-2xl`}>
+          <Button variant="ghost" render={<Link to={pathFor('library')} />} className={`${heading} gap-2 px-2 text-2xl`}>
             <Images aria-hidden="true" className="size-5 text-(--accent-primary-hover)" /> Media
           </Button>
           <nav aria-label="Media" className="flex flex-wrap gap-1">
-            <Button variant={view === 'library' ? 'secondary' : 'ghost'} aria-current={view === 'library' ? 'page' : undefined} onClick={() => setView('library')}>
+            <Button variant={view === 'library' ? 'secondary' : 'ghost'} aria-current={view === 'library' ? 'page' : undefined} render={<Link to={pathFor('library')} />}>
               <Library aria-hidden="true" /> Library
             </Button>
-            <Button variant={view === 'edits' ? 'secondary' : 'ghost'} aria-current={view === 'edits' ? 'page' : undefined} onClick={() => setView('edits')}>
+            <Button variant={view === 'edits' ? 'secondary' : 'ghost'} aria-current={view === 'edits' ? 'page' : undefined} render={<Link to={pathFor('edits')} />}>
               <Clapperboard aria-hidden="true" /> Edits
             </Button>
-            <Button variant={view === 'people' ? 'secondary' : 'ghost'} aria-current={view === 'people' ? 'page' : undefined} onClick={() => setView('people')}>
+            <Button variant={view === 'people' ? 'secondary' : 'ghost'} aria-current={view === 'people' ? 'page' : undefined} render={<Link to={pathFor('people')} />}>
               <Users aria-hidden="true" /> People
             </Button>
-            <Button variant={view === 'settings' ? 'secondary' : 'ghost'} aria-current={view === 'settings' ? 'page' : undefined} onClick={() => setView('settings')}>
+            <Button variant={view === 'settings' ? 'secondary' : 'ghost'} aria-current={view === 'settings' ? 'page' : undefined} render={<Link to={pathFor('settings')} />}>
               <Settings2 aria-hidden="true" /> Settings
             </Button>
           </nav>
@@ -123,6 +125,16 @@ export default function MediaApp({ returnPath = '/' }) {
   const [session, setSession] = useState(undefined);
   const [container, setContainer] = useState(null);
   const bridge = window.dummiMacBridge;
+  const { search } = useLocation();
+  const navigate = useNavigate();
+  const returnKey = 'media.returnSearch';
+
+  useEffect(() => {
+    if (!session?.access_token || bridge) return;
+    const saved = mediaSearch(sessionStorage.getItem(returnKey)).search;
+    sessionStorage.removeItem(returnKey);
+    if (saved && !mediaSearch(search).search) navigate({ search: saved }, { replace: true });
+  }, [session, search, navigate, bridge]);
 
   useEffect(() => {
     const { data: { subscription } } = supabase.auth.onAuthStateChange((_event, current) => setSession(current));
@@ -136,7 +148,17 @@ export default function MediaApp({ returnPath = '/' }) {
   }, []);
 
   async function signIn() {
-    if (!bridge) return auth.signInWithGoogle(`${window.location.origin}${returnPath}`);
+    if (!bridge) {
+      const saved = mediaSearch(search).search;
+      sessionStorage.removeItem(returnKey);
+      if (saved) sessionStorage.setItem(returnKey, saved);
+      try {
+        return await auth.signInWithGoogle(`${window.location.origin}${returnPath}`);
+      } catch (error) {
+        sessionStorage.removeItem(returnKey);
+        throw error;
+      }
+    }
     const { access_token, refresh_token } = await bridge.signInWithGoogle();
     if (typeof access_token !== 'string' || !access_token || typeof refresh_token !== 'string' || !refresh_token) {
       throw new Error('Mac sign-in did not return a session');

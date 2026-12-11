@@ -1,3 +1,4 @@
+import { MemoryRouter } from 'react-router-dom';
 import { cleanup, render, screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
@@ -145,7 +146,7 @@ it('loads the person filter on demand and keeps it across source changes', async
       }] });
     }
   });
-  render(<LibraryTimeline token="owner" devices={[]} />);
+  render(<MemoryRouter><LibraryTimeline token="owner" devices={[]} /></MemoryRouter>);
   expect((await screen.findAllByText('Dinner.jpg')).length).toBeGreaterThan(0);
   expect(fetchMock.mock.calls.some(([url]) => url.endsWith('/speakers'))).toBe(false);
   await user.click(screen.getByRole('combobox', { name: 'Person' }));

@@ -1,3 +1,4 @@
+import { MemoryRouter } from 'react-router-dom';
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
@@ -88,7 +89,7 @@ function endpoints(handle = () => undefined) {
 }
 
 async function start() {
-  render(<MediaApp />);
+  render(<MemoryRouter><MediaApp /></MemoryRouter>);
   session(owner);
   await screen.findByRole('button', { name: /Coast.mp4/ });
 }
@@ -114,6 +115,7 @@ beforeEach(() => {
 afterEach(() => {
   cleanup();
   toast.dismiss();
+  sessionStorage.clear();
   document.getElementById('test-popovers')?.remove();
   window.history.replaceState(null, '', '/');
   vi.unstubAllEnvs();
@@ -122,6 +124,78 @@ afterEach(() => {
 });
 
 describe('Media', () => {
+  async function drive(path) {
+    window.history.replaceState(null, '', path);
+    const app = render(<Site hostname="drive.jasonkeung.com" />);
+    await waitFor(() => expect(supabase.auth.onAuthStateChange).toHaveBeenCalled());
+    return app;
+  }
+
+  it('restores a private video outside the first page after Google sign-in', async () => {
+    const user = userEvent.setup();
+    endpoints((route) => {
+      if (route === '/assets') return reply({ assets: [], next_offset: null });
+    });
+    const signIn = await drive('/?video=clip&ignored=yes');
+    session(null);
+    await user.click(screen.getByRole('button', { name: 'Sign in with Google' }));
+    expect(auth.signInWithGoogle).toHaveBeenCalledWith(`${window.location.origin}/`);
+    expect(fetchMock).not.toHaveBeenCalled();
+    signIn.unmount();
+    supabase.auth.onAuthStateChange.mockClear();
+    await drive('/');
+    session(owner);
+    const dialog = await screen.findByRole('dialog', { name: video.filename });
+    expect(window.location.pathname + window.location.search).toBe('/?video=clip');
+    expect(sessionStorage.getItem('media.returnSearch')).toBeNull();
+    await user.click(within(dialog).getByRole('button', { name: 'Copy link' }));
+    expect(await navigator.clipboard.readText()).toBe('https://drive.jasonkeung.com/?video=clip');
+    await user.keyboard('{Escape}');
+    expect(window.location.pathname + window.location.search).toBe('/');
+  });
+
+  it('replaces the viewer URL on next and supports browser Back and Forward', async () => {
+    const user = userEvent.setup();
+    await drive('/');
+    session(owner);
+    await user.click(await screen.findByRole('button', { name: /Coast.mp4/ }));
+    expect(window.location.pathname + window.location.search).toBe('/?video=clip');
+    await user.click(screen.getByRole('button', { name: 'Next item' }));
+    expect(window.location.pathname + window.location.search).toBe('/?photo=photo');
+    window.history.back();
+    await waitFor(() => expect(screen.queryByRole('dialog')).not.toBeInTheDocument());
+    expect(window.location.pathname + window.location.search).toBe('/');
+    window.history.forward();
+    expect(await screen.findByRole('dialog', { name: photo.filename })).toBeVisible();
+  });
+
+  it('opens an unlisted edit directly and copies its page without the playback signature', async () => {
+    const user = userEvent.setup();
+    endpoints((route) => {
+      if (route === '/edits') return reply({ edits: [] });
+      if (route === '/edits/soup') return reply({
+        id: 'soup', title: 'Broth Check', status: 'ready', output_url: `${storage}/cut.mp4?signature=private`,
+      });
+    });
+    await drive('/?edit=soup');
+    session(owner);
+    const dialog = await screen.findByRole('dialog', { name: 'Broth Check' });
+    expect(within(dialog).getByLabelText('Broth Check', { selector: 'video' })).toHaveAttribute('src', `${storage}/cut.mp4?signature=private`);
+    await user.click(within(dialog).getByRole('button', { name: 'Copy link' }));
+    expect(await navigator.clipboard.readText()).toBe('https://drive.jasonkeung.com/?edit=soup');
+    await user.keyboard('{Escape}');
+    expect(window.location.search).toBe('?tab=edits');
+  });
+
+  it('offers a way back when a linked video is missing', async () => {
+    endpoints((route) => route === '/assets/gone' ? reply({}, 404) : undefined);
+    await drive('/?video=gone');
+    session(owner);
+    expect(await screen.findByText('This item is unavailable.')).toBeVisible();
+    await userEvent.click(screen.getByRole('button', { name: 'Back to library' }));
+    expect(window.location.pathname + window.location.search).toBe('/');
+  });
+
   it('signs in at the exact Drive host root and uses the root-scoped manifest', async () => {
     window.history.replaceState(null, '', '/?not-a-redirect=yes');
     const user = userEvent.setup();
@@ -155,7 +229,7 @@ describe('Media', () => {
     const handoff = { access_token: 'synthetic-access', refresh_token: 'synthetic-refresh' };
     const bridge = { signInWithGoogle: vi.fn().mockResolvedValue(handoff) };
     vi.stubGlobal('dummiMacBridge', bridge);
-    render(<MediaApp />);
+    render(<MemoryRouter><MediaApp /></MemoryRouter>);
     session(null);
 
     await userEvent.click(screen.getByRole('button', { name: 'Sign in with Google' }));
@@ -168,18 +242,18 @@ describe('Media', () => {
     const bridge = { getStatus: vi.fn() };
     vi.stubGlobal('dummiMacBridge', bridge);
     endpoints((route) => route === '/devices' && reply({}, 403));
-    render(<MediaApp />);
+    render(<MemoryRouter><MediaApp /></MemoryRouter>);
     session(owner);
 
     expect(await screen.findByText(/This Google account does not have access/)).toHaveAttribute('role', 'alert');
     expect(fetchMock).toHaveBeenCalledOnce();
     expect(bridge.getStatus).not.toHaveBeenCalled();
-    expect(screen.queryByRole('button', { name: 'Settings' })).not.toBeInTheDocument();
+    expect(screen.queryByRole('link', { name: 'Settings' })).not.toBeInTheDocument();
   });
 
   it('groups newest first, displays lazy thumbnails and location, and filters by type', async () => {
     const user = userEvent.setup();
-    const { container } = render(<MediaApp />);
+    const { container } = render(<MemoryRouter><MediaApp /></MemoryRouter>);
     session(owner);
     await screen.findByText('Point Reyes');
 
@@ -282,7 +356,7 @@ describe('Media', () => {
     endpoints((route, query) => route === '/assets' && (query.get('offset') === '0'
       ? reply({ assets: [{ id: 'audio', media_type: 'audio' }], next_offset: 50 })
       : reply({ assets: [photo], next_offset: 50 })));
-    render(<MediaApp />);
+    render(<MemoryRouter><MediaApp /></MemoryRouter>);
     session(owner);
     await waitFor(() => expect(observers).toHaveLength(1));
     expect(screen.queryByText('Your library is empty')).not.toBeInTheDocument();
@@ -454,7 +528,7 @@ describe('Media', () => {
       if (route === '/tokens/mac-token' && request.method === 'DELETE') return reply(null, 204);
     });
     await start();
-    await user.click(screen.getByRole('button', { name: 'Settings' }));
+    await user.click(screen.getByRole('link', { name: 'Settings' }));
     const toggle = screen.getByRole('switch', { name: /Automatically free space/ });
     expect(toggle).not.toBeChecked();
     await user.click(screen.getByText(/Automatically free space/));
@@ -487,7 +561,7 @@ describe('Media', () => {
     });
 
     await start();
-    await user.click(screen.getByRole('button', { name: 'Settings' }));
+    await user.click(screen.getByRole('link', { name: 'Settings' }));
     const trigger = await screen.findByRole('button', { name: 'Revoke My Mac' });
     await user.click(trigger);
     const dialog = await screen.findByRole('alertdialog', { name: 'Revoke My Mac?' });

@@ -10,6 +10,7 @@ import {
 } from '@jasonkeung/design-system/alert-dialog';
 import { assetPath, collectionPages, collectionPath, mediaRequest, presignedUrl } from './api';
 import { displayDate } from './format';
+import { assetLink, useMediaRoute } from './routes';
 import MediaViewer from './MediaViewer';
 
 const heading = 'font-(family-name:--font-display) text-3xl font-semibold uppercase';
@@ -105,7 +106,7 @@ function CollectionDetail({ token, id, devices, back, onDelete }) {
   const [loadingMore, setLoadingMore] = useState(false);
   const [editing, setEditing] = useState(false);
   const [deleting, setDeleting] = useState(false);
-  const [selected, setSelected] = useState(null);
+  const { itemId: selected, openItem, closeItem } = useMediaRoute();
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
   const path = collectionPath(id);
@@ -194,7 +195,7 @@ function CollectionDetail({ token, id, devices, back, onDelete }) {
         <ul className="grid gap-4 sm:grid-cols-2 lg:grid-cols-3">
           {assets.map((asset) => (
             <li key={asset.id} className="grid overflow-hidden rounded-xl border border-border bg-card">
-              <button type="button" className="text-left focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-ring" onClick={() => setSelected(asset.id)}>
+              <button type="button" className="text-left focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-ring" onClick={() => openItem(assetLink(asset))}>
                 <Cover key={asset.derivatives?.thumbnail?.url ?? asset.id} value={asset.derivatives?.thumbnail?.url} assetId={asset.id} token={token} />
                 <span className="block break-all px-3 py-2">{asset.filename}</span>
               </button>
@@ -212,10 +213,10 @@ function CollectionDetail({ token, id, devices, back, onDelete }) {
           </Button>
         )}
         {index >= 0 && <MediaViewer token={token} asset={assets[index]} devices={devices} close={() => {
-          setSelected(null);
+          closeItem();
           setReload((value) => value + 1);
-        }} previous={index > 0 ? () => setSelected(assets[index - 1].id) : null}
-        next={index + 1 < assets.length ? () => setSelected(assets[index + 1].id) : null} />}
+        }} previous={index > 0 ? () => openItem(assetLink(assets[index - 1])) : null}
+        next={index + 1 < assets.length ? () => openItem(assetLink(assets[index + 1])) : null} />}
       </>}
     </section>
   );

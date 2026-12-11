@@ -10,8 +10,9 @@ import httpx
 from psycopg import Connection
 
 from backend.media.storage import Blob
-from worker.jobs.edit_render import render_edit
+from worker.jobs.edit_render import _max_resolution, render_edit
 from worker.jobs.handlers import generate_proxy
+from worker.jobs.source import probe
 from worker.jobs.transcribe import (
     DeepgramTranscriber,
     OpenAIEmbedder,
@@ -554,8 +555,57 @@ class RenderEditTest(TestCase):
         self.assertEqual(streams[0]["codec_name"], "h264")
         self.assertEqual(streams[1]["codec_name"], "aac")
         duration = float(info["format"]["duration"])
-        self.assertAlmostEqual(duration, 2.5, delta=0.5)
-        self.assertAlmostEqual(queue.edits[EDIT_ID]["duration_ms"], duration * 1000, delta=1000)
+        self.assertAlmostEqual(duration, 2.5, delta=0.034)
+        self.assertAlmostEqual(queue.edits[EDIT_ID]["duration_ms"], duration * 1000, delta=1)
+
+    def test_original_resolution_uses_display_rotation(self):
+        info = {"streams": [{
+            "codec_type": "video", "width": 640, "height": 360, "side_data_list": [{"rotation": -90}],
+        }]}
+        self.assertEqual(_max_resolution([info]), (360, 640))
+
+    def test_repeated_non_frame_aligned_cuts_keep_audio_and_video_on_timeline(self):
+        source = self.scratch / "colors.mp4"
+        subprocess.run(
+            [
+                "ffmpeg", "-v", "error", "-f", "lavfi", "-i",
+                "color=red:s=160x90:r=30:d=2,drawbox=color=blue:t=fill:enable='gte(t,1)'",
+                "-f", "lavfi", "-i", "sine=frequency=600:duration=2",
+                "-c:v", "libx264", "-c:a", "aac", str(source),
+            ],
+            check=True,
+        )
+        queue = FakeQueue()
+        store = FakeBlobStore()
+        register_asset(queue, store, ASSET_ID_1, source.read_bytes(), "video", "colors.mp4")
+        clips = [
+            {"asset_id": str(ASSET_ID_1), "start_ms": start, "end_ms": start + 377}
+            for start in [1131, 131] * 3
+        ]
+        edit = {"instructions": {"clips": clips, "quality": "original"}}
+        queue.edits[EDIT_ID] = edit
+        render_edit(queue, store, make_job("render_edit", edit_id=EDIT_ID), edit, self.scratch)
+
+        output = self.scratch / "render.mp4"
+        video, audio = probe(output)["streams"]
+        self.assertEqual((video["width"], video["height"]), (160, 90))
+        for stream in (video, audio):
+            self.assertAlmostEqual(float(stream["duration"]), 0.377 * len(clips), delta=0.017)
+        pixels = subprocess.check_output([
+            "ffmpeg", "-v", "error", "-i", str(output), "-vf", "scale=1:1,format=rgb24", "-f", "rawvideo", "-"
+        ])
+        pcm = subprocess.check_output([
+            "ffmpeg", "-v", "error", "-i", str(output), "-ac", "1", "-ar", "48000", "-f", "s16le", "-"
+        ])
+        samples = memoryview(pcm).cast("h")
+        for index in range(len(clips)):
+            start = round(index * 0.377 * 30) * 1600
+            peak = max(map(abs, samples[start + 2400:start + 4800]))
+            self.assertGreater(peak, 1000)
+            self.assertLess(max(map(abs, samples[start:start + 96])), peak / 2)
+            offset = round((index + 0.5) * 0.377 * 30) * 3
+            red, _, blue = pixels[offset:offset + 3]
+            self.assertGreater(red if index % 2 else blue, 240)
 
 
 def test_replace_utterances_replays_manual_decisions_by_time_and_scope():

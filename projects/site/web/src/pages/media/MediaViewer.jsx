@@ -5,14 +5,16 @@ import { assetPath, mediaRequest, presignedUrl } from './api';
 import { captureDay, displayDate, readableMetadata } from './format';
 import { useCaptions, useSyncVideoTrack } from './captions';
 import CaptionsBar from './CaptionsBar';
+import CopyLink from './CopyLink';
+import { assetLink } from './routes';
 import ClipPeople from './ClipPeople';
 import CollectionPicker from './CollectionPicker';
 import NoteEditor from './NoteEditor';
 import TranscriptPanel from './TranscriptPanel';
 import { Dialog, DialogClose, DialogContent, DialogTitle } from '@jasonkeung/design-system/dialog';
 
-function AssetPreview({ token, asset, video, initialTimeMs, seekKey }) {
-  const [preview, setPreview] = useState(null);
+function AssetPreview({ token, asset, video, initialTimeMs, seekKey, loaded }) {
+  const [preview, setPreview] = useState(loaded ? asset : null);
   const [original, setOriginal] = useState(null);
   const [failed, setFailed] = useState(null);
   const [lookingUp, setLookingUp] = useState(false);
@@ -145,7 +147,8 @@ function AssetDetails({ token, asset, devices }) {
           <dd className="text-sm font-medium">{value}</dd>
         </div>)}
       </dl>
-      <div>
+      <div className="flex flex-wrap gap-2">
+        <CopyLink path={assetLink(asset)} />
         <Button onClick={() => setDownload('requested')} disabled={download === 'requested'}>
           <Download aria-hidden="true" /> {download === 'requested' ? 'Preparing download…' : 'Download original'}
         </Button>
@@ -188,7 +191,7 @@ function ClipNotes({ token, assetId }) {
   );
 }
 
-export default function MediaViewer({ token, asset, devices, close, previous, next, initialTimeMs, seekKey, navigationBusy, navigationError }) {
+export default function MediaViewer({ token, asset, devices, close, previous, next, initialTimeMs, seekKey, navigationBusy, navigationError, loaded }) {
   const video = asset.media_type === 'video';
 
   function navigate(event) {
@@ -217,7 +220,7 @@ export default function MediaViewer({ token, asset, devices, close, previous, ne
         </div>
         {navigationBusy && <p role="status" className="text-sm text-muted-foreground">Opening moment…</p>}
         {navigationError && <p role="alert" className="text-sm text-destructive">Could not open that moment.</p>}
-        <AssetPreview key={`preview-${asset.id}`} token={token} asset={asset} video={video} initialTimeMs={initialTimeMs} seekKey={seekKey} />
+        <AssetPreview key={`preview-${asset.id}`} token={token} asset={asset} video={video} loaded={loaded} initialTimeMs={initialTimeMs} seekKey={seekKey} />
         <AssetDetails key={`details-${asset.id}`} token={token} asset={asset} devices={devices} />
         <CollectionPicker key={`collection-${asset.id}`} token={token} assetId={asset.id} />
         <ClipPeople key={`people-${asset.id}`} token={token} assetId={asset.id} />

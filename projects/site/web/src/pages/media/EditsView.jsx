@@ -5,6 +5,8 @@ import { editPath, mediaRequest, presignedUrl } from './api';
 import { captureDay, displayDate, formatTimestamp } from './format';
 import { useCaptions, useSyncVideoTrack } from './captions';
 import CaptionsBar from './CaptionsBar';
+import CopyLink from './CopyLink';
+import { editLink, useMediaRoute } from './routes';
 import EditBuilder from './EditBuilder';
 import { Dialog, DialogClose, DialogContent, DialogTitle } from '@jasonkeung/design-system/dialog';
 import { Button } from '@jasonkeung/design-system/button';
@@ -16,6 +18,10 @@ const statusStyles = {
   ready: 'bg-(--state-success) text-white',
   failed: 'bg-(--state-danger) text-white',
 };
+
+function isPending({ status }) {
+  return ['draft', 'queued', 'rendering'].includes(status);
+}
 
 function StatusPill({ status }) {
   return (
@@ -44,7 +50,7 @@ function EditVideo({ edit, outputUrl, error, videoRef, children }) {
       ) : (
         <div className="grid aspect-video max-h-[45dvh] place-content-center justify-items-center gap-3 px-4 text-center text-(--text-inverse)">
           <Film aria-hidden="true" className="size-6" />
-          <p role="status">{error ? 'Could not open this edit.' : 'Opening edit…'}</p>
+          <p role="status">{error ? 'Could not open this edit.' : edit.status && edit.status !== 'ready' ? <StatusPill status={edit.status} /> : 'Opening edit…'}</p>
         </div>
       )}
     </div>
@@ -73,19 +79,33 @@ function CaptionedEditVideo({ token, edit, outputUrl, error }) {
   );
 }
 
-function EditPlayer({ token, edit, close }) {
+function EditPlayer({ token, editId, summary, close }) {
   const [detail, setDetail] = useState(null);
   const [error, setError] = useState(false);
   const [download, setDownload] = useState('idle');
+  const edit = detail ?? summary ?? { id: editId };
   const outputUrl = presignedUrl(detail?.output_url);
 
   useEffect(() => {
     const controller = new AbortController();
-    mediaRequest(token, editPath(edit.id), { signal: controller.signal })
-      .then((item) => { if (!controller.signal.aborted) setDetail(item); })
-      .catch(() => { if (!controller.signal.aborted) setError(true); });
-    return () => controller.abort();
-  }, [token, edit.id]);
+    let timer;
+    async function load() {
+      try {
+        const item = await mediaRequest(token, editPath(editId), { signal: controller.signal });
+        if (controller.signal.aborted) return;
+        setDetail(item);
+        setError(false);
+        if (isPending(item)) timer = setTimeout(load, 4000);
+      } catch {
+        if (!controller.signal.aborted) setError(true);
+      }
+    }
+    load();
+    return () => {
+      controller.abort();
+      clearTimeout(timer);
+    };
+  }, [token, editId]);
 
   async function downloadMp4() {
     setDownload('requested');
@@ -110,7 +130,7 @@ function EditPlayer({ token, edit, close }) {
         <div className="flex items-start justify-between gap-2">
           <div className="min-w-0">
             <p className="font-mono text-xs tracking-wide text-muted-foreground uppercase">Edit</p>
-            <DialogTitle className="mt-1 break-all text-xl font-semibold">{edit.title || 'Untitled cut'}</DialogTitle>
+            <DialogTitle className="mt-1 break-all text-xl font-semibold">{edit.title || (error ? 'Edit unavailable' : !detail && !summary ? 'Opening edit…' : 'Untitled cut')}</DialogTitle>
           </div>
           <DialogClose id="media-close-edit" variant="ghost" size="icon" aria-label="Close player"><X aria-hidden="true" /></DialogClose>
         </div>
@@ -120,6 +140,7 @@ function EditPlayer({ token, edit, close }) {
           <EditVideo edit={edit} outputUrl={outputUrl} error={error} />
         )}
         <div className="mt-4 flex flex-wrap items-center gap-2">
+          <CopyLink path={editLink(editId)} />
           <Button onClick={downloadMp4} disabled={download === 'requested' || !outputUrl}>
             <Download aria-hidden="true" /> {download === 'requested' ? 'Preparing download…' : 'Download MP4'}
           </Button>
@@ -134,12 +155,12 @@ export default function EditsView({ token }) {
   const [edits, setEdits] = useState(null);
   const [error, setError] = useState(false);
   const [retry, setRetry] = useState(0);
-  const [open, setOpen] = useState(null);
+  const { itemId, openItem, closeItem } = useMediaRoute();
   const [building, setBuilding] = useState(false);
   const [announcement, setAnnouncement] = useState('');
   const listRevision = useRef(0);
   const newEditButton = useRef(null);
-  const rendering = edits?.some(({ status }) => status === 'queued' || status === 'rendering' || status === 'draft') ?? false;
+  const rendering = edits?.some(isPending) ?? false;
 
   useEffect(() => {
     const controller = new AbortController();
@@ -241,13 +262,14 @@ export default function EditsView({ token }) {
                     <span>{displayDate(captureDay(edit.created_at), true)}</span>
                   </p>
                 </div>
-                {ready && <Button size="sm" onClick={() => setOpen(edit)}><Play aria-hidden="true" /> Play</Button>}
+                {ready ? <Button size="sm" onClick={() => openItem(editLink(edit.id))}><Play aria-hidden="true" /> Play</Button> : <CopyLink path={editLink(edit.id)} />}
               </li>
             );
           })}
         </ul>
       )}
-      {open && <EditPlayer token={token} edit={open} close={() => setOpen(null)} />}
+      {itemId && <EditPlayer key={itemId} token={token} editId={itemId}
+        summary={edits?.find((row) => row.id === itemId)} close={closeItem} />}
     </div>
   );
 }

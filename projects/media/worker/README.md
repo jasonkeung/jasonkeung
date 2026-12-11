@@ -7,6 +7,12 @@ publish a JPEG as the `thumbnail` derivative. Video jobs also publish a fast-sta
 within 1280×720, with AAC when the original has audio. Capture times without a
 UTC offset are left unset. The worker does not look up place names.
 
+Edit jobs download each distinct source once and seek to each clip before
+decoding. The worker encodes one segment at a time, removes each local source
+after its last use, then copies the H.264 video and encodes AAC once. Allow
+scratch space for the source files, temporary segments with uncompressed
+stereo audio, and the final MP4.
+
 Build from the repository root and test with synthetic media only:
 
 ```sh
