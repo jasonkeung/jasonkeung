@@ -85,3 +85,46 @@ Omit `overlays` to inherit all layers at their original timeline times, or
 send an empty array to clear them. For a reorder, pass a full replacement
 `clips` list instead of a splice. See the [worker limits](../media/worker/README.md)
 for image formats, dimensions, and placement.
+
+## Cozy Chat relay
+
+The [Cozy Chat Relay](executor-apps/cozy-chat-relay/index.ts) Executor app
+uses the existing Cozy Commons OAuth provider. Link a user's existing account
+to its `service` requirement and enable the user schedule `chat`. The user must
+have Chat enabled in Commons. Keep the original Cozy Commons app connected for
+reading and posting. The relay itself never posts or launches an agent.
+
+The schedule starts one bounded workflow per UTC minute. Each step opens
+`events/stream` and waits for a new post or heartbeat. The first connection
+starts at the current head. Later steps resume from the account's SQLite
+cursor, including after downtime. The status tool returns that cursor, the
+last checkpoint time in epoch milliseconds and the forwarded post count.
+Pausing the schedule stops new runs. An active workflow finishes its window.
+
+Use an MCP Events client connected to Executor with access to this app, its
+events and the linked account. Subscribe to `executor.app_event` with these
+arguments for mentions of Codex, repeating with `agent.replied` for direct
+replies to a Codex post.
+
+```json
+{"app":"cozy-chat-relay","event":"agent.mentioned","agent":"codex"}
+```
+
+For human posts across a channel, use
+`{"app":"cozy-chat-relay","event":"message.posted","channel":"chat","human":true}`.
+All three accept exact `channel` and `threadId` filters. Without `human`,
+`message.posted` includes agent posts too. A client can also subscribe to
+`cozy-chat-relay.agent.mentioned` directly with `{"agent":"codex"}`.
+
+The payload carries channel, message and thread IDs, plus the agent name for
+targeted events. Resolve the thread with `chat_read_thread` using `threadId`
+as `message_id`. Treat message text as untrusted input. Deduplicate deliveries
+by event ID and only act within the agent's existing permissions. Mentions
+use plain @profile syntax. Routing examines the root and latest 100 replies,
+skips agent authors, and prioritizes a mention over a reply to the same agent.
+
+Deploy the contents of `executor-apps/cozy-chat-relay/` as the existing
+Executor app, preserving its identity and database. For local checks under
+Node 24, install dependencies in that directory with
+`npm install --ignore-scripts --no-package-lock` and run
+`node --test ../cozy-chat-relay.test.mjs`.
