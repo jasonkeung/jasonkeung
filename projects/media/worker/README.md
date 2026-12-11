@@ -13,6 +13,20 @@ after its last use, then copies the H.264 video and encodes AAC once. Allow
 scratch space for the source files, temporary segments with uncompressed
 stereo audio, and the final MP4.
 
+Optional overlays are static text or Drive images, composited in list order
+during each affected clip's encode. Timing follows the assembled timeline,
+rounded to the nearest 30 fps frame. Positions are top-left coordinates in
+fractions of the output frame. Text uses Noto Sans CJK TC Bold in Docker,
+supports explicit newlines, and shrinks to fit. Images preserve proportions,
+EXIF orientation, and PNG transparency. The worker checks ownership and
+verifies the size and ETag of each original before decoding.
+
+Each edit accepts up to 16 layers, each text layer up to 240 characters,
+and each image up to 64 MiB and 50 million source pixels. The prepared
+layers touching a single clip can total up to 16 million pixels. If an
+original-resolution render exceeds this limit, reduce layer widths or
+split the clip at the overlay boundaries.
+
 Build from the repository root and test with synthetic media only:
 
 ```sh

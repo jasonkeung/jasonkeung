@@ -34,6 +34,7 @@ ALL_TOOLS = {
     "get_transcript",
     "get_captions",
     "create_edit",
+    "review_media", "plan_edit", "revise_edit",
     "get_edit",
     "list_edits",
     "get_edit_captions",
@@ -640,3 +641,78 @@ def test_public_app_rejects_mcp_route_and_service_secret(setup, internal_mcp, mo
 
         monkeypatch.setenv("MEDIA_MCP_SERVICE_SECRET", dm_token)
         assert client.get("/api/media/assets", headers=bearer(dm_token)).status_code == 401
+
+
+def test_plan_and_revise_keep_parent_and_report_speech_cuts(internal_mcp):
+    client, _, tables, _, _ = internal_mcp
+    original = {"asset_id": ASSET_A, "start_ms": 100, "end_ms": 5000}
+    replacement = {"asset_id": ASSET_B, "start_ms": 0, "end_ms": 2500}
+    image_id = str(uuid4())
+    tables["media_assets"].append(dict(asset_row(image_id), media_type="image"))
+    layers = [
+        {"kind": "text", "start_ms": 0, "end_ms": 2000, "text": "Good morning 食飯"},
+        {"kind": "image", "start_ms": 1000, "end_ms": 2400, "asset_id": image_id, "width": 0.3},
+    ]
+
+    def call(name, **args):
+        return tool_data(tool_call(client, SERVICE_SECRET, name, args))
+
+    plan = call("plan_edit", clips=[original, replacement], target_ms=60000, overlays=layers)
+    assert plan["duration_ms"] == 7400
+    assert plan["render_frames"] == 222
+    assert plan["proxy_unavailable"] == [ASSET_A, ASSET_B]
+    assert plan["over_target_ms"] == -52600
+    assert plan["timeline"][1]["timeline_start_ms"] == 4900
+    assert plan["timeline"][0]["cuts_inside_speech"] == [
+        {"edge": "in", "speech_start_ms": 0, "speech_end_ms": 2000, "text": "first words"}
+    ]
+    assert not tables["media_jobs"] and not tables["media_edits"]
+    parent = call("create_edit", clips=[original, replacement], overlays=layers)
+    assert parent["drive_url"] == f"https://drive.jasonkeung.com/?edit={parent['id']}"
+    assert parent["instructions"]["overlays"][0]["font_size"] == 0.055
+    change = {"edit_id": parent["id"], "splice": {"index": 0, "delete_count": 1}}
+    assert call("plan_edit", **change)["duration_ms"] == 2500
+    child = call("revise_edit", **change, quality="original")
+    assert child["id"] != parent["id"]
+    instructions = child["instructions"]
+    assert instructions["parent_edit_id"] == parent["id"]
+    assert instructions["clips"] == [replacement]
+    assert instructions["overlays"] == parent["instructions"]["overlays"]
+    assert instructions["quality"] == "original"
+    assert call("get_edit", edit_id=parent["id"])["instructions"] == parent["instructions"]
+    assert call("revise_edit", edit_id=child["id"], overlays=[])["instructions"]["overlays"] == []
+    assert len(tables["media_jobs"]) == 3
+
+
+def test_bad_layer_or_revision_never_enqueues(internal_mcp):
+    client, _, tables, _, _ = internal_mcp
+    clip = {"asset_id": ASSET_A, "start_ms": 0, "end_ms": 1000}
+    for props in [
+        {"kind": "text", "text": " "},
+        {"kind": "text", "text": "Oops", "end_ms": 1},
+        {"kind": "text", "text": "Oops", "x": 0.9},
+        {"kind": "text", "text": "Oops", "end_ms": 1001},
+        {"kind": "text", "text": "Oops", "color": "black"},
+        {"kind": "image", "asset_id": FOREIGN},
+        {"kind": "image", "asset_id": ASSET_A},
+        {"kind": "image", "url": "https://example.test/a.jpg"},
+    ]:
+        layer = {"start_ms": 0, "end_ms": 1000, **props}
+        tool_data(tool_call(client, SERVICE_SECRET, "create_edit", {"clips": [clip], "overlays": [layer]}), is_error=True)
+    tool_data(tool_call(client, SERVICE_SECRET, "revise_edit", {"edit_id": FOREIGN}), is_error=True)
+    assert not tables["media_jobs"] and not tables["media_edits"]
+
+
+def test_review_requires_exactly_one_source_and_returns_native_blocks(internal_mcp, monkeypatch):
+    client, _, _, _, _ = internal_mcp
+    blocks = [{"type": "text", "text": "{}"}, {"type": "image", "mimeType": "image/jpeg", "data": "YQ=="},
+              {"type": "audio", "mimeType": "audio/wav", "data": "Yg=="}]
+    monkeypatch.setattr("media.mcp.review_media", lambda *args, **kwargs: {"content": blocks})
+    for args in [{}, {"asset_id": ASSET_A, "edit_id": ASSET_B}, {"asset_id": ASSET_A, "duration_ms": 15001}]:
+        tool_data(tool_call(client, SERVICE_SECRET, "review_media", args), is_error=True)
+    response = tool_call(client, SERVICE_SECRET, "review_media", {"asset_id": ASSET_A})
+    assert tool_result(response) == {"isError": False, "content": blocks}
+    for scope in ("media:presign", "catalog:read"):
+        monkeypatch.setattr(media_auth, "INTERNAL_MCP_SCOPES", frozenset({scope}))
+        result = tool_call(client, SERVICE_SECRET, "review_media", {"asset_id": ASSET_A})
+        assert tool_data(result, is_error=True) == "Token scope is insufficient"

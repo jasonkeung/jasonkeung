@@ -11,7 +11,10 @@ from fastapi import APIRouter, Body, HTTPException, Request, Response
 from pydantic import Field, ValidationError
 
 from .auth import CatalogDB, InternalMcpAuthenticated, Principal, Scope
+from .edit_tools import EditPlan, ReviewMedia, Revision, plan_edit, with_drive_link
+from .review import review_media
 from .router import (
+    TITLE,
     CollectionCreate,
     CollectionKind,
     CollectionUpdate,
@@ -34,7 +37,7 @@ from .router import (
     begin_edit_upload,
     complete_edit_upload,
     create_collection,
-    create_edit,
+    enqueue_edit,
     create_portrait_from_asset,
     create_speaker,
     delete_collection,
@@ -96,6 +99,10 @@ def _number(desc: str) -> dict[str, Any]:
 
 def _uuid(desc: str) -> dict[str, Any]:
     return {"type": "string", "format": "uuid", "description": desc}
+
+
+class _NewEdit(EditCreate):
+    title: TITLE = "MCP edit"
 
 
 TOOLS: list[dict[str, Any]] = [
@@ -190,48 +197,37 @@ TOOLS: list[dict[str, Any]] = [
         },
     },
     {
+        "name": "review_media",
+        "description": (
+            "See and hear a short window of one video proxy or ready edit. Returns a timestamped JPEG sheet "
+            "and matching WAV when available. Start 1500 ms before a join to check continuity. "
+            "For a minute, review four consecutive 15000 ms windows."
+        ),
+        "inputSchema": ReviewMedia.model_json_schema(),
+    },
+    {
+        "name": "plan_edit",
+        "description": (
+            "Dry run a cut or revision without saving. Returns source and output times, cuts inside speech "
+            "and signed duration difference from target_ms. Use clips for a new edit, edit_id for a revision."
+        ),
+        "inputSchema": EditPlan.model_json_schema(),
+    },
+    {
         "name": "create_edit",
         "description": (
-            "Create a multi-clip cut from one or more assets and enqueue its "
-            "render. Each clip is an inclusive [start_ms, end_ms) window."
+            "Queue a cut from ordered [start_ms, end_ms) video windows. Optional text and Drive image overlays "
+            "use assembled timeline milliseconds and normalized coordinates. Review the proxy before mastering."
         ),
-        "inputSchema": {
-            "type": "object",
-            "properties": {
-                "clips": {
-                    "type": "array",
-                    "minItems": 1,
-                    "maxItems": 100,
-                    "description": "Ordered clip windows to stitch.",
-                    "items": {
-                        "type": "object",
-                        "properties": {
-                            "asset_id": _uuid("Source asset."),
-                            "start_ms": _number("Clip start in milliseconds."),
-                            "end_ms": _number("Clip end in milliseconds."),
-                        },
-                        "required": ["asset_id", "start_ms", "end_ms"],
-                    },
-                },
-                "title": {"type": "string", "description": "Human-readable title."},
-                "captions": {
-                    "type": "object",
-                    "description": "Optional burn-in caption instructions.",
-                    "properties": {
-                        "enabled": {"type": "boolean"},
-                        "language": {"type": "string"},
-                        "burn_in": {"type": "boolean"},
-                        "exclude_background": {"type": "boolean"},
-                    },
-                },
-                "quality": {
-                    "type": "string",
-                    "enum": ["proxy", "original"],
-                    "description": "Render from 720p proxies or 4K originals.",
-                },
-            },
-            "required": ["clips"],
-        },
+        "inputSchema": _NewEdit.model_json_schema(),
+    },
+    {
+        "name": "revise_edit",
+        "description": (
+            "Render a new version, preserving the original. Replace clips or splice at a zero-based index. "
+            "Unspecified fields are inherited. Overlay times stay absolute. Set quality=original for a final export."
+        ),
+        "inputSchema": Revision.model_json_schema(),
     },
     {
         "name": "get_edit",
@@ -440,6 +436,9 @@ TOOL_SCOPES: dict[str, Scope] = {
     "get_transcript": "catalog:read",
     "get_captions": "catalog:read",
     "create_edit": "edits:write",
+    "revise_edit": "edits:write",
+    "plan_edit": "catalog:read",
+    "review_media": "media:presign",
     "get_edit": "catalog:read",
     "list_edits": "catalog:read",
     "get_edit_captions": "catalog:read",
@@ -567,18 +566,20 @@ def _dispatch_tool(
             format=arguments.get("format", "vtt"),
             include_background=arguments.get("include_background", False),
         )
+    if name == "review_media":
+        options = ReviewMedia.model_validate(arguments)
+        return review_media(request, principal, db, **options.model_dump())
+    if name == "plan_edit":
+        return plan_edit(EditPlan.model_validate(arguments), principal, db)
     if name == "create_edit":
-        data_dict: dict[str, Any] = {
-            "title": arguments.get("title") or "MCP edit",
-            "clips": arguments["clips"],
-        }
-        if "quality" in arguments and arguments["quality"] is not None:
-            data_dict["quality"] = arguments["quality"]
-        if "captions" in arguments and arguments["captions"] is not None:
-            data_dict["captions"] = arguments["captions"]
-        return create_edit(EditCreate(**data_dict), principal, db)
+        data = _NewEdit.model_validate({key: value for key, value in arguments.items() if value is not None})
+        return with_drive_link(enqueue_edit(data, principal, db))
+    if name == "revise_edit":
+        revision = Revision.model_validate(arguments)
+        data = revision.resolve(principal, db)
+        return with_drive_link(enqueue_edit(data, principal, db, parent_edit_id=revision.edit_id))
     if name == "get_edit":
-        return get_edit(request, UUID(str(arguments["edit_id"])), principal, db)
+        return with_drive_link(get_edit(request, UUID(str(arguments["edit_id"])), principal, db))
     if name == "list_edits":
         page = _PageArgs.model_validate({k: arguments[k] for k in ("limit", "offset") if k in arguments})
         return list_edits(
@@ -721,7 +722,7 @@ def _call_tool(
     scope = TOOL_SCOPES.get(name)
     if scope is None:
         raise ValueError(f"Unknown tool: {name}")
-    if not principal.permits(scope):
+    if not principal.permits(scope) or (name in {"review_media", "revise_edit"} and not principal.permits("catalog:read")):
         return _tool_error("Token scope is insufficient")
 
     try:
@@ -733,6 +734,8 @@ def _call_tool(
     if name in {"get_edit", "get_people_inbox", "list_collections", "get_collection", "list_trip_suggestions"}:
         if not principal.permits("media:presign"):
             result = _without_signed_urls(result)
+    if name == "review_media":
+        return {**result, "isError": False}
     return _tool_result(result)
 
 
