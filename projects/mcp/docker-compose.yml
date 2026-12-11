@@ -1,5 +1,6 @@
 services:
   executor:
+    networks: [default, coolify]
     image: ghcr.io/usefulsoftwareco/executor-selfhost:2.0.0-beta.83@sha256:cc23d9ead751c53ae75a9d42122f7139fd130c4d6b2ac66506cdad07e61a786c
     restart: unless-stopped
     expose: ["4400"]
@@ -7,7 +8,7 @@ services:
       BETTER_AUTH_URL: ${BETTER_AUTH_URL}
       EXECUTOR_TRUSTED_PROXIES: ${EXECUTOR_TRUSTED_PROXIES:-172.16.0.0/12,10.0.0.0/8}
       EXECUTOR_APPS_ALLOW_PRIVATE_FETCH: "true"
-      EXECUTOR_URL_ALLOW_HTTP_ORIGINS: '["http://personal-mcp:8765"]'
+      EXECUTOR_URL_ALLOW_HTTP_ORIGINS: '["http://personal-mcp:8765","http://jasonkeung-api:8001"]'
     volumes:
       - executor_data:/app/data
     depends_on:
@@ -21,6 +22,7 @@ services:
       retries: 3
 
   personal-mcp:
+    networks: [default]
     build:
       context: .
       dockerfile: Dockerfile
@@ -51,3 +53,7 @@ services:
 volumes:
   executor_data:
   personal_mcp_data:
+
+networks:
+  coolify:
+    external: true

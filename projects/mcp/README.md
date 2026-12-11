@@ -26,3 +26,12 @@ For tool calls, copy `.env.example` to `.env`, fill in credentials for the provi
 In the Executor dashboard, add a custom MCP app with Streamable HTTP URL `http://personal-mcp:8765/` and no upstream authentication. Apply the access and approval policies for the tools you want clients to use. Connect clients to `<your Executor origin>/mcp` using one of Executor's supported authentication methods.
 
 See the [Coolify Compose guide](https://coolify.io/docs/applications/builds/docker-compose), the [Executor self-hosting guide](https://executor.sh/docs/run/self-host) and [MCP endpoint guide](https://executor.sh/docs/mcp).
+
+## Media upstream
+
+Add a custom MCP app named `media` in Executor with Streamable HTTP URL
+`http://jasonkeung-api:8001/mcp` and the upstream header
+`Authorization: Bearer <MEDIA_MCP_SERVICE_SECRET>`. Set the same secret on
+the Media backend. Executor reaches the internal listener over the shared
+`coolify` network. Keep the listener off public ingress. Drive's public API
+no longer serves `/api/media/mcp`. Connect agents through Executor's `/mcp`.

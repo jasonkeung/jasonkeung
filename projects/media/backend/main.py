@@ -1,33 +1,13 @@
 import os
-from contextlib import asynccontextmanager
 
-import httpx
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 
 from connections.routes import router as connections_router
-from db import create_pool
+from media.resources import lifespan
 from media.router import router
-from media.schema import ensure_media_schema
 from wordhunt.routes import router as wordhunt_router
 from wordle.routes import router as wordle_router
-
-
-@asynccontextmanager
-async def lifespan(application: FastAPI):
-    pool = create_pool()
-    http_client = httpx.Client(
-        timeout=30.0, limits=httpx.Limits(max_connections=32, max_keepalive_connections=16)
-    )
-    application.state.db_pool = pool
-    application.state.http_client = http_client
-    try:
-        ensure_media_schema(pool)
-        yield
-    finally:
-        http_client.close()
-        if pool is not None:
-            pool.close()
 
 
 app = FastAPI(title="Jason Keung Media", lifespan=lifespan)

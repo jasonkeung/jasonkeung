@@ -13,6 +13,7 @@ from tests.test_media_mcp import (
     OWNER,
     SPEAKER_ALEX,
     SPEAKER_MOM,
+    SERVICE_SECRET,
     bearer,
     new_token,
     rpc,
@@ -24,6 +25,7 @@ from tests.test_media_mcp import (
 
 
 setup = test_media_mcp.setup
+internal_mcp = test_media_mcp.internal_mcp
 
 
 def picture(size=(120, 80), *, orientation=1):
@@ -236,28 +238,26 @@ def test_search_filter_and_names_follow_frame_and_speech_overlap(setup, hybrid):
     assert client.get("search", headers=bearer(), params={"q": "first", "presence": "wrong"}).status_code == 422
 
 
-def test_hosted_visual_people_tools_and_scopes(setup):
-    client, _, tables, store, _ = setup
+def test_internal_visual_people_tools(internal_mcp):
+    client, _, tables, store, _ = internal_mcp
     objects = mock_storage(store)
     objects[photo(tables)] = picture()
-    read = new_token(client, "catalog:read")["token"]
-    listed = tool_result(rpc(client, read, "tools/list"))
+    listed = tool_result(rpc(client, SERVICE_SECRET, "tools/list"))
     names = {tool["name"] for tool in listed["tools"]}
     assert {"get_asset_people", "get_visual_inbox", "list_person_portraits"} <= names
     args = {"asset_id": ASSET_B, "speaker_id": SPEAKER_MOM}
-    assert tool_data(tool_call(client, read, "create_portrait_from_asset", args), is_error=True)
-    created = tool_data(tool_call(client, "owner-jwt", "create_portrait_from_asset", args))
+    created = tool_data(tool_call(client, SERVICE_SECRET, "create_portrait_from_asset", args))
     assert created["status"] == "pending"
-    portraits = tool_data(tool_call(client, read, "list_person_portraits", {"speaker_id": SPEAKER_MOM}))
-    assert portraits["portraits"][0]["id"] == created["id"] and "url" not in portraits["portraits"][0]
+    portraits = tool_data(tool_call(client, SERVICE_SECRET, "list_person_portraits", {"speaker_id": SPEAKER_MOM}))
+    assert portraits["portraits"][0]["id"] == created["id"]
     tables["media_visual_people"].append(appearance(ASSET_B, 0, SPEAKER_MOM, "suggested"))
-    inbox = tool_data(tool_call(client, read, "get_visual_inbox"))["suggestions"]
-    assert len(inbox) == 1 and "frame_url" not in inbox[0]
-    tool_data(tool_call(client, "owner-jwt", "set_visible_person", {**args, "frame_ms": 0, "state": "confirmed"}))
-    assert tool_data(tool_call(client, read, "get_asset_people", {"asset_id": ASSET_B}))["visible"][0]["name"] == "Mom"
-    assert tool_data(tool_call(client, read, "search_media", {
+    inbox = tool_data(tool_call(client, SERVICE_SECRET, "get_visual_inbox"))["suggestions"]
+    assert len(inbox) == 1
+    tool_data(tool_call(client, SERVICE_SECRET, "set_visible_person", {**args, "frame_ms": 0, "state": "confirmed"}))
+    assert tool_data(tool_call(client, SERVICE_SECRET, "get_asset_people", {"asset_id": ASSET_B}))["visible"][0]["name"] == "Mom"
+    assert tool_data(tool_call(client, SERVICE_SECRET, "search_media", {
         "query": "first words", "person_id": SPEAKER_MOM, "presence": "visible",
     }))["results"] == []
-    assert tool_data(tool_call(client, "owner-jwt", "delete_person_portrait", {
+    assert tool_data(tool_call(client, SERVICE_SECRET, "delete_person_portrait", {
         "speaker_id": SPEAKER_MOM, "portrait_id": created["id"],
     })) == {"deleted": True}

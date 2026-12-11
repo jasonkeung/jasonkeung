@@ -1,13 +1,4 @@
-"""Hosted Streamable HTTP MCP endpoint for the Media API.
-
-Exposes the Media agent tools over ``POST /api/media/mcp`` so any standard MCP
-client (Claude, Cursor, T3 Code, ChatGPT, …) can connect straight to
-``https://api.jasonkeung.com/api/media/mcp`` with an existing
-``Authorization: Bearer dm_...`` (or owner JWT) token.
-
-Each ``tools/call`` is dispatched directly in-process to the existing router
-handler functions, so no second container, queue, or stored secret is needed.
-"""
+"""Internal Streamable HTTP endpoint that dispatches tools to Media handlers."""
 
 from __future__ import annotations
 
@@ -19,7 +10,7 @@ from uuid import UUID
 from fastapi import APIRouter, Body, HTTPException, Request, Response
 from pydantic import Field, ValidationError
 
-from .auth import Authenticated, CatalogDB, Principal, Scope
+from .auth import CatalogDB, InternalMcpAuthenticated, Principal, Scope
 from .router import (
     CollectionCreate,
     CollectionKind,
@@ -83,6 +74,7 @@ from .router import (
 )
 
 MCP_PROTOCOL_VERSION = "2024-11-05"
+SUPPORTED_PROTOCOL_VERSIONS = (MCP_PROTOCOL_VERSION, "2025-03-26", "2025-06-18")
 SERVER_INFO = {"name": "jasonkeung-media", "version": "0.2.0"}
 
 # JSON-RPC 2.0 error codes.
@@ -468,9 +460,12 @@ def _error(request_id: Any, code: int, message: str) -> dict[str, Any]:
     }
 
 
-def _initialize() -> dict[str, Any]:
+def _initialize(params: dict[str, Any]) -> dict[str, Any]:
+    if not isinstance(params, dict):
+        raise TypeError("params must be an object")
+    version = params.get("protocolVersion")
     return {
-        "protocolVersion": MCP_PROTOCOL_VERSION,
+        "protocolVersion": version if version in SUPPORTED_PROTOCOL_VERSIONS else MCP_PROTOCOL_VERSION,
         "capabilities": {"tools": {}},
         "serverInfo": SERVER_INFO,
     }
@@ -745,7 +740,7 @@ def _call_method(
     params: dict[str, Any],
 ) -> dict[str, Any]:
     if method == "initialize":
-        return _initialize()
+        return _initialize(params)
     if method == "ping":
         return {}
     if method == "tools/list":
@@ -784,7 +779,7 @@ def _handle_message(
 def mcp_endpoint(
     request: Request,
     payload: Annotated[dict, Body()],
-    principal: Authenticated,
+    principal: InternalMcpAuthenticated,
     db: CatalogDB,
 ):
     # ``payload`` is the caller-provided body; send back a JSON-RPC response or

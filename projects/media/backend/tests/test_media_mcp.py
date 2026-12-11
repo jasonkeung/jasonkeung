@@ -4,15 +4,19 @@ from uuid import UUID, uuid4
 
 import pytest
 from fastapi import FastAPI
+from fastapi.security import HTTPAuthorizationCredentials
 from fastapi.testclient import TestClient
 
+from main import app as public_app
 from media import auth as media_auth
+from media.internal_mcp import create_internal_mcp_app
 from media.router import router
 from media.storage import Blob, BlobStore, SignedPut, keyframe_key
 from media.voiceprints import MODEL_VERSION
 from supabase_auth import AuthVerificationError
 from tests.fake_pg import FakePostgres
 
+SERVICE_SECRET = "test-media-mcp-secret"
 OWNER = str(uuid4())
 OTHER = str(uuid4())
 CREATED = "2026-05-01T12:00:00+00:00"
@@ -190,6 +194,18 @@ def setup(monkeypatch):
         yield client, db, db.tables, store, app
 
 
+@pytest.fixture
+def internal_mcp(setup, monkeypatch):
+    _, db, tables, store, _ = setup
+    monkeypatch.setenv("MEDIA_MCP_SERVICE_SECRET", SERVICE_SECRET)
+    app = create_internal_mcp_app()
+    app.state.db_pool = db
+    app.state.http_client = None
+    app.state.media_blob_store = store
+    with TestClient(app) as client:
+        yield client, db, tables, store, app
+
+
 def new_token(client, *scopes):
     response = client.post(
         "tokens", headers=bearer(), json={"name": "Mac", "scopes": list(scopes)}
@@ -202,7 +218,7 @@ def rpc(client, token, method, params=None, req_id=1):
     body = {"jsonrpc": "2.0", "id": req_id, "method": method}
     if params is not None:
         body["params"] = params
-    return client.post("mcp", headers=bearer(token), json=body)
+    return client.post("/mcp", headers=bearer(token) if token is not None else {}, json=body)
 
 
 def tool_call(client, token, name, arguments=None, req_id=1):
@@ -231,17 +247,17 @@ def tool_data(response, *, is_error=False):
 # --- transport + lifecycle --------------------------------------------------
 
 
-def test_unauthenticated_returns_401(setup):
-    client, *_ = setup
+def test_unauthenticated_returns_401(internal_mcp):
+    client, *_ = internal_mcp
     response = client.post(
-        "mcp", json={"jsonrpc": "2.0", "id": 1, "method": "initialize"}
+        "/mcp", json={"jsonrpc": "2.0", "id": 1, "method": "initialize"}
     )
     assert response.status_code == 401
 
 
-def test_initialize(setup):
-    client, *_ = setup
-    response = rpc(client, "owner-jwt", "initialize")
+def test_initialize(internal_mcp):
+    client, *_ = internal_mcp
+    response = rpc(client, SERVICE_SECRET, "initialize")
     assert response.status_code == 200, response.text
     assert response.json() == {
         "jsonrpc": "2.0",
@@ -254,27 +270,27 @@ def test_initialize(setup):
     }
 
 
-def test_notifications_initialized_returns_202_empty(setup):
-    client, *_ = setup
+def test_notifications_initialized_returns_202_empty(internal_mcp):
+    client, *_ = internal_mcp
     response = client.post(
-        "mcp",
-        headers=bearer("owner-jwt"),
+        "/mcp",
+        headers=bearer(SERVICE_SECRET),
         json={"jsonrpc": "2.0", "method": "notifications/initialized"},
     )
     assert response.status_code == 202
     assert response.content == b""
 
 
-def test_ping(setup):
-    client, *_ = setup
-    body = rpc(client, "owner-jwt", "ping").json()
+def test_ping(internal_mcp):
+    client, *_ = internal_mcp
+    body = rpc(client, SERVICE_SECRET, "ping").json()
     assert body["id"] == 1
     assert body["result"] == {}
 
 
-def test_tools_list_lists_media_tools(setup):
-    client, *_ = setup
-    body = rpc(client, "owner-jwt", "tools/list").json()
+def test_tools_list_lists_media_tools(internal_mcp):
+    client, *_ = internal_mcp
+    body = rpc(client, SERVICE_SECRET, "tools/list").json()
     tools = body["result"]["tools"]
     assert {tool["name"] for tool in tools} == ALL_TOOLS
     assert len(tools) == len(ALL_TOOLS)
@@ -285,27 +301,24 @@ def test_tools_list_lists_media_tools(setup):
 # --- read tools -------------------------------------------------------------
 
 
-def test_tools_call_search_media(setup):
-    client, _, _, _, _ = setup
-    read = new_token(client, "catalog:read")["token"]
-    data = tool_data(tool_call(client, read, "search_media", {"query": "first", "rerank": False}))
+def test_tools_call_search_media(internal_mcp):
+    client, _, _, _, _ = internal_mcp
+    data = tool_data(tool_call(client, SERVICE_SECRET, "search_media", {"query": "first", "rerank": False}))
     assert data["query"] == "first"
     assert data["mode"] in ("keyword", "hybrid")
     assert len(data["results"]) >= 1
 
 
-def test_tools_call_list_assets(setup):
-    client, _, _, _, _ = setup
-    read = new_token(client, "catalog:read")["token"]
-    data = tool_data(tool_call(client, read, "list_assets"))
+def test_tools_call_list_assets(internal_mcp):
+    client, _, _, _, _ = internal_mcp
+    data = tool_data(tool_call(client, SERVICE_SECRET, "list_assets"))
     assert {asset["id"] for asset in data["assets"]} == {ASSET_A, ASSET_B}
 
 
-def test_tools_call_get_transcript(setup):
-    client, _, _, _, _ = setup
-    read = new_token(client, "catalog:read")["token"]
+def test_tools_call_get_transcript(internal_mcp):
+    client, _, _, _, _ = internal_mcp
     data = tool_data(
-        tool_call(client, read, "get_transcript", {"asset_id": ASSET_A})
+        tool_call(client, SERVICE_SECRET, "get_transcript", {"asset_id": ASSET_A})
     )
     assert data["asset_id"] == ASSET_A
     assert [u["text"] for u in data["utterances"]] == [
@@ -317,31 +330,28 @@ def test_tools_call_get_transcript(setup):
     assert by_text["second sentence"]["speaker"] == "SPEAKER_01"
 
 
-def test_tools_call_get_captions(setup):
-    client, _, _, _, _ = setup
-    read = new_token(client, "catalog:read")["token"]
-    data = tool_data(tool_call(client, read, "get_captions", {"asset_id": ASSET_A}))
+def test_tools_call_get_captions(internal_mcp):
+    client, _, _, _, _ = internal_mcp
+    data = tool_data(tool_call(client, SERVICE_SECRET, "get_captions", {"asset_id": ASSET_A}))
     assert data["asset_id"] == ASSET_A
     assert "Mom: first words" in data["content"]
 
 
-def test_tools_call_list_speakers(setup):
-    client, _, _, _, _ = setup
-    read = new_token(client, "catalog:read")["token"]
-    data = tool_data(tool_call(client, read, "list_speakers"))
+def test_tools_call_list_speakers(internal_mcp):
+    client, _, _, _, _ = internal_mcp
+    data = tool_data(tool_call(client, SERVICE_SECRET, "list_speakers"))
     assert [speaker["name"] for speaker in data["speakers"]] == ["Alex", "Mom"]
 
 
 # --- edits ------------------------------------------------------------------
 
 
-def test_tools_call_create_edit(setup):
-    client, _, tables, _, _ = setup
-    write = new_token(client, "edits:write")["token"]
+def test_tools_call_create_edit(internal_mcp):
+    client, _, tables, _, _ = internal_mcp
     data = tool_data(
         tool_call(
             client,
-            write,
+            SERVICE_SECRET,
             "create_edit",
             {
                 "title": "Highlights",
@@ -357,20 +367,18 @@ def test_tools_call_create_edit(setup):
     assert job["job_type"] == "render_edit"
 
 
-def test_tools_call_get_edit(setup):
-    client, _, _, _, _ = setup
-    write = new_token(client, "edits:write")["token"]
-    read = new_token(client, "catalog:read")["token"]
+def test_tools_call_get_edit(internal_mcp):
+    client, _, _, _, _ = internal_mcp
     created = tool_data(
         tool_call(
             client,
-            write,
+            SERVICE_SECRET,
             "create_edit",
             {"clips": [{"asset_id": ASSET_A, "start_ms": 0, "end_ms": 1000}]},
         )
     )
     detail = tool_data(
-        tool_call(client, read, "get_edit", {"edit_id": created["id"]})
+        tool_call(client, SERVICE_SECRET, "get_edit", {"edit_id": created["id"]})
     )
     assert detail["id"] == created["id"]
     assert detail["status"] == "queued"
@@ -379,16 +387,15 @@ def test_tools_call_get_edit(setup):
 # --- annotations ------------------------------------------------------------
 
 
-def test_tools_call_update_utterance(setup):
-    client, _, tables, _, _ = setup
-    write = new_token(client, "annotations:write")["token"]
+def test_tools_call_update_utterance(internal_mcp):
+    client, _, tables, _, _ = internal_mcp
     target = next(
         u for u in tables["media_utterances"] if u["text"] == "second sentence"
     )
     updated = tool_data(
         tool_call(
             client,
-            write,
+            SERVICE_SECRET,
             "update_utterance",
             {"utterance_id": target["id"], "speaker_id": SPEAKER_ALEX},
         )
@@ -400,22 +407,22 @@ def test_tools_call_update_utterance(setup):
 # --- scope enforcement ------------------------------------------------------
 
 
-def test_scope_enforcement_on_mutating_tools(setup):
-    client, _, tables, _, _ = setup
-    read = new_token(client, "catalog:read")["token"]
+def test_scope_enforcement_on_mutating_tools(internal_mcp, monkeypatch):
+    client, _, tables, _, _ = internal_mcp
 
-    # Read tools are allowed with catalog:read.
-    assert tool_call(client, read, "search_media", {"query": "x"}).json()["result"][
+    monkeypatch.setattr(media_auth, "INTERNAL_MCP_SCOPES", frozenset({"catalog:read"}))
+
+    assert tool_call(client, SERVICE_SECRET, "search_media", {"query": "x"}).json()["result"][
         "isError"
     ] is False
-    assert tool_call(client, read, "list_speakers").json()["result"][
+    assert tool_call(client, SERVICE_SECRET, "list_speakers").json()["result"][
         "isError"
     ] is False
 
     # create_edit requires edits:write.
     edit_tool = tool_call(
         client,
-        read,
+        SERVICE_SECRET,
         "create_edit",
         {"clips": [{"asset_id": ASSET_A, "start_ms": 0, "end_ms": 100}]},
     ).json()["result"]
@@ -428,7 +435,7 @@ def test_scope_enforcement_on_mutating_tools(setup):
     )
     utterance_tool = tool_call(
         client,
-        read,
+        SERVICE_SECRET,
         "update_utterance",
         {"utterance_id": target["id"], "is_background": True},
     ).json()["result"]
@@ -436,30 +443,27 @@ def test_scope_enforcement_on_mutating_tools(setup):
     assert "Token scope is insufficient" in utterance_tool["content"][0]["text"]
 
 
-def test_notes_clusters_and_people_tools(setup):
-    client, *_ = setup
-    writer = new_token(client, "annotations:write")["token"]
-    reader = new_token(client, "catalog:read")["token"]
+def test_notes_clusters_and_people_tools(internal_mcp):
+    client, *_ = internal_mcp
 
-    def call(token, tool_name, **args):
-        return tool_data(tool_call(client, token, tool_name, args))
+    def call(tool_name, **args):
+        return tool_data(tool_call(client, SERVICE_SECRET, tool_name, args))
 
-    day = call(writer, "update_day_note", day_date="2026-05-01", user_note="Day out")
-    assert call(reader, "list_day_notes")["notes"] == [day]
-    note = call(writer, "update_clip_note", asset_id=ASSET_A, user_note="Favorite")
-    assert call(reader, "get_clip_note", asset_id=ASSET_A) == note
-    person = call(writer, "create_person", name="Taylor", aliases=["Tay"], preferred_languages=["en"])
+    day = call("update_day_note", day_date="2026-05-01", user_note="Day out")
+    assert call("list_day_notes")["notes"] == [day]
+    note = call("update_clip_note", asset_id=ASSET_A, user_note="Favorite")
+    assert call("get_clip_note", asset_id=ASSET_A) == note
+    person = call("create_person", name="Taylor", aliases=["Tay"], preferred_languages=["en"])
     speaker_id = person["id"]
-    assert call(writer, "update_person", speaker_id=speaker_id, notes="Friend")["notes"] == "Friend"
+    assert call("update_person", speaker_id=speaker_id, notes="Friend")["notes"] == "Friend"
     args = {"asset_id": ASSET_A, "diarization_label": "SPEAKER_01", "speaker_id": speaker_id}
-    assert call(writer, "update_speaker_cluster", **args)["updated_count"] == 1
-    assert any(cluster["speaker_id"] == speaker_id for cluster in call(reader, "list_speaker_clusters", asset_id=ASSET_A)["clusters"])
-    assert call(writer, "delete_person", speaker_id=speaker_id) == {"deleted": True}
-    assert tool_data(tool_call(client, reader, "create_person", {"name": "Private"}), is_error=True) == "Token scope is insufficient"
+    assert call("update_speaker_cluster", **args)["updated_count"] == 1
+    assert any(cluster["speaker_id"] == speaker_id for cluster in call("list_speaker_clusters", asset_id=ASSET_A)["clusters"])
+    assert call("delete_person", speaker_id=speaker_id) == {"deleted": True}
 
 
-def test_people_inbox_tools_and_presign_scope(setup):
-    client, _, tables, store, _ = setup
+def test_people_inbox_tools_with_presigned_previews(internal_mcp):
+    client, _, tables, store, _ = internal_mcp
     sample_id = str(uuid4())
     tables["media_voice_samples"].append(dict(
         id=sample_id, owner_id=OWNER, asset_id=ASSET_A, diarization_label="SPEAKER_01",
@@ -469,46 +473,37 @@ def test_people_inbox_tools_and_presign_scope(setup):
         owner_id=OWNER, asset_id=ASSET_A, kind="proxy", status="ready", storage_key="proxy.mp4",
     ))
     store.presign_get.return_value = "https://blob.test/proxy"
-    reader = new_token(client, "catalog:read")["token"]
-    writer = new_token(client, "annotations:write")["token"]
-    group, = tool_data(tool_call(client, reader, "get_people_inbox"))["groups"]
+    group, = tool_data(tool_call(client, SERVICE_SECRET, "get_people_inbox"))["groups"]
     assert group["sample_ids"] == [sample_id]
-    assert "proxy_url" not in group["previews"][0]
-    store.presign_get.assert_not_called()
-    signed, = tool_data(tool_call(client, "owner-jwt", "get_people_inbox"))["groups"]
-    assert signed["previews"][0]["proxy_url"] == store.presign_get.return_value
-    resolved = tool_data(tool_call(client, writer, "resolve_people_inbox", {
+    assert group["previews"][0]["proxy_url"] == store.presign_get.return_value
+    resolved = tool_data(tool_call(client, SERVICE_SECRET, "resolve_people_inbox", {
         "action": "assign", "sample_ids": [sample_id], "speaker_id": SPEAKER_MOM,
     }))
     assert resolved["updated_utterances"] == 1
-    undo = tool_data(tool_call(client, writer, "undo_people_inbox", {"operation_id": resolved["operation_id"]}))
+    undo = tool_data(tool_call(client, SERVICE_SECRET, "undo_people_inbox", {"operation_id": resolved["operation_id"]}))
     assert undo["reverted_utterances"] == 1
 
 
-def test_collection_and_trip_tools_and_cover_scope(setup):
-    client, _, tables, store, _ = setup
-    reader = new_token(client, "catalog:read")["token"]
-    writer = new_token(client, "annotations:write")["token"]
+def test_collection_and_trip_tools_with_presigned_covers(internal_mcp):
+    client, _, tables, store, _ = internal_mcp
 
-    def call(token, tool_name, **args):
-        return tool_data(tool_call(client, token, tool_name, args))
+    def call(tool_name, **args):
+        return tool_data(tool_call(client, SERVICE_SECRET, tool_name, args))
 
     tables["media_derivatives"].append(dict(
         owner_id=OWNER, asset_id=ASSET_A, kind="thumbnail", status="ready", storage_key="thumbnail.jpg",
     ))
     store.presign_get.return_value = "https://blob.test/thumb"
-    collection = call(writer, "create_collection", name="Clips", asset_ids=[ASSET_A])
+    collection = call("create_collection", name="Clips", asset_ids=[ASSET_A])
     ids = {"collection_id": collection["id"]}
-    assert call(writer, "update_collection", **ids, description="Notes")["description"] == "Notes"
-    assert call(writer, "add_collection_item", **ids, asset_id=ASSET_B) == {"ok": True}
-    assert call(writer, "remove_collection_item", **ids, asset_id=ASSET_B) == {"ok": True}
-    listed, = call(reader, "list_collections", kind="collection", limit=1)["collections"]
-    assert "cover_thumbnail_url" not in listed
-    detail = call(reader, "get_collection", **ids, offset=0)
-    assert "cover_thumbnail_url" not in detail
-    assert detail["assets"][0]["derivatives"]["thumbnail"] == {"status": "ready"}
-    assert call("owner-jwt", "get_collection", **ids)["assets"][0]["derivatives"]["thumbnail"]["url"] == store.presign_get.return_value
-    assert call(writer, "delete_collection", **ids) == {"deleted": True}
+    assert call("update_collection", **ids, description="Notes")["description"] == "Notes"
+    assert call("add_collection_item", **ids, asset_id=ASSET_B) == {"ok": True}
+    assert call("remove_collection_item", **ids, asset_id=ASSET_B) == {"ok": True}
+    listed, = call("list_collections", kind="collection", limit=1)["collections"]
+    assert listed["cover_thumbnail_url"] == store.presign_get.return_value
+    detail = call("get_collection", **ids, offset=0)
+    assert detail["assets"][0]["derivatives"]["thumbnail"]["url"] == store.presign_get.return_value
+    assert call("delete_collection", **ids) == {"deleted": True}
 
     third = asset_row(str(uuid4()))
     tables["media_assets"].append(third)
@@ -517,39 +512,97 @@ def test_collection_and_trip_tools_and_cover_scope(setup):
         (1, 3, 4), ("Tokyo, Japan", "Kyoto, Japan", "Kyoto, Japan"), strict=True,
     ):
         row.update(captured_at=f"2026-01-0{day}T02:00:00Z", metadata={"location_label": location})
-    suggestion, = call(reader, "list_trip_suggestions")["suggestions"]
-    assert "cover_thumbnail_url" not in suggestion
+    suggestion, = call("list_trip_suggestions")["suggestions"]
+    assert suggestion["cover_thumbnail_url"] == store.presign_get.return_value
     args = {key: suggestion[key] for key in ("key", "revision")}
-    trip = call(writer, "save_trip_suggestion", **args, name="Japan")
+    trip = call("save_trip_suggestion", **args, name="Japan")
     assert (trip["kind"], trip["name"]) == ("trip", "Japan")
-    assert call(writer, "save_trip_suggestion", **args)["id"] == trip["id"]
+    assert call("save_trip_suggestion", **args)["id"] == trip["id"]
 
 
-def test_presign_and_external_upload_tools(setup):
-    client, _, tables, store, _ = setup
-    reader = new_token(client, "catalog:read")["token"]
-    signer = new_token(client, "media:presign")["token"]
-    writer = new_token(client, "edits:write")["token"]
+def test_presign_and_external_upload_tools(internal_mcp):
+    client, _, tables, store, _ = internal_mcp
     frame = {"asset_id": ASSET_A, "kind": "keyframe", "frame_ms": 4000, "download": True}
     key = keyframe_key(ASSET_A, 4000)
     tables["media_moments"].append(dict(
         owner_id=OWNER, asset_id=ASSET_A, source_kind="visual", start_ms=4000, metadata={"frame_key": key},
     ))
     store.presign_get.return_value = "https://blob.test/signed"
-    assert tool_data(tool_call(client, reader, "get_asset_url", frame), is_error=True) == "Token scope is insufficient"
-    assert tool_data(tool_call(client, signer, "get_asset_url", frame))["url"] == store.presign_get.return_value
+    assert tool_data(tool_call(client, SERVICE_SECRET, "get_asset_url", frame))["url"] == store.presign_get.return_value
     store.presign_get.assert_called_once_with(key, expires_in=300, filename="kf_4000.jpg")
 
     edit_id = str(uuid4())
     body = dict(edit_id=edit_id, title="Render", size_bytes=100, content_md5="A" * 22 + "==", sha256="a" * 64)
     store.head.return_value = None
     store.presign_put.return_value = SignedPut("https://blob.test/upload", {"If-None-Match": "*"})
-    assert tool_data(tool_call(client, signer, "begin_edit_upload", body), is_error=True) == "Token scope is insufficient"
-    assert tool_data(tool_call(client, writer, "begin_edit_upload", body))["status"] == "draft"
+    assert tool_data(tool_call(client, SERVICE_SECRET, "begin_edit_upload", body))["status"] == "draft"
     etag = "0" * 32
     store.head.return_value = Blob(f"edits/{edit_id}/external.mp4", 100, etag, "video/mp4", "a" * 64)
-    finished = tool_data(tool_call(client, writer, "complete_edit_upload", {"edit_id": edit_id, "etag": etag}))
+    finished = tool_data(tool_call(client, SERVICE_SECRET, "complete_edit_upload", {"edit_id": edit_id, "etag": etag}))
     assert finished["status"] == "ready"
-    assert "output_url" not in finished
-    assert "output_url" not in tool_data(tool_call(client, reader, "get_edit", {"edit_id": edit_id}))
-    assert tool_data(tool_call(client, "owner-jwt", "get_edit", {"edit_id": edit_id}))["output_url"] == store.presign_get.return_value
+    assert tool_data(tool_call(client, SERVICE_SECRET, "get_edit", {"edit_id": edit_id}))["output_url"] == store.presign_get.return_value
+
+
+@pytest.mark.parametrize("version", ["2024-11-05", "2025-03-26", "2025-06-18", "future"])
+def test_initialize_negotiates_protocol(internal_mcp, version):
+    client, *_ = internal_mcp
+    result = tool_result(rpc(client, SERVICE_SECRET, "initialize", {"protocolVersion": version}))
+    assert result["protocolVersion"] == ("2024-11-05" if version == "future" else version)
+
+
+def test_internal_mcp_rejects_rest_credentials(setup, internal_mcp):
+    rest, *_ = setup
+    client, *_ = internal_mcp
+    dm_token = new_token(rest, "catalog:read")["token"]
+    for token in ("wrong", "owner-jwt", dm_token):
+        response = rpc(client, token, "initialize")
+        assert response.status_code == 401
+        assert response.headers["WWW-Authenticate"] == "Bearer"
+
+
+@pytest.mark.parametrize("secret", [None, "  "])
+def test_internal_mcp_disabled_without_secret(internal_mcp, monkeypatch, secret):
+    client, *_ = internal_mcp
+    if secret is None:
+        monkeypatch.delenv("MEDIA_MCP_SERVICE_SECRET")
+    else:
+        monkeypatch.setenv("MEDIA_MCP_SERVICE_SECRET", secret)
+    response = rpc(client, SERVICE_SECRET, "initialize")
+    assert response.status_code == 503
+    assert response.json() == {"detail": "Internal MCP is not configured"}
+    assert client.get("/health").json() == {"status": "ok"}
+    assert client.get("/openapi.json").status_code == 404
+
+
+def test_internal_principal_is_owner_with_explicit_scopes(internal_mcp):
+    credentials = HTTPAuthorizationCredentials(scheme="Bearer", credentials=SERVICE_SECRET)
+    principal = media_auth.authenticate_internal_mcp(credentials)
+    assert principal.owner_id == UUID(OWNER)
+    assert principal.scopes == frozenset({"catalog:read", "annotations:write", "edits:write", "media:presign"})
+    assert not principal.permits("ingest:write")
+
+
+def test_internal_mcp_rejects_non_ascii_credentials(internal_mcp):
+    client, *_ = internal_mcp
+    response = client.post(
+        "/mcp",
+        headers={"Authorization": b"Bearer caf\xe9"},
+        json={"jsonrpc": "2.0", "id": 1, "method": "initialize"},
+    )
+    assert response.status_code == 401
+
+
+def test_public_app_rejects_mcp_route_and_service_secret(setup, internal_mcp, monkeypatch):
+    rest, db, *_ = setup
+    dm_token = new_token(rest, "catalog:read")["token"]
+    monkeypatch.setattr(public_app.state, "db_pool", db, raising=False)
+    monkeypatch.setattr(public_app.state, "http_client", None, raising=False)
+    with TestClient(public_app) as client:
+        for token in ("owner-jwt", dm_token, SERVICE_SECRET):
+            assert client.post("/api/media/mcp", headers=bearer(token), json={}).status_code == 404
+        for token in ("owner-jwt", dm_token):
+            assert client.get("/api/media/assets", headers=bearer(token)).status_code == 200
+        assert client.get("/api/media/assets", headers=bearer(SERVICE_SECRET)).status_code == 401
+
+        monkeypatch.setenv("MEDIA_MCP_SERVICE_SECRET", dm_token)
+        assert client.get("/api/media/assets", headers=bearer(dm_token)).status_code == 401
