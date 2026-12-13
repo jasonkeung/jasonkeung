@@ -1,0 +1,213 @@
+#!/usr/bin/env python3
+"""Create or reconnect a private Boat sandbox for T3 Code's managed SSH runtime."""
+
+import argparse
+import fcntl
+import json
+import os
+import re
+import subprocess
+import tempfile
+from pathlib import Path
+
+sshdir = Path.home() / ".ssh"
+routes = sshdir / "boat-t3.d"
+
+
+def fail(message):
+    raise SystemExit(message)
+
+
+def boat(*args):
+    result = subprocess.run(["boat", "--no-update", "--json", *args], stdout=subprocess.PIPE, text=True)
+    records = [json.loads(line) for line in result.stdout.splitlines() if line.strip()]
+    if not records or result.returncode or records[-1].get("event") == "error":
+        fail((records[-1].get("error") if records else None) or "Boat failed. Check boat list --all before retrying.")
+    return records[-1]
+
+
+def atomic(path, text):
+    with tempfile.NamedTemporaryFile(mode="w", dir=path.parent, delete=False) as f:
+        f.write(text)
+    os.replace(f.name, path)
+
+
+def route(box, alias):
+    # Ask Boat to resolve its live SSH destination and pinned key, scoped to this invocation.
+    with tempfile.TemporaryDirectory() as tmp:
+        helper = Path(tmp) / "ssh"
+        helper.write_text('#!/bin/sh\nprintf "%s\\n" "$@" > "$BOAT_T3_ARGS"\n')
+        helper.chmod(0o700)
+        output = Path(tmp) / "args"
+        subprocess.run(
+            ["boat", "--no-update", "ssh", box, "true"],
+            check=True,
+            env=dict(os.environ, PATH=tmp + os.pathsep + os.environ["PATH"], BOAT_T3_ARGS=str(output)),
+        )
+        if not output.exists():
+            fail("Boat SSH options unavailable. Update boat-t3 for this Boat CLI.")
+        args = output.read_text().splitlines()
+    if len(args) < 4 or len(args) % 2 or args[-1:] != ["true"] or not re.fullmatch(r"user@[a-zA-Z0-9.:-]+", args[-2]):
+        fail("Unexpected Boat SSH destination.")
+    host = args[-2].split("@")[1]
+    opts = {}
+    for flag, val in zip(args[:-2:2], args[1:-2:2]):
+        if flag == "-o":
+            k, _, v = val.partition("=")
+            opts[k] = v
+        elif flag in ("-p", "-i"):
+            opts[{"-p": "Port", "-i": "IdentityFile"}[flag]] = val
+    keys = ["Port", "IdentityFile", "UserKnownHostsFile", "HostKeyAlias", "IdentitiesOnly", "StrictHostKeyChecking"]
+    if (
+        any(not re.fullmatch(r"[a-zA-Z0-9_./:-]+", opts.get(k, "")) for k in keys)
+        or opts["StrictHostKeyChecking"] != "yes"
+        or opts["IdentitiesOnly"] != "yes"
+    ):
+        fail("Boat did not supply the expected pinned SSH configuration.")
+    return f"# Boat sandbox {box}\nHost {alias}\n    User user\n    HostName {host}\n" + "".join(
+        f"    {k} {opts[k]}\n" for k in keys
+    )
+
+
+def valid_name(name):
+    return bool(re.fullmatch("[a-z0-9][a-z0-9-]{0,48}", name or ""))
+
+
+def alias_for(box):
+    key = box["name"] if valid_name(box["name"]) else box["id"].replace("_", "-")
+    return "boat-" + key
+
+
+def here():
+    box = boat("info", "self")["sandbox"]
+    if box["id"] != os.environ.get("BOAT_ID"):
+        fail("Run here inside the Boat sandbox, or use up on your Mac.")
+    installed = Path.home() / ".local/bin/boat-t3"
+    if Path(__file__).absolute() == installed and not installed.is_symlink():
+        installed.chmod(0o700)
+    settings = Path.home() / ".t3/userdata/settings.json"
+    settings.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        with settings.open("x") as f:
+            json.dump({"environmentName": box["name"]}, f)
+        print("Prepared the T3 display name.")
+    except FileExistsError:
+        print("Kept existing T3 settings.")
+    print(f"On your Mac run: boat-t3 up {box['id']}")
+    print("Then choose SSH in T3 Code and enter", alias_for(box))
+
+
+def main():
+    p = argparse.ArgumentParser(
+        description=__doc__,
+        epilog="Example: boat-t3 new studio large   |   boat-t3 up studio   |   boat-t3 stop studio",
+    )
+    p.add_argument("action", choices=["new", "up", "stop", "list", "here"])
+    p.add_argument("name", nargs="?")
+    p.add_argument("size", nargs="?", choices=["small", "standard", "large", "xlarge"])
+    a = p.parse_args()
+    if a.action in ("list", "here") and a.name:
+        p.error("This action takes no name.")
+    if a.action == "here":
+        return here()
+    if a.action == "new" and not valid_name(a.name):
+        p.error("Use a lowercase name with letters, digits or hyphens.")
+    if a.action not in ("list", "new") and (not a.name or a.size):
+        p.error("Supply a name or sandbox ID without a size.")
+    data = boat("list", "--all")
+    boxes = data["sandboxes"]
+    if a.action == "list":
+        for b in boxes:
+            print(b["name"], b["id"], b["type"], b["state"], sep="\t")
+        return
+    if data["pageInfo"]["hasMore"]:
+        fail("Incomplete list. Use Boat directly.")
+    matches = [b for b in boxes if a.name in (b["name"], b["id"])]
+    if a.action != "new" and len(matches) != 1:
+        fail("Expected one exact Boat name or ID. See boat-t3 list.")
+    alias = "boat-" + a.name if a.action == "new" else alias_for(matches[0])
+    path = routes / (alias + ".conf")
+    config = sshdir / "config"
+    if config.is_symlink():
+        fail("Refusing to replace a symlinked SSH config.")
+    original = config.read_text() if config.exists() else ""
+    include = "Include ~/.ssh/boat-t3.d/*.conf\n"
+    if a.action == "new":
+        if matches or path.exists():
+            fail("Name already used. Try boat-t3 up " + a.name)
+        # Seed only the display name. T3 generates a unique environment ID on first connect.
+        with tempfile.TemporaryDirectory() as tmp:
+            seed = Path(tmp) / "settings.json"
+            seed.write_text(json.dumps({"environmentName": a.name}))
+            result = boat(
+                "new",
+                "--name",
+                a.name,
+                "--type",
+                {"standard": "default"}.get(a.size, a.size or "default"),
+                "--visibility",
+                "private",
+                "--environment",
+                "base",
+                "--file",
+                ".t3/userdata/settings.json=" + str(seed),
+            )
+            box = result["id"]
+    else:
+        b = matches[0]
+        box = b["id"]
+        if path.exists() and not path.read_text().startswith("# Boat sandbox " + box + "\n"):
+            fail("The saved alias belongs to another sandbox.")
+        if box == os.environ.get("BOAT_ID"):
+            if a.action == "up":
+                return here()
+            fail("Stop this machine from another host.")
+        if a.action == "stop":
+            if b["state"] not in ("stopped", "stopping"):
+                boat("stop", box)
+            print("Check snapshot status with boat-t3 list.")
+            return
+        if b["state"] == "stopped":
+            boat("resume", box)
+        elif b["state"] not in ("idle", "ready", "running", "busy"):
+            fail("Boat state: " + b["state"] + ". Retry later.")
+    print(f"{box} is running. To retry setup, use boat-t3 up {box}", flush=True)
+    text = route(box, alias)
+    # Retain ID aliases saved by earlier desktop SSH setups.
+    if re.fullmatch(r"bx_[a-zA-Z0-9]+", box) and alias != "boat-" + box:
+        text = text.replace(f"Host {alias}\n", f"Host {alias} boat-{box}\n")
+    if a.action == "new" or matches[0].get("environment") == "base":
+        prepare = 'if [ -f "$HOME/.local/bin/boat-t3" ]; then python3 "$HOME/.local/bin/boat-t3" here >/dev/null || exit 1; fi; '
+    else:
+        prepare = ""
+    test = ["/usr/bin/ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=15"]
+    with tempfile.NamedTemporaryFile(mode="w", dir=sshdir) as f:
+        f.write(text)
+        f.flush()
+        subprocess.run(
+            test
+            + [
+                "-F",
+                f.name,
+                alias,
+                prepare + "sh -lc 'command -v codex && codex login status; command -v claude; true'",
+            ],
+            check=True,
+        )
+    atomic(path, text)
+    if include not in original.splitlines(True):
+        atomic(config, include + original)
+    subprocess.run(test + [alias, "true"], check=True)
+    print(f"T3 Code → Settings → Environments → Add environment → SSH → {alias}")
+    print("First connection installs T3 automatically. If already added, reconnect the existing entry.")
+
+
+if __name__ == "__main__":
+    os.umask(0o077)
+    routes.mkdir(mode=0o700, parents=True, exist_ok=True)
+    with (routes / ".lock").open("a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        try:
+            main()
+        except (OSError, ValueError, KeyError, subprocess.CalledProcessError) as e:
+            fail(str(e))

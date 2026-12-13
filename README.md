@@ -9,6 +9,7 @@ A small monorepo for a private media library, six games, and the Design Field Gu
 | `projects/media/worker` | Background metadata, thumbnail, and playback processing |
 | `projects/media/macos` | macOS companion and camera sync daemon |
 | `projects/mcp` | Personal MCP tools served by a private sidecar behind Executor |
+| [`projects/boat-t3`](projects/boat-t3) | Create and reconnect Boat sandboxes for T3 Code over SSH |
 | `projects/usage-bar` | Native macOS menu bar app for ChatGPT and Antigravity usage limits |
 | `projects/content` | Short-form video factory (Remotion, Three.js/Canvas, procedural audio, and optional OpenRouter polish) |
 | `packages/design-system` | Shared theme tokens and React UI primitives |
