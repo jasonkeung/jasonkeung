@@ -1,10 +1,11 @@
-"""Authenticated HTTP interface to the Aside CLI."""
+"""Authenticated HTTP interface to the Aside MCP server and CLI."""
 
 import hmac
 import json
 import math
 import os
 import re
+import queue
 import shutil
 import subprocess
 import threading
@@ -50,9 +51,145 @@ def parse_json(raw):
     return json.loads(raw, parse_constant=reject_constant, parse_float=finite_float)
 
 
+class AsideMcp:
+    """One stdio connection. Never replay a call after a lost response."""
+
+    def __init__(self, bridge):
+        self.bridge = bridge
+        self.lock = threading.Lock()
+        self.process = None
+        self.sequence = 0
+
+    def close(self):
+        with self.lock:
+            self.disconnect()
+
+    def disconnect(self):
+        process, self.process = self.process, None
+        if process is not None:
+            try:
+                process.stdin.close()
+            except BrokenPipeError:
+                pass
+            try:
+                process.wait(timeout=2)
+            except subprocess.TimeoutExpired:
+                process.kill()
+                process.wait()
+            process.stdout.close()
+
+    @staticmethod
+    def read(stream, replies):
+        try:
+            for line in stream:
+                message = parse_json(line)
+                if "id" in message and "method" not in message:
+                    replies.put(message)
+        except (OSError, ValueError, TypeError, RecursionError):
+            pass
+        finally:
+            replies.put(None)
+
+    def send(self, method, params, timeout=None):
+        message = dict(jsonrpc="2.0", method=method, params=params)
+        if timeout is not None:
+            self.sequence += 1
+            message["id"] = self.sequence
+        self.process.stdin.write(json.dumps(message, ensure_ascii=False).encode() + b"\n")
+        self.process.stdin.flush()
+        if timeout is None:
+            return
+        response = self.replies.get(timeout=timeout)
+        if not response or response.get("id") != self.sequence:
+            raise OSError("Lost Aside MCP connection")
+        if "error" in response:
+            raise RequestError(502, str(response["error"].get("message", "MCP error"))[:500])
+        result = response["result"]
+        if not isinstance(result, dict):
+            raise OSError("Invalid MCP response")
+        return result
+
+    def call(self, name, arguments):
+        with self.lock:
+            try:
+                if self.process is None or self.process.poll() is not None:
+                    self.disconnect()
+                    self.process = subprocess.Popen(
+                        [self.bridge.executable(), "mcp"], env=self.bridge.child_env,
+                        stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                    )
+                    self.replies = queue.Queue()
+                    threading.Thread(target=self.read, args=(self.process.stdout, self.replies),
+                                     daemon=True).start()
+                    self.send("initialize", dict(
+                        protocolVersion="2025-03-26", capabilities={},
+                        clientInfo=dict(name="aside-bridge", version="2"),
+                    ), 15)
+                    self.send("notifications/initialized", {})
+                return self.send("tools/call", dict(name=name, arguments=arguments),
+                                 1800 if name == "exec" else 135)
+            except RequestError:
+                self.disconnect()
+                raise
+            except queue.Empty:
+                self.disconnect()
+                raise RequestError(504, "Aside MCP timed out. Inspect before retrying.") from None
+            except (OSError, ValueError, KeyError, TypeError, AttributeError):
+                self.disconnect()
+                raise RequestError(502, "Aside MCP disconnected. Check the CLI and session.") from None
+
+
+def validate_text(value, name):
+    if not isinstance(value, str) or not value.strip() or "\0" in value:
+        raise RequestError(400, f"Invalid {name}")
+    try:
+        value.encode("utf-8")
+    except UnicodeEncodeError:
+        raise RequestError(400, f"Invalid Unicode in {name}") from None
+    return value
+
+
+def check_fields(body, allowed):
+    if body.keys() - allowed:
+        raise RequestError(400, "Unknown request fields")
+
+
+def metadata(body):
+    fields = {}
+    for key in ("agent", "title", "session_title"):
+        if key in body:
+            value = validate_text(body[key], key)
+            if len(value) > 256:
+                raise RequestError(400, f"{key} is too long")
+            fields[key] = value
+    return fields
+
+
+def bounded_int(body, key, default, minimum, maximum):
+    value = body.get(key, default)
+    if type(value) is not int or not minimum <= value <= maximum:
+        raise RequestError(400, f"Invalid {key}")
+    return value
+
+
+def mcp_result(response, session_id):
+    text = "\n".join(part["text"] for part in response.get("content", [])
+                     if part.get("type") == "text")
+    match = re.match(r"^session_id:\s*([A-Za-z0-9_-]+)\s*", text)
+    if match:
+        session_id = match[1]
+        text = text[match.end():]
+    failed = response.get("isError") or not session_id
+    if failed:
+        return dict(session_id=session_id, outcome="failed", answer=None,
+                    error=text or "Aside MCP returned no session ID", exit_code=1)
+    return dict(session_id=session_id, outcome="completed", answer=text, error=None, exit_code=0)
+
+
+
 @dataclass
 class Job:
-    command: list[str]
+    command: list[str] | dict
     session_id: str | None
     job_id: str = field(default_factory=lambda: uuid.uuid4().hex)
     status: str = "queued"
@@ -79,24 +216,33 @@ class Bridge(ThreadingHTTPServer):
         self.jobs = {}
         self.running = 0
         self.closing = False
+        self.active_sessions = set()
+        self.mcp_workers = [AsideMcp(self) for _ in range(max_concurrent)]
+        self.discovery = AsideMcp(self)
+        self.repl = AsideMcp(self)
         super().__init__(address, Handler)
-        for _ in range(max_concurrent):
-            threading.Thread(target=self.worker, daemon=True).start()
+        for worker in self.mcp_workers:
+            threading.Thread(target=self.worker, args=(worker,), daemon=True).start()
 
     def server_close(self):
         with self.condition:
             self.closing = True
             self.condition.notify_all()
         super().server_close()
+        for client in [self.discovery, self.repl, *self.mcp_workers]:
+            client.close()
 
-    def run_aside(self, command, *, timeout=None):
+    def executable(self):
         executable = self.aside_bin
         if os.name == "nt":
             executable = shutil.which(executable)
             if executable is None or not executable.lower().endswith(".exe"):
                 raise OSError("ASIDE_BRIDGE_BIN must resolve to a native Windows executable")
+        return executable
+
+    def run_aside(self, command, *, timeout=None):
         return subprocess.run(
-            [executable, *command],
+            [self.executable(), *command],
             shell=False,
             stdin=subprocess.DEVNULL,
             capture_output=True,
@@ -106,17 +252,33 @@ class Bridge(ThreadingHTTPServer):
             env=self.child_env,
         )
 
-    def worker(self):
+    def ready(self):
+        return next((job for job in self.queue if job.session_id not in self.active_sessions), None)
+
+    def worker(self, client):
         while True:
             with self.condition:
-                self.condition.wait_for(lambda: self.queue or self.closing)
+                self.condition.wait_for(lambda: self.closing or self.ready() is not None)
                 if self.closing:
                     return
-                job = self.queue.popleft()
+                job = self.ready()
+                self.queue.remove(job)
+                if job.session_id:
+                    self.active_sessions.add(job.session_id)
                 job.status = "running"
                 self.running += 1
-            result = self.run_job(job)
+            try:
+                if isinstance(job.command, dict):
+                    result = mcp_result(client.call("exec", job.command), job.session_id)
+                else:
+                    result = self.run_job(job)
+            except RequestError as error:
+                result = dict(session_id=job.session_id, outcome="failed", error=str(error))
+            except Exception:
+                result = dict(session_id=job.session_id, outcome="failed", error="Invalid Aside response")
             with self.condition:
+                self.active_sessions.discard(job.session_id)
+                self.condition.notify_all()
                 job.session_id = result.pop("session_id")
                 job.result = result
                 job.status = "completed"
@@ -164,19 +326,20 @@ class Bridge(ThreadingHTTPServer):
         return {**response, **job.result}
 
     def enqueue(self, body, session_id=None):
-        prompt = body.get("prompt")
-        if not isinstance(prompt, str) or not prompt.strip() or "\0" in prompt:
-            raise RequestError(400, "A nonempty prompt without NUL characters is required")
-        try:
-            prompt.encode("utf-8")
-        except UnicodeEncodeError:
-            raise RequestError(400, "Prompt must contain valid Unicode") from None
+        prompt = validate_text(body.get("prompt"), "prompt")
+        if session_id is None and "session_id" in body:
+            session_id = validate_flag("session_id", body.pop("session_id"))
+        if "profile_id" in body:
+            if "profile" in body:
+                raise RequestError(400, "Specify only one profile")
+            body["profile"] = body.pop("profile_id")
+        info = metadata(body)
         wait = body.get("wait_seconds", 45)
         if type(wait) not in (int, float) or (isinstance(wait, float) and not math.isfinite(wait)):
             raise RequestError(400, "wait_seconds must be a finite number")
 
         flags = []
-        allowed = {"prompt", "wait_seconds", "timeout"}
+        allowed = {"prompt", "wait_seconds", "timeout", *info}
         if session_id is None:
             allowed.update(("permission", "effort", "account", "profile", "incognito"))
             permission = body.get("permission", "guard")
@@ -198,16 +361,31 @@ class Bridge(ThreadingHTTPServer):
             if name in body:
                 flags.extend((f"--{name}", validate_flag(name, body[name])))
 
-        command = ["exec", "--json", *flags, "--", prompt]
-        if session_id is not None:
+        cli_options = {"timeout", "effort", "account"} & body.keys()
+        if not cli_options and not body.get("incognito") and body.get("permission", "guard") == "guard":
+            command = {"prompt": prompt, **info}
+            if session_id:
+                command["session_id"] = session_id
+            if "profile" in body:
+                command["profile_id"] = body["profile"]
+        elif session_id is not None:
+            if info:
+                raise RequestError(400, "CLI resume with timeout does not support metadata")
             command = ["session", "resume", "--json", *flags, "--", session_id, prompt]
+        else:
+            if "agent" in info:
+                flags.append("--agent=" + info["agent"])
+            title = info.get("title") or info.get("session_title")
+            if title:
+                flags.append("--title=" + title)
+            command = ["exec", "--json", *flags, "--", prompt]
         job = Job(command, session_id)
         with self.condition:
             if len(self.queue) >= QUEUE_LIMIT:
                 raise RequestError(503, "Job queue is full")
             self.jobs[job.job_id] = job
             self.queue.append(job)
-            self.condition.notify()
+            self.condition.notify_all()
         job.done.wait(max(0, min(120, wait)))
         with self.condition:
             return (200 if job.status == "completed" else 202), self.snapshot(job)
@@ -289,10 +467,43 @@ class Handler(BaseHTTPRequestHandler):
                 job = server.jobs.get(match[1])
                 if job is not None:
                     return 200, server.snapshot(job)
-        match = re.fullmatch(r"/sessions/([^/]+)(?:/(resume|stop))?", path)
+        if self.command == "POST" and path in ("/repl", "/browser_profiles", "/memory_search"):
+            body = self.read_body(optional=True)
+            client = server.discovery
+            if path == "/repl":
+                check_fields(body, {"code", "profile_id", "agent", "title", "session_title"})
+                validate_text(body.get("code"), "code")
+                metadata(body)
+                if "profile_id" in body:
+                    validate_flag("profile", body["profile_id"])
+                client = server.repl
+            elif path == "/memory_search":
+                check_fields(body, {"queries", "max_results"})
+                queries = body.get("queries")
+                if not isinstance(queries, list) or not 1 <= len(queries) <= 3:
+                    raise RequestError(400, "Expected one to three queries")
+                for query in queries:
+                    validate_text(query, "query")
+                bounded_int(body, "max_results", 5, 1, 10)
+            else:
+                check_fields(body, set())
+            return 200, client.call(path[1:], body)
+        if self.command == "POST" and path == "/sessions/list":
+            body = self.read_body(optional=True)
+            check_fields(body, {"limit", "offset"})
+            limit = bounded_int(body, "limit", 20, 1, 200)
+            offset = bounded_int(body, "offset", 0, 0, 2**31-1)
+            return self.session_command(["list", "--json", "--limit", str(limit),
+                                         "--offset", str(offset)])
+        match = re.fullmatch(r"/sessions/([^/]+)(?:/(resume|stop|queue|steer))?", path)
         if match:
             session_id = validate_flag("session_id", match[1])
             action = match[2]
+            if self.command == "POST" and action in ("queue", "steer"):
+                body = self.read_body()
+                check_fields(body, {"prompt"})
+                prompt = validate_text(body.get("prompt"), "prompt")
+                return self.session_command([action, "--json", "--", session_id, prompt])
             if self.command == "POST" and action == "resume":
                 return server.enqueue(self.read_body(), session_id)
             if self.command == "POST" and action == "stop":
@@ -311,6 +522,13 @@ class Handler(BaseHTTPRequestHandler):
                 return 200, dict(session_id=session_id, output=output)
         raise RequestError(404, "Endpoint or job not found")
 
+    def session_command(self, args):
+        process = self.immediate(["session", *args])
+        try:
+            return 200, parse_json(process.stdout)
+        except (ValueError, RecursionError):
+            raise RequestError(502, "Invalid Aside CLI response") from None
+
     def immediate(self, command, *, failure_status=502):
         try:
             process = self.server.run_aside(command, timeout=10)
@@ -328,7 +546,7 @@ def main():
              int(os.getenv("ASIDE_BRIDGE_PORT", "8787"))),
             token=os.getenv("ASIDE_BRIDGE_TOKEN", ""),
             aside_bin=os.getenv("ASIDE_BRIDGE_BIN", "aside"),
-            max_concurrent=int(os.getenv("ASIDE_BRIDGE_MAX_CONCURRENT", "1")),
+            max_concurrent=int(os.getenv("ASIDE_BRIDGE_MAX_CONCURRENT", "2")),
             allow_full_access=os.getenv("ASIDE_BRIDGE_ALLOW_FULL_ACCESS", "").lower()
             in {"true", "1"},
         ) as server:

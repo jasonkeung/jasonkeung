@@ -20,7 +20,34 @@ import sys
 import time
 
 args = sys.argv[1:]
-if args == ["--version"]:
+if args == ["mcp"]:
+    import os
+    assert "ASIDE_BRIDGE_TOKEN" not in os.environ
+    for line in sys.stdin:
+        request = json.loads(line)
+        if "id" not in request:
+            continue
+        result = {}
+        if request["method"] == "tools/call":
+            print(json.dumps({"method": "notifications/progress"}), flush=True)
+            params = request["params"]
+            payload = params["arguments"]
+            text = json.dumps(dict(pid=os.getpid(), **params))
+            if params["name"] == "exec":
+                prompt = payload["prompt"]
+                if prompt == "slow":
+                    time.sleep(0.7)
+                if prompt == "crash":
+                    sys.exit(2)
+                if prompt == "error":
+                    result["isError"] = True
+                sid = payload.get("session_id", "ses_fixture")
+                text = "session_id: " + sid + "\n\n" + (text if prompt == "args" else prompt)
+            result["content"] = [{"type": "text", "text": text}]
+        print(json.dumps(dict(jsonrpc="2.0", id=request["id"], result=result)), flush=True)
+elif args[:2] in (["session", "queue"], ["session", "steer"], ["session", "list"]):
+    print(json.dumps({"args": args}))
+elif args == ["--version"]:
     print("fake-aside 1.0")
 elif args[:2] == ["session", "inspect"]:
     assert args[2] == "--json"
@@ -53,7 +80,7 @@ else:
 
 
 @pytest.fixture
-def bridge(tmp_path, monkeypatch):
+def bridge(tmp_path, monkeypatch, request):
     monkeypatch.syspath_prepend(str(BRIDGE_DIRECTORY))
     module = importlib.import_module("aside_bridge")
     fake = tmp_path / "fake_aside.py"
@@ -62,13 +89,14 @@ def bridge(tmp_path, monkeypatch):
     aside_bin = str(fake)
     if os.name == "nt":
         aside_bin = sys.executable
-        run = module.subprocess.run
+        run = module.subprocess.Popen
 
         def run_fake(args, **kwargs):
             return run([args[0], str(fake), *args[1:]], **kwargs)
 
-        monkeypatch.setattr(module.subprocess, "run", run_fake)
-    with module.Bridge(("127.0.0.1", 0), token=TOKEN, aside_bin=aside_bin) as server:
+        monkeypatch.setattr(module.subprocess, "Popen", run_fake)
+    with module.Bridge(("127.0.0.1", 0), token=TOKEN, aside_bin=aside_bin,
+                       max_concurrent=getattr(request, "param", 1)) as server:
         thread = threading.Thread(target=server.serve_forever)
         thread.start()
         try:
@@ -198,7 +226,7 @@ def test_body_limit_and_unknown_job(bridge):
 
 
 def test_non_json_result(bridge):
-    status, job = submit(bridge, "non-JSON")
+    status, job = submit(bridge, "non-JSON", timeout="5m")
     assert status == 200
     assert job["outcome"] == "failed"
     assert job["answer"] == "plain answer"
@@ -220,3 +248,68 @@ def test_session_endpoints(bridge):
     assert call(bridge, path + "/stop", method="POST") == (200, {
         "stopped": True, "session_id": session_id, "output": "stopped",
     })
+
+
+def post(bridge, path, **fields):
+    return call(bridge, path, method="POST", body=fields)
+
+
+def test_native_exec_and_resume(bridge):
+    _, job = submit(bridge, "args", profile_id="work", title="Browser", agent="codex")
+    assert json.loads(job["answer"])["arguments"] == {
+        "profile_id": "work", "title": "Browser", "agent": "codex", "prompt": "args",
+    }
+    _, resumed = submit(bridge, "follow up", session_id="original")
+    assert resumed["session_id"] == "original"
+    assert resumed["answer"] == "follow up"
+    assert submit(bridge, "args", session_id="original", profile_id="work")[0] == 400
+    assert submit(bridge, "args", profile="work", profile_id="work")[0] == 400
+
+
+def test_persistent_repl_and_discovery(bridge):
+    def run(path, **fields):
+        status, result = post(bridge, path, **fields)
+        assert status == 200
+        return json.loads(result["content"][0]["text"])
+
+    first = run("/repl", code="const x = 1", profile_id="p")
+    assert first["pid"] == run("/repl", code="console.log(x)")["pid"]
+    assert run("/browser_profiles")["name"] == "browser_profiles"
+    assert run("/memory_search", queries=["test"])["arguments"] == {"queries": ["test"]}
+
+
+def test_mcp_errors_do_not_replay_or_kill_worker(bridge):
+    assert submit(bridge, "error")[1]["outcome"] == "failed"
+    assert submit(bridge, "crash")[1]["outcome"] == "failed"
+    assert submit(bridge, "recovered")[1]["answer"] == "recovered"
+
+
+@pytest.mark.parametrize("action", ["queue", "steer"])
+def test_active_controls(bridge, action):
+    assert post(bridge, f"/sessions/s1/{action}", prompt="--help") == (
+        200, {"args": ["session", action, "--json", "--", "s1", "--help"]})
+    assert post(bridge, "/sessions/list", limit=3, offset=1)[1]["args"] == [
+        "session", "list", "--json", "--limit", "3", "--offset", "1"]
+
+
+@pytest.mark.parametrize("path,body", [
+    ("/sessions/list", {"limit": True}), ("/sessions/list", {"offset": -1}),
+    ("/sessions/bad!/queue", {"prompt": "x"}), ("/sessions/s1/steer", {"prompt": ""}),
+    ("/memory_search", {"queries": []}), ("/memory_search", {"queries": ["x"], "max_results": 11}),
+    ("/browser_profiles", {"unknown": 1}), ("/repl", {"code": "x", "profile_id": "--bad"}),
+    ("/jobs", {"prompt": "x", "session_id": "--bad"}),
+])
+def test_new_route_validation_and_auth(bridge, path, body):
+    assert call(bridge, path, method="POST", body=body, token=None)[0] == 401
+    assert post(bridge, path, **body)[0] == 400
+
+
+@pytest.mark.parametrize("bridge", [2], indirect=True)
+def test_parallel_jobs_serialize_one_session(bridge):
+    _, first = submit(bridge, "slow", session_id="one", wait_seconds=0)
+    _, next_turn = submit(bridge, "later", session_id="one", wait_seconds=0)
+    _, other = submit(bridge, "independent", session_id="two", wait_seconds=0)
+    assert poll(bridge, other)["answer"] == "independent"
+    assert call(bridge, "/jobs/" + next_turn["job_id"])[1]["status"] == "queued"
+    assert poll(bridge, first)["answer"] == "slow"
+    assert poll(bridge, next_turn)["answer"] == "later"
