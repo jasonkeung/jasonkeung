@@ -1,5 +1,9 @@
 # Repository Agent Guide
 
+## Pull requests
+
+Unless the user asks otherwise, open a PR for completed changes, monitor CI and reviews, and merge into `main` once required checks and approvals pass. Fix failures and address feedback without bypassing branch protections.
+
 ## Design System & UI SDK
 
 All shared UI controls live in `@jasonkeung/design-system` (`packages/design-system`), built on shadcn's `ui-sdk` base (`ui-sdk-nova`, `@ui-sdk/react`, and `@ui-sdk/core`). Import controls from `@jasonkeung/design-system/*` rather than importing `@ui-sdk/react/*` primitives directly in app code (see `packages/design-system/README.md`).
