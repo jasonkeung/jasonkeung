@@ -136,3 +136,7 @@ The exported/imported document is the full world state:
 `sold + leftover === cups`, `revenue === sold * price`, and
 `cost === cups * 2 + 230` (a $2 cup cost plus $230 daily rent). Cash starts at
 $10,000 per shop.
+
+## Format 5 production
+
+For an original 60-second vector explainer in landscape or portrait, start with the [Format 5 authoring and QA instructions](FORMATS.md#format-5-kurzgesagt-style-measured-flat-vector-explainers-169--916). The [Kurzgesagt style skill](../../.agents/skills/kurzgesagt-style-explainer/SKILL.md) supplies the measured reference profile.
