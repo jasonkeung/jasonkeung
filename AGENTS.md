@@ -33,3 +33,4 @@ Before using or extending UI SDK primitives:
 - [correct](.agents/skills/correct/SKILL.md) addresses recurring mistakes with architecture, types, actionable lint checks, or behavioral tests.
 - [blast-radius](.agents/skills/blast-radius/SKILL.md) traces what a change could break across boundaries and tests the claim its safety depends on.
 - [typescript-best-practices](.agents/skills/typescript-best-practices/SKILL.md) applies whenever you read or edit `.ts` or `.tsx` files.
+- [boat-t3](.agents/skills/boat-t3/SKILL.md) creates, resumes, connects, stops, and troubleshoots Boat sandboxes for T3 Code.

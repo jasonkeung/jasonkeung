@@ -60,6 +60,17 @@ before running `boat env upgrade base` to update existing boxes. Running boxes
 receive files immediately. Use `boat-t3 up NAME` to run setup now. Stopped boxes
 pick it up on resume. Boxes that opt out of environment files skip this setup.
 
+## Agent skill
+
+An agent skill lives at [`.agents/skills/boat-t3/SKILL.md`](../../.agents/skills/boat-t3/SKILL.md).
+Agents working in this repo pick it up automatically. To use it from any repo on
+a machine, copy it into your global skills directory:
+
+```sh
+mkdir -p ~/.agents/skills/boat-t3
+cp ../../.agents/skills/boat-t3/SKILL.md ~/.agents/skills/boat-t3/SKILL.md
+```
+
 ## Local SSH fallback
 
 Use `boat-t3 up studio --ssh` to refresh a local alias. In T3 Code Desktop
