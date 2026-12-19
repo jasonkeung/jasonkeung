@@ -62,9 +62,9 @@ class BoatT3(unittest.TestCase):
             patch.dict(self.main.__globals__, route=lambda box, alias: f"# Boat sandbox {box}\nHost {alias}\n"),
             patch("subprocess.run") as run,
         ):
-            self.cli("new", "studio", "standard")
+            self.cli("new", "studio", "standard", "--ssh")
             self.boxes = [dict(self.box, state="stopped")]
-            self.cli("up", "bx_test")
+            self.cli("up", "bx_test", "--ssh")
             self.assertIn(("resume", "bx_test"), self.calls)
             self.assertIn("boat-t3", run.call_args_list[0].args[0][-1])
         self.assertEqual(config.read_text().count("Include"), 1)
@@ -75,5 +75,36 @@ class BoatT3(unittest.TestCase):
             Path(env["BOAT_T3_ARGS"]).write_text("-p\n22\nuser@example.org\ntrue\n")
 
         with patch("subprocess.run", fake), self.assertRaisesRegex(SystemExit, "pinned"):
-            self.cli("up", "studio")
+            self.cli("up", "studio", "--ssh")
         self.assertFalse((self.home / ".ssh/config").exists())
+
+    def test_connect_without_local_ssh_config(self):
+        self.boxes = []
+        with patch("subprocess.run") as run:
+            run.return_value.stdout = "Waiting for approval."
+            self.cli("new", "studio", "--ttl", "3600")
+            self.assertIn("--ttl", self.calls[-1])
+            self.assertEqual(self.calls[-1][self.calls[-1].index("--ttl") + 1], "3600")
+            self.assertIn("setup", run.call_args.args[0][-1])
+        self.assertFalse((self.home / ".ssh/config").exists())
+
+    def test_setup_installs_and_requests_once(self):
+        account = self.home / ".config/boat-t3/account"
+        account.parent.mkdir(parents=True)
+        account.write_text("user@example.org")
+        t3 = self.home / ".local/bin/t3"
+        with patch("subprocess.run") as run:
+            run.return_value.stdout = '{"linked":false,"status":"expired"}'
+            self.cli("setup")
+            self.assertEqual(run.call_args_list[0].args[0][0], "curl")
+            self.assertEqual(run.call_args.args[0], [t3, "connect", "--for", "user@example.org"])
+            t3.parent.mkdir(parents=True)
+            t3.touch()
+            run.reset_mock()
+            run.return_value.stdout = '{"linked":false,"status":"pending"}'
+            self.cli("setup")
+            self.assertEqual(run.call_args.args[0], [t3, "connect", "request", "status"])
+            run.return_value.stdout = '{"linked":true}'
+            self.cli("setup")
+            self.assertEqual(run.call_args.args[0], [t3, "connect", "status"])
+            self.assertFalse(any("--for" in call.args[0] for call in run.call_args_list))
