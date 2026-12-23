@@ -20,7 +20,7 @@ Set these environment variables before starting `python aside_bridge.py` directl
 | `ASIDE_BRIDGE_HOST` | `0.0.0.0` |
 | `ASIDE_BRIDGE_PORT` | `8787` |
 | `ASIDE_BRIDGE_BIN` | `aside` |
-| `ASIDE_BRIDGE_MAX_CONCURRENT` | `2`, range 1–4 |
+| `ASIDE_BRIDGE_MAX_CONCURRENT` | `4`, range 1–4 |
 | `ASIDE_BRIDGE_ALLOW_FULL_ACCESS` | `false`; only `true` or `1` enables full access |
 
 All requests need an `Authorization: Bearer <token>` header. The URL uses plain HTTP by default, so send requests over a private, encrypted network such as Tailscale.
@@ -43,7 +43,7 @@ New sessions default to Guard. The installed Aside CLI rejects `read-only`, so t
 ## Personal MCP tools
 
 Use the current Aside CLI with the default MCP server. The bridge starts persistent
-`aside mcp` processes on demand. Two job workers run independently by default.
+`aside mcp` processes on demand. Four job workers run independently by default.
 Queued turns for one session run in order. Use `queue` and `steer` for live
 control since these issue CLI commands immediately, outside the job queue.
 
