@@ -546,7 +546,7 @@ def main():
              int(os.getenv("ASIDE_BRIDGE_PORT", "8787"))),
             token=os.getenv("ASIDE_BRIDGE_TOKEN", ""),
             aside_bin=os.getenv("ASIDE_BRIDGE_BIN", "aside"),
-            max_concurrent=int(os.getenv("ASIDE_BRIDGE_MAX_CONCURRENT", "2")),
+            max_concurrent=int(os.getenv("ASIDE_BRIDGE_MAX_CONCURRENT", "4")),
             allow_full_access=os.getenv("ASIDE_BRIDGE_ALLOW_FULL_ACCESS", "").lower()
             in {"true", "1"},
         ) as server:
