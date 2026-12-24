@@ -477,13 +477,14 @@ def test_chat_completions_validation_and_missing_key(client, store):
     assert client.post("/inference/v1/chat/completions", json=base, headers=headers).status_code == 503
     assert client.post("/inference/v1/chat/completions", json={**base, "model": "gemini-helium"}, headers=headers).status_code == 503
     for invalid in [
-        {**base, "model": "gpt-6.2-sol"},
+        {**base, "model": "gpt-5.4"},
         {**base, "model": "gemini-3.5-flash-lite"},
         {**base, "model": "gemini-2.5-pro"},
         {**base, "messages": []},
         {**base, "stream": "yes"},
     ]:
         assert client.post("/inference/v1/chat/completions", json=invalid, headers=headers).status_code == 400
+    assert client.post("/inference/v1/chat/completions", json={**base, "model": "gpt-6.2-sol"}, headers=headers).status_code == 503
 
 
 def test_chat_completions_non_streaming_and_streaming_passthrough(client, store, monkeypatch):
@@ -566,3 +567,119 @@ async def test_chat_completions_stream_cancellation_releases_slot(monkeypatch):
         await response.body_iterator.aclose()
     assert closed == [True]
     assert app.state.inference_active == 0
+
+
+def test_chat_completions_gpt_bridges_streaming_and_non_streaming_to_responses(client, store, monkeypatch):
+    store.install(registration(), store.prepare()["host_id"])
+    headers = {"Authorization": "Bearer " + store.create_key("gpt-chat")["key"]}
+    captured = []
+    sse_text = (
+        'event: response.created\ndata: {"type":"response.created","response":{"id":"resp_1"}}\n\n'
+        'event: response.output_text.delta\ndata: {"type":"response.output_text.delta","delta":"Hello "}\n\n'
+        'event: response.output_text.delta\ndata: {"type":"response.output_text.delta","delta":"there!"}\n\n'
+        'event: response.completed\ndata: {"type":"response.completed","response":{"id":"resp_1","usage":{"input_tokens":10,"output_tokens":4,"total_tokens":14}}}\n\n'
+    ).encode("utf-8")
+
+    def handler(request):
+        captured.append((str(request.url), json.loads(request.content)))
+        return httpx.Response(200, content=sse_text, headers={"content-type": "text/event-stream"})
+
+    mock_upstream(monkeypatch, handler)
+    stream_resp = client.post("/inference/v1/chat/completions", json={
+        "model": "gpt-6.3-astra",
+        "messages": [
+            {"role": "system", "content": "Be concise."},
+            {"role": "user", "content": "hello there"},
+        ],
+        "temperature": 0.7,
+        "max_tokens": 256,
+        "safety_identifier": "warp",
+        "reasoning_effort": "medium",
+        "stream": True,
+        "stream_options": {"include_usage": True},
+    }, headers=headers)
+    assert stream_resp.status_code == 200
+    assert stream_resp.headers["content-type"].startswith("text/event-stream")
+    assert captured[0][0] == routes.RESOURCE + "/responses"
+    sent = captured[0][1]
+    assert sent["model"] == "gpt-6.3-astra"
+    assert sent["stream"] is True and sent["store"] is False
+    assert sent["instructions"] == "Be concise."
+    assert sent["reasoning"] == {"effort": "medium"}
+    assert "temperature" not in sent and "max_tokens" not in sent and "safety_identifier" not in sent
+    chunks = [
+        json.loads(line[6:])
+        for line in stream_resp.text.splitlines()
+        if line.startswith("data: ") and line != "data: [DONE]"
+    ]
+    assert "".join(c["choices"][0]["delta"].get("content", "") for c in chunks if c["choices"]) == "Hello there!"
+    assert chunks[0]["choices"][0]["delta"]["role"] == "assistant"
+    assert any(c.get("usage") == {"prompt_tokens": 10, "completion_tokens": 4, "total_tokens": 14} for c in chunks)
+    assert stream_resp.text.rstrip().endswith("data: [DONE]")
+
+    non_stream = client.post("/inference/v1/chat/completions", json={
+        "model": "gpt-6.2-sol",
+        "messages": [{"role": "user", "content": "ping"}],
+        "stream": False,
+    }, headers=headers)
+    assert non_stream.status_code == 200
+    body = non_stream.json()
+    assert body["id"] == "chatcmpl-resp_1"
+    assert body["choices"][0]["message"] == {"role": "assistant", "content": "Hello there!"}
+    assert body["choices"][0]["finish_reason"] == "stop"
+    assert body["usage"] == {"prompt_tokens": 10, "completion_tokens": 4, "total_tokens": 14}
+    assert client.app.state.inference_active == 0
+
+
+def test_chat_completions_gpt_bridges_tool_calls_and_results(client, store, monkeypatch):
+    store.install(registration(), store.prepare()["host_id"])
+    headers = {"Authorization": "Bearer " + store.create_key("gpt-tools")["key"]}
+    captured = []
+    sse_tools = (
+        'event: response.created\ndata: {"type":"response.created","response":{"id":"resp_t1"}}\n\n'
+        'event: response.output_item.added\ndata: {"type":"response.output_item.added","item":{"id":"fc_1","type":"function_call","call_id":"call_abc","name":"read_file","arguments":""}}\n\n'
+        'event: response.function_call_arguments.delta\ndata: {"type":"response.function_call_arguments.delta","item_id":"fc_1","delta":"{\\"path\\":"}\n\n'
+        'event: response.function_call_arguments.delta\ndata: {"type":"response.function_call_arguments.delta","item_id":"fc_1","delta":"\\"a.txt\\"}"}\n\n'
+        'event: response.completed\ndata: {"type":"response.completed","response":{"id":"resp_t1"}}\n\n'
+    ).encode("utf-8")
+
+    def handler(request):
+        captured.append(json.loads(request.content))
+        return httpx.Response(200, content=sse_tools, headers={"content-type": "text/event-stream"})
+
+    mock_upstream(monkeypatch, handler)
+    resp = client.post("/inference/v1/chat/completions", json={
+        "model": "gpt-6.2-sol",
+        "messages": [
+            {"role": "user", "content": "check a.txt"},
+            {"role": "assistant", "content": None, "tool_calls": [
+                {"id": "call_prev", "type": "function", "function": {"name": "list_dir", "arguments": "{}"}},
+            ]},
+            {"role": "tool", "tool_call_id": "call_prev", "content": "a.txt"},
+        ],
+        "tools": [
+            {"type": "function", "function": {"name": "read_file", "description": "Read", "parameters": {"type": "object"}}},
+        ],
+        "tool_choice": {"type": "function", "function": {"name": "read_file"}},
+        "stream": True,
+    }, headers=headers)
+    assert resp.status_code == 200
+    sent = captured[0]
+    assert sent["input"][0] == {
+        "type": "additional_tools",
+        "role": "developer",
+        "tools": [{"type": "function", "name": "read_file", "description": "Read", "parameters": {"type": "object"}}],
+    }
+    assert any(item.get("type") == "function_call" and item.get("call_id") == "call_prev" for item in sent["input"])
+    assert any(item.get("type") == "function_call_output" and item.get("call_id") == "call_prev" for item in sent["input"])
+    assert sent["tool_choice"] == {"type": "function", "name": "read_file"}
+    chunks = [
+        json.loads(line[6:])
+        for line in resp.text.splitlines()
+        if line.startswith("data: ") and line != "data: [DONE]"
+    ]
+    tool_deltas = [c["choices"][0]["delta"]["tool_calls"][0] for c in chunks if "tool_calls" in c["choices"][0]["delta"]]
+    assert tool_deltas[0]["id"] == "call_abc" and tool_deltas[0]["function"]["name"] == "read_file"
+    assert "".join(d["function"].get("arguments", "") for d in tool_deltas) == '{"path":"a.txt"}'
+    assert chunks[-1]["choices"][0]["finish_reason"] == "tool_calls"
+    assert client.app.state.inference_active == 0
