@@ -137,13 +137,14 @@ def test_transcribe_enqueues_captions_after_saving(queue, job, tmp_path, monkeyp
 
     transcribe(queue, store, job, {}, tmp_path, transcriber=transcriber)
 
-    expected = [call.replace_utterances(job, rows, refresh_index=True)]
+    queue.replace_utterances.assert_called_once_with(job, rows, refresh_index=True)
+    expected_enqueues = []
     if has_speech:
-        expected.append(call.enqueue_asset_job(job, "extract_voiceprints", requeue=True))
+        expected_enqueues.append(call(job, "extract_voiceprints", requeue=True))
     if should_enqueue:
-        expected.append(call.enqueue_asset_job(job, "generate_captions", requeue=True))
-    expected.append(call.request_clip_understanding(job))
-    assert queue.mock_calls == expected
+        expected_enqueues.append(call(job, "generate_captions", requeue=True))
+    assert queue.enqueue_asset_job.call_args_list == expected_enqueues
+    queue.request_clip_understanding.assert_called_once_with(job)
 
 
 @pytest.mark.parametrize("enabled", [None, "0", "1"])

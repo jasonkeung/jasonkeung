@@ -164,7 +164,7 @@ jobs:
           PY
       - run: python -m pytest tests -q
         working-directory: projects/media/backend
-      - run: python -m unittest discover -s worker/tests -v
+      - run: python -m pytest worker/tests -q
         working-directory: projects/media
       - run: python -m unittest discover -s Tests -v
         working-directory: projects/media/macos

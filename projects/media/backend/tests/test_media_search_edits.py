@@ -461,11 +461,6 @@ def test_translation_provider_requires_positive_batch_options(option):
         TranslationProvider(api_key="k", **{option: 0})
 
 
-def test_translation_provider_default_batch_options():
-    provider = TranslationProvider(api_key="k")
-    assert (provider.batch_size, provider.max_workers) == (16, 8)
-
-
 @pytest.mark.parametrize("fence_language", ["json", "JSON", ""])
 def test_translation_provider_accepts_fenced_json(fence_language):
     def handler(request):

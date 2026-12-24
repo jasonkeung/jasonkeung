@@ -16,12 +16,21 @@ BRIDGE_DIRECTORY = Path(__file__).resolve().parents[1] / "aside-bridge"
 TOKEN = uuid.uuid4().hex
 FAKE_ASIDE = r"""
 import json
+import os
 import sys
 import time
+from pathlib import Path
+
+def wait_for_release():
+    gate = os.environ.get("FAKE_ASIDE_RELEASE_FILE")
+    if not gate:
+        return
+    deadline = time.monotonic() + 5.0
+    while not Path(gate).exists() and time.monotonic() < deadline:
+        time.sleep(0.01)
 
 args = sys.argv[1:]
 if args == ["mcp"]:
-    import os
     assert "ASIDE_BRIDGE_TOKEN" not in os.environ
     for line in sys.stdin:
         request = json.loads(line)
@@ -36,7 +45,7 @@ if args == ["mcp"]:
             if params["name"] == "exec":
                 prompt = payload["prompt"]
                 if prompt == "slow":
-                    time.sleep(0.7)
+                    wait_for_release()
                 if prompt == "crash":
                     sys.exit(2)
                 if prompt == "error":
@@ -65,7 +74,7 @@ else:
         assert args[:2] == ["session", "resume"]
         session_id, prompt = session_args
     if prompt == "slow":
-        time.sleep(0.7)
+        wait_for_release()
     if prompt == "non-JSON":
         print("plain answer")
         print("plain error", file=sys.stderr)
@@ -80,7 +89,14 @@ else:
 
 
 @pytest.fixture
-def bridge(tmp_path, monkeypatch, request):
+def slow_gate(tmp_path, monkeypatch):
+    gate = tmp_path / "release_slow"
+    monkeypatch.setenv("FAKE_ASIDE_RELEASE_FILE", str(gate))
+    return gate
+
+
+@pytest.fixture
+def bridge(tmp_path, monkeypatch, request, slow_gate):
     monkeypatch.syspath_prepend(str(BRIDGE_DIRECTORY))
     module = importlib.import_module("aside_bridge")
     fake = tmp_path / "fake_aside.py"
@@ -177,7 +193,7 @@ def poll(bridge, job):
     pytest.fail("Aside job did not finish")
 
 
-def test_fifo_and_polling(bridge):
+def test_fifo_and_polling(bridge, slow_gate):
     status, slow = submit(bridge, "slow", wait_seconds=0.01)
     assert status == 202
     status, second = submit(bridge, "second", wait_seconds=0)
@@ -188,6 +204,7 @@ def test_fifo_and_polling(bridge):
     assert status == 202
     assert third["queue_position"] == 2
     assert call(bridge, "/health")[1]["running_jobs"] == 1
+    slow_gate.touch()
     assert poll(bridge, third)["answer"] == "third"
     assert poll(bridge, second)["answer"] == "second"
     assert poll(bridge, slow)["answer"] == "slow"
@@ -305,11 +322,12 @@ def test_new_route_validation_and_auth(bridge, path, body):
 
 
 @pytest.mark.parametrize("bridge", [2], indirect=True)
-def test_parallel_jobs_serialize_one_session(bridge):
+def test_parallel_jobs_serialize_one_session(bridge, slow_gate):
     _, first = submit(bridge, "slow", session_id="one", wait_seconds=0)
     _, next_turn = submit(bridge, "later", session_id="one", wait_seconds=0)
     _, other = submit(bridge, "independent", session_id="two", wait_seconds=0)
     assert poll(bridge, other)["answer"] == "independent"
     assert call(bridge, "/jobs/" + next_turn["job_id"])[1]["status"] == "queued"
+    slow_gate.touch()
     assert poll(bridge, first)["answer"] == "slow"
     assert poll(bridge, next_turn)["answer"] == "later"

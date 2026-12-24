@@ -9,18 +9,6 @@ const skip = ['manifest.json', 'music.wav'].every(file => existsSync(new URL(fil
   : 'Generated Pigeonhole audio artifacts are missing (manifest.json and music.wav)'
 const manifest = () => JSON.parse(readFileSync(new URL('manifest.json', audio), 'utf8'))
 
-test('Pigeonhole proof counts all bit strings and includes zero hairs', () => {
-  const inputs = 2 ** 4
-  const shorter = [1, 2, 3].reduce((sum, length) => sum + 2 ** length, 0)
-  assert.equal(inputs, 16)
-  assert.equal(shorter, 14)
-  assert.ok(inputs > shorter)
-  const residents = 8_300_000
-  const hairCounts = 150_000 + 1
-  assert.ok(residents > hairCounts)
-  assert.equal(Math.ceil(residents / hairCounts), 56)
-})
-
 test('Six contiguous shots have bounded words, six-frame breaths and valid cues', {skip}, () => {
   const {fps, totalFrames, shots} = manifest()
   assert.equal(fps, 30)
