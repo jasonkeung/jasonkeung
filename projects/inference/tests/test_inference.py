@@ -146,11 +146,14 @@ def test_disconnect_clears_tokens_even_when_remote_unavailable(store, monkeypatc
 
 
 def test_supported_responses_and_explicit_rejections():
-    base = {"model": "example-model", "stream": True, "store": False,
+    base = {"model": "gpt-6.1-sol", "stream": True, "store": False,
             "input": [{"role": "user", "content": [{"type": "input_image", "image_url": "data:image/png;base64,x"}]}]}
     assert routes.validate_body(base) is None
+    assert routes.validate_body({**base, "model": "gpt-6.3-astra"}) is None
+    assert routes.validate_body({**base, "model": "gpt-7-sol"}) is None
     assert routes.validate_body({**base, "tools": [{"type": "namespace", "name": "app", "tools": [{"type": "function", "name": "read"}]}]}) is None
     for extra in [{"stream": False}, {"store": True}, {"temperature": 0.7}, {"previous_response_id": "resp_1"},
+                  {"model": "gpt-6-astra"}, {"model": "gpt-6-sol"}, {"model": "gpt-5.6-luna"}, {"model": "gpt-4o"},
                   {"tools": [{"type": "code_interpreter"}]}, {"input": [{"role": "system", "content": "x"}]}]:
         assert routes.validate_body({**base, **extra})
 
@@ -172,7 +175,7 @@ def mock_upstream(monkeypatch, handler):
 def test_stream_and_upstream_errors_pass_through(client, store, monkeypatch):
     store.install(registration(), store.prepare()["host_id"])
     header = {"Authorization": "Bearer " + store.create_key("stream")["key"]}
-    body = {"model": "model", "input": [{"role": "user", "content": "hello"}], "stream": True, "store": False}
+    body = {"model": "gpt-6.2-sol", "input": [{"role": "user", "content": "hello"}], "stream": True, "store": False}
     events = b'event: response.failed\ndata: {"type":"response.failed","response":{"error":{"code":"subscription_sharing_usage_limit_exceeded"}}}\n\n'
     captured = []
     def handler(request):
@@ -343,7 +346,7 @@ def test_admission_error_preserves_shape_status_and_request_id(client, store, mo
     header = {"Authorization": "Bearer " + store.create_key("error")["key"]}
     mock_upstream(monkeypatch, lambda _request: httpx.Response(429, json={"detail": "Quota exhausted"},
                   headers={"x-request-id": "req_limit", "retry-after": "60"}))
-    response = client.post("/inference/v1/responses", json={"model": "model", "input": [{}], "stream": True, "store": False}, headers=header)
+    response = client.post("/inference/v1/responses", json={"model": "gpt-6.2-sol", "input": [{}], "stream": True, "store": False}, headers=header)
     assert response.status_code == 429 and response.json() == {"detail": "Quota exhausted"}
     assert response.headers["retry-after"] == "60"
     assert response.headers["x-request-id"] == "req_limit"
@@ -358,7 +361,7 @@ def test_admission_error_preserves_shape_status_and_request_id(client, store, mo
 def test_missing_upstream_content_type_requires_actual_sse(client, store, monkeypatch, content, accepted):
     store.install(registration(), store.prepare()["host_id"])
     mock_upstream(monkeypatch, lambda _request: httpx.Response(200, content=content))
-    response = client.post("/inference/v1/responses", json={"model": "model", "input": [{}], "stream": True, "store": False},
+    response = client.post("/inference/v1/responses", json={"model": "gpt-6.2-sol", "input": [{}], "stream": True, "store": False},
                            headers={"Authorization": "Bearer " + store.create_key("headers")["key"]})
     assert response.status_code == (200 if accepted else 502)
     if accepted:
@@ -380,7 +383,7 @@ async def test_stream_cancellation_closes_upstream_and_releases_slot(store, monk
             await anyio.sleep(0)
             closed.append(True)
     mock_upstream(monkeypatch, lambda _request: httpx.Response(200, stream=Stream(), headers={"content-type": "text/event-stream"}))
-    body = json.dumps({"model": "model", "input": [{}], "store": False, "stream": True}).encode()
+    body = json.dumps({"model": "gpt-6.2-sol", "input": [{}], "store": False, "stream": True}).encode()
     async def receive():
         return {"type": "http.request", "body": body, "more_body": False}
     app = FastAPI()
@@ -397,12 +400,14 @@ async def test_stream_cancellation_closes_upstream_and_releases_slot(store, monk
 def test_model_catalog_adapts_visible_slugs(client, store, monkeypatch):
     store.install(registration(), store.prepare()["host_id"])
     mock_upstream(monkeypatch, lambda _request: httpx.Response(200, json={"models": [
-        {"slug": "shown", "display_name": "Shown model", "visibility": "list"},
-        {"slug": "hidden", "visibility": "hidden"},
+        {"slug": "gpt-6.3-astra", "display_name": "GPT 6.3 Astra", "visibility": "list"},
+        {"slug": "gpt-6.1-sol", "display_name": "GPT 6.1 Sol", "visibility": "list"},
+        {"slug": "gpt-6-astra", "display_name": "GPT 6 Astra", "visibility": "list"},
+        {"slug": "gpt-5.6-luna", "display_name": "GPT 5.6 Luna", "visibility": "list"},
+        {"slug": "gpt-6.2-hidden", "visibility": "hidden"},
     ]}))
     response = client.get("/inference/v1/models", headers={"Authorization": "Bearer " + store.create_key("models")["key"]})
-    assert response.json()["data"][0]["id"] == "shown"
-    assert len(response.json()["data"]) == 1
+    assert [item["id"] for item in response.json()["data"]] == ["gpt-6.3-astra", "gpt-6.1-sol"]
 
 
 def test_upload_staged_session_preserves_vm_host_and_deletes_local_copy(tmp_path, monkeypatch, capsys):

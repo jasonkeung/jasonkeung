@@ -1,5 +1,6 @@
 import json
 import os
+import re
 
 import anyio
 import httpx
@@ -15,6 +16,8 @@ router = APIRouter()
 bearer = HTTPBearer(auto_error=False)
 MAX_BODY_BYTES = 4 * 1024 * 1024
 MAX_CONCURRENT = 4
+MIN_GPT_VERSION = (6, 1)
+_GPT_VERSION_RE = re.compile(r"^gpt-(\d+)(?:\.(\d+))?(?:$|[-_])")
 UNSUPPORTED_FIELDS = {
     "background", "conversation", "max_output_tokens", "max_tool_calls", "metadata", "moderation",
     "multi_agent", "prompt", "prompt_cache_retention", "temperature",
@@ -134,6 +137,13 @@ async def token_or_error(store):
         return api_error(error.code, error.status)
 
 
+def is_allowed_model(model: str) -> bool:
+    match = _GPT_VERSION_RE.match(model.strip().lower())
+    if not match:
+        return False
+    return (int(match.group(1)), int(match.group(2) or 0)) >= MIN_GPT_VERSION
+
+
 @router.get("/v1/models", dependencies=[Depends(require_key)])
 async def models(store: Store = Depends(get_store)):
     token = await token_or_error(store)
@@ -148,7 +158,7 @@ async def models(store: Store = Depends(get_store)):
         return private_json({"object": "list", "data": [
             {"id": item["slug"], "object": "model", "created": 0, "owned_by": "openai",
              "display_name": item.get("display_name", item["slug"])}
-            for item in catalog if item.get("visibility") == "list"
+            for item in catalog if item.get("visibility") == "list" and is_allowed_model(item["slug"])
         ]})
     except (httpx.HTTPError, ValueError, KeyError, TypeError):
         return api_error("upstream_models_unavailable", 502)
@@ -187,6 +197,8 @@ def validate_body(body):
         return "requires_stream_true_and_store_false"
     if not isinstance(body.get("model"), str) or not body["model"].strip():
         return "model_required"
+    if not is_allowed_model(body["model"]):
+        return "model_not_allowed"
     if not isinstance(body.get("input"), list) or not body["input"]:
         return "input_must_be_a_nonempty_array"
     tool_error = validate_tools(body.get("tools", []), allow_flat=True)
