@@ -7,7 +7,7 @@ repositories:
   - owner: jasonkeung
     name: jasonkeung
 workerDefaults:
-  model: auto
+  model: custom:gpt-6.2-sol
   environmentId: Cm40ZYqqqS68NPGALPtAkk
   secrets:
     - JASONKEUNG_ADMIN_URL
