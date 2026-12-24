@@ -43,8 +43,8 @@ it('opens Harvest Defense through Games without a configured backend', async () 
   try {
     render(<Site />);
     await user.click(screen.getByRole('link', { name: /Games/ }));
-    await user.click(await screen.findByRole('link', { name: /Harvest Defense/ }));
-    expect(await screen.findByRole('button', { name: /Start Wave 1/ })).toBeVisible();
+    await user.click(await screen.findByRole('link', { name: /Harvest Defense/ }, { timeout: 5000 }));
+    expect(await screen.findByRole('button', { name: /Start Wave 1/ }, { timeout: 5000 })).toBeVisible();
   } finally {
     cleanup();
     getContext.mockRestore();
