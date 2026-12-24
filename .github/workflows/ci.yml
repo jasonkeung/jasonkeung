@@ -24,6 +24,7 @@ jobs:
       media: ${{ steps.select.outputs.media }}
       content: ${{ steps.select.outputs.content }}
       mcp: ${{ steps.select.outputs.mcp }}
+      inference: ${{ steps.select.outputs.inference }}
       macos_swift: ${{ steps.select.outputs.macos_swift }}
       images: ${{ steps.select.outputs.images }}
       image_matrix: ${{ steps.select.outputs.image_matrix }}
@@ -31,6 +32,7 @@ jobs:
       image_api: ${{ steps.select.outputs.image_api }}
       image_worker: ${{ steps.select.outputs.image_worker }}
       image_mcp: ${{ steps.select.outputs.image_mcp }}
+      image_inference: ${{ steps.select.outputs.image_inference }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -68,7 +70,7 @@ jobs:
       - run: npm ci
       - run: npm run lint
       - run: python -m pip install -r projects/media/requirements-ci.txt
-      - run: ruff check projects/media projects/mcp
+      - run: ruff check projects/media projects/mcp projects/inference
       - name: Lint workflows and smoke-test script
         run: |
           if ! command -v shellcheck > /dev/null; then
@@ -90,7 +92,7 @@ jobs:
           "$RUNNER_TEMP/hadolint" --config .hadolint.yaml \
             projects/site/web/Dockerfile \
             projects/media/backend/Dockerfile projects/media/worker/Dockerfile \
-            projects/mcp/Dockerfile
+            projects/mcp/Dockerfile projects/inference/Dockerfile
 
   web:
     needs: changes
@@ -210,6 +212,24 @@ jobs:
       - run: uv run --locked --project projects/mcp ruff check projects/mcp
       - run: uv run --locked --directory projects/mcp python -m pytest
 
+  inference:
+    needs: changes
+    if: needs.changes.outputs.inference == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: '3.12'
+          cache: pip
+          cache-dependency-path: projects/inference/requirements*.txt
+      - run: python -m pip install -r projects/inference/requirements-dev.txt
+      - run: python -m pytest
+        working-directory: projects/inference
+
   macos_swift:
     needs: changes
     if: needs.changes.outputs.macos_swift == 'true'
@@ -257,7 +277,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 5
     if: always()
-    needs: [changes, lint, web, media, content, mcp, macos_swift, images]
+    needs: [changes, lint, web, media, content, mcp, inference, macos_swift, images]
     env:
       JOBS: ${{ toJSON(needs) }}
     steps:
@@ -268,7 +288,7 @@ jobs:
             echo "changes: expected success, got $changes_result" >&2
             exit 1
           fi
-          for job in lint web media content mcp macos_swift images; do
+          for job in lint web media content mcp inference macos_swift images; do
             flag=$(jq -r --arg job "$job" '.changes.outputs[$job]' <<< "$JOBS")
             result=$(jq -r --arg job "$job" '.[$job].result' <<< "$JOBS")
             case "$flag:$result" in
@@ -278,7 +298,7 @@ jobs:
           done
 
           expected_images=()
-          for service in web api worker mcp; do
+          for service in web api worker mcp inference; do
             flag=$(jq -r --arg key "image_${service//-/_}" '.changes.outputs[$key]' <<< "$JOBS")
             case "$flag" in
               true) expected_images+=("$service") ;;

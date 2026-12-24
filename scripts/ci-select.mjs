@@ -3,12 +3,13 @@ import { appendFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
 
-const linuxJobs = ['lint', 'web', 'media', 'content', 'mcp'];
+const linuxJobs = ['lint', 'web', 'media', 'content', 'mcp', 'inference'];
 const images = {
   image_web: { service: 'web', dockerfile: 'projects/site/web/Dockerfile', context: '.' },
   image_api: { service: 'api', dockerfile: 'projects/media/backend/Dockerfile', context: 'projects/media/backend' },
   image_worker: { service: 'worker', dockerfile: 'projects/media/worker/Dockerfile', context: 'projects/media' },
   image_mcp: { service: 'mcp', dockerfile: 'projects/mcp/Dockerfile', context: 'projects/mcp' },
+  image_inference: { service: 'inference', dockerfile: 'projects/inference/Dockerfile', context: 'projects/inference' },
 };
 
 const allLinux = [...linuxJobs, ...Object.keys(images)];
@@ -50,6 +51,8 @@ export function selectJobs(changedFiles, { eventName, forceAll = false } = {}) {
       add(['lint', 'media']);
     } else if (file.startsWith('projects/mcp/')) {
       add(['lint', 'mcp', 'image_mcp']);
+    } else if (file.startsWith('projects/inference/')) {
+      add(['lint', 'inference', 'image_inference']);
     } else if (file.startsWith('projects/content/')) {
       add(['lint', 'content']);
     } else {
