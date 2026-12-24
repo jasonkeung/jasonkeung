@@ -1,14 +1,18 @@
 # Coolify deployment
 
-All four applications build from `main` in `jasonkeung/jasonkeung` using the
-Dockerfile build pack. Coolify treats Dockerfile locations as relative to the
-base directory. Deploy from a commit that passed **Dummi required checks**.
+All services running on `jason-vps` must be added to and managed through Coolify,
+building from `main` in `jasonkeung/jasonkeung` using the Dockerfile build pack.
+Do not deploy standalone manual Docker Compose stacks on the VPS. Coolify treats
+Dockerfile locations as relative to the base directory. Deploy from a commit that
+passed **Dummi required checks**.
 
 | Coolify application | Base directory | Dockerfile location | Container port | Health probe |
 | --- | --- | --- | --- | --- |
 | `jasonkeung-web` | `/` | `/projects/site/web/Dockerfile` | 80 | Coolify HTTP `GET /healthz` |
 | `jasonkeung-api` | `/projects/media/backend` | `/Dockerfile` | 8000 | Coolify HTTP `GET /health` using container-local curl |
 | `jasonkeung-worker` | `/projects/media` | `/worker/Dockerfile` | None. The Coolify record lists 8000. | No HTTP listener or health probe. Check process logs and job progress. |
+| `jasonkeung-executor` | `/projects/mcp` | `/Dockerfile` | 8765 | Coolify HTTP `GET /health` |
+| `jasonkeung-inference` | `/projects/inference` | `/Dockerfile` | 8000 | Coolify HTTP `GET /health` (mount external volume `root_inference_data:/data/inference` and preserve `.env` secrets) |
 
 The web resource serves `jasonkeung.com` and `www.jasonkeung.com`. The web build
 uses `https://api.jasonkeung.com` as its API origin. The API resource has no
@@ -25,6 +29,7 @@ below. Enter one glob per line in each resource's watch-path field.
 | Web | `projects/site/web/**`, `packages/design-system/**`, `package.json`, `package-lock.json`, `.npmrc` | Remove `.npmrc`. |
 | API | `projects/media/backend/**` | Keep the current glob. |
 | Worker | `projects/media/worker/**`, `projects/media/backend/media/config.py`, `projects/media/backend/media/storage.py` | Add `projects/media/backend/media/__init__.py`. Apply schema changes before any worker deployment that depends on them. |
+| Inference | `projects/inference/**` | Auto-deploy on push to `main`. |
 
 The web image copies the web and design-system manifests before running `npm ci`.
 For releases that require a database change, coordinate Deploy on push and
