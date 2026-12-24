@@ -1,4 +1,4 @@
-import { lazy, Suspense, useEffect } from 'react';
+import { lazy, Suspense, useEffect, useState } from 'react';
 import { ArrowUpRight } from 'lucide-react';
 import { BrowserRouter, Link, Route, Routes } from 'react-router-dom';
 import { SupabaseProvider, useSupabase } from './contexts/SupabaseContext';
@@ -12,6 +12,7 @@ const Inference = lazy(() => import('./inference/App'));
 const Media = lazy(() => import('./pages/media/App'));
 const driveHost = 'drive.jasonkeung.com';
 const driveURL = `https://${driveHost}/`;
+const OWNER_EMAIL = 'jason.keungg@gmail.com';
 
 const projects = [
   { path: '/media', name: 'Media', description: 'A private library for photos and videos.' },
@@ -19,16 +20,44 @@ const projects = [
   { path: '/design', name: 'Design Field Guide', description: 'Explore the components, tokens, and patterns behind Jason Keung.' },
 ];
 
+const ownerProjects = [
+  { path: '/inference', name: 'Inference', description: 'Personal ChatGPT and Gemini gateway, API keys, TPS, and usage.' },
+  { path: '/admin', name: 'Admin', description: 'Owner console for inference keys and service administration.' },
+  { path: 'https://tickr.nyc', name: 'Tickets', description: 'Event tickets and alerts on tickr.nyc.', external: true },
+];
+
 function Home({ mediaOnDrive }) {
+  const { supabase } = useSupabase() || {};
+  const [isOwner, setIsOwner] = useState(false);
+
+  useEffect(() => {
+    if (!supabase) return undefined;
+    let alive = true;
+    const sync = (user) => {
+      if (alive) setIsOwner(user?.email === OWNER_EMAIL);
+    };
+    supabase.auth.getUser().then(({ data }) => sync(data?.user ?? null)).catch(() => sync(null));
+    const { data: { subscription } } = supabase.auth.onAuthStateChange((_event, session) => {
+      sync(session?.user ?? null);
+    });
+    return () => {
+      alive = false;
+      subscription.unsubscribe();
+    };
+  }, [supabase]);
+
+  const cards = isOwner ? [...projects, ...ownerProjects] : projects;
+
   return (
     <main className="mx-auto max-w-4xl px-6 py-20">
       <h1 className="mb-10 text-5xl font-bold tracking-tight">Jason Keung</h1>
       <nav aria-label="Projects" className="grid gap-4 sm:grid-cols-3">
-        {projects.map(({ name, path, description }) => {
-          const external = mediaOnDrive && path === '/media';
+        {cards.map(({ name, path, description, external: isExternal }) => {
+          const external = isExternal || (mediaOnDrive && path === '/media');
+          const href = isExternal ? path : driveURL;
           const ProjectLink = external ? 'a' : Link;
           return (
-            <ProjectLink key={path} {...(external ? { href: driveURL } : { to: path })} className="rounded-xl border border-border bg-card p-5 hover:border-primary focus-visible:outline-2 focus-visible:outline-offset-2">
+            <ProjectLink key={path} {...(external ? { href } : { to: path })} className="rounded-xl border border-border bg-card p-5 hover:border-primary focus-visible:outline-2 focus-visible:outline-offset-2">
               <span className="flex items-center justify-between gap-2 text-lg font-semibold">{name}<ArrowUpRight size={16} aria-hidden="true" /></span>
               <span className="mt-2 block text-sm text-muted-foreground">{description}</span>
             </ProjectLink>
