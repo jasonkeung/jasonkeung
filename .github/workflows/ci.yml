@@ -142,12 +142,7 @@ jobs:
       - run: |
           python -m pip install -r projects/media/backend/requirements.txt \
             -r projects/media/worker/requirements.txt -r projects/media/requirements-ci.txt
-      - name: Install FFmpeg if needed
-        run: |
-          if ! command -v ffmpeg > /dev/null || ! command -v ffprobe > /dev/null; then
-            sudo apt-get update -o Acquire::Retries=3 -o Acquire::http::Timeout=30
-            sudo DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends ffmpeg
-          fi
+      - uses: ./.github/actions/setup-ffmpeg
       - name: Smoke-test the standalone PostgreSQL schema
         env:
           DATABASE_URL: postgresql://postgres:ci-test@127.0.0.1:5432/postgres
@@ -187,12 +182,7 @@ jobs:
         with:
           node-version: '24'
           package-manager-cache: false
-      - name: Install FFmpeg if needed
-        run: |
-          if ! command -v ffmpeg > /dev/null || ! command -v ffprobe > /dev/null; then
-            sudo apt-get update -o Acquire::Retries=3 -o Acquire::http::Timeout=30
-            sudo DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends ffmpeg
-          fi
+      - uses: ./.github/actions/setup-ffmpeg
       - run: node --test projects/content/*.test.mjs
 
   mcp:

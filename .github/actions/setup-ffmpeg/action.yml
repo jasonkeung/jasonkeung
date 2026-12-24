@@ -1,0 +1,26 @@
+name: Setup cached static FFmpeg
+description: Restores or downloads pinned static ffmpeg and ffprobe binaries for Linux x86_64.
+
+runs:
+  using: composite
+  steps:
+    - id: cache
+      uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      with:
+        path: ${{ runner.temp }}/ffmpeg-bin
+        key: ffmpeg-linux64-n8.1.4-43-gfc652537fd
+    - name: Download static FFmpeg on cache miss
+      if: steps.cache.outputs.cache-hit != 'true'
+      shell: bash
+      run: |
+        set -euo pipefail
+        mkdir -p "$RUNNER_TEMP/ffmpeg-bin"
+        url="https://github.com/FFmpeg-Builds/FFmpeg-Builds/releases/download/autobuild-2026-12-23-12-40/ffmpeg-n8.1.4-43-gfc652537fd-linux64-gpl-8.1.tar.xz"
+        archive="$RUNNER_TEMP/ffmpeg.tar.xz"
+        curl -fsSL --retry 3 "$url" -o "$archive"
+        echo "4bf1e3efffc0880c40e26901d03e1848bdfd8378771546b2a7502fefcc66ba13  $archive" | sha256sum -c -
+        tar -xJf "$archive" --strip-components=2 --wildcards -C "$RUNNER_TEMP/ffmpeg-bin" '*/bin/ffmpeg' '*/bin/ffprobe'
+        rm -f "$archive"
+    - name: Add FFmpeg to PATH
+      shell: bash
+      run: echo "$RUNNER_TEMP/ffmpeg-bin" >> "$GITHUB_PATH"
