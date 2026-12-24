@@ -29,7 +29,8 @@ def store(tmp_path):
 
 
 @pytest.fixture
-def client(store):
+def client(store, monkeypatch):
+    monkeypatch.delenv("GEMINI_API_KEY", raising=False)
     app = FastAPI()
     app.include_router(routes.router, prefix="/inference")
     app.dependency_overrides[routes.get_store] = lambda: store
@@ -166,9 +167,11 @@ def test_body_size_counts_actual_bytes(client, store, monkeypatch):
     assert result.status_code == 413
 
 
+_REAL_ASYNC_CLIENT = httpx.AsyncClient
+
+
 def mock_upstream(monkeypatch, handler):
-    original = httpx.AsyncClient
-    monkeypatch.setattr(routes.httpx, "AsyncClient", lambda **kwargs: original(
+    monkeypatch.setattr(routes.httpx, "AsyncClient", lambda **kwargs: _REAL_ASYNC_CLIENT(
         transport=httpx.MockTransport(handler), **kwargs))
 
 
@@ -425,3 +428,141 @@ def test_upload_staged_session_preserves_vm_host_and_deletes_local_copy(tmp_path
     assert calls[1][1]["host_id"] == "vm"
     assert not staged.exists()
     assert "upstream-secret" not in capsys.readouterr().out
+
+
+def test_gemini_model_catalog_merges_and_works_without_chatgpt(client, store, monkeypatch):
+    monkeypatch.setenv("GEMINI_API_KEY", "gemini-secret-key")
+    admin = client.get("/inference/admin", headers={"Authorization": "Bearer owner"}).json()
+    assert admin["gemini_configured"] is True
+    assert "gemini-secret-key" not in json.dumps(admin)
+
+    def gemini_only(request):
+        assert str(request.url) == routes.GEMINI_OPENAI_BASE_URL + "/models"
+        assert request.headers["authorization"] == "Bearer gemini-secret-key"
+        return httpx.Response(200, json={"object": "list", "data": [
+            {"id": "models/gemini-4-neon", "object": "model"},
+            {"id": "gemini-4-neon", "object": "model"},
+            {"id": "models/gemini-helium", "object": "model"},
+            {"id": "models/gemini-4-carbon", "object": "model"},
+            {"id": "models/gemini-3.5-flash-lite", "object": "model"},
+            {"id": "models/gemini-2.5-pro", "object": "model"},
+        ]})
+
+    mock_upstream(monkeypatch, gemini_only)
+    headers = {"Authorization": "Bearer " + store.create_key("gemini-models")["key"]}
+    response = client.get("/inference/v1/models", headers=headers)
+    assert response.status_code == 200
+    assert [item["id"] for item in response.json()["data"]] == ["gemini-4-neon", "gemini-helium", "gemini-4-carbon"]
+
+    store.install(registration(), store.prepare()["host_id"])
+
+    def both_upstreams(request):
+        if str(request.url).startswith(routes.RESOURCE):
+            return httpx.Response(200, json={"models": [
+                {"slug": "gpt-6.2-sol", "display_name": "GPT 6.2 Sol", "visibility": "list"},
+            ]})
+        return gemini_only(request)
+
+    mock_upstream(monkeypatch, both_upstreams)
+    merged = client.get("/inference/v1/models", headers=headers)
+    assert merged.status_code == 200
+    assert [item["id"] for item in merged.json()["data"]] == [
+        "gpt-6.2-sol", "gemini-4-neon", "gemini-helium", "gemini-4-carbon",
+    ]
+
+
+def test_chat_completions_validation_and_missing_key(client, store):
+    headers = {"Authorization": "Bearer " + store.create_key("chat-val")["key"]}
+    base = {"model": "gemini-4-neon", "messages": [{"role": "user", "content": "hi"}]}
+    assert client.post("/inference/v1/chat/completions", json=base, headers=headers).status_code == 503
+    assert client.post("/inference/v1/chat/completions", json={**base, "model": "gemini-helium"}, headers=headers).status_code == 503
+    for invalid in [
+        {**base, "model": "gpt-6.2-sol"},
+        {**base, "model": "gemini-3.5-flash-lite"},
+        {**base, "model": "gemini-2.5-pro"},
+        {**base, "messages": []},
+        {**base, "stream": "yes"},
+    ]:
+        assert client.post("/inference/v1/chat/completions", json=invalid, headers=headers).status_code == 400
+
+
+def test_chat_completions_non_streaming_and_streaming_passthrough(client, store, monkeypatch):
+    monkeypatch.setenv("GEMINI_API_KEY", "gemini-secret-key")
+    headers = {"Authorization": "Bearer " + store.create_key("chat-proxy")["key"]}
+    captured = []
+    completion = {"id": "chatcmpl_1", "object": "chat.completion", "choices": [
+        {"index": 0, "message": {"role": "assistant", "content": "neon-ready"}, "finish_reason": "stop"},
+    ]}
+
+    def non_stream_handler(request):
+        captured.append((str(request.url), request.headers["authorization"], json.loads(request.content)))
+        return httpx.Response(200, json=completion, headers={"x-request-id": "gem_req_1"})
+
+    mock_upstream(monkeypatch, non_stream_handler)
+    response = client.post("/inference/v1/chat/completions", json={
+        "model": "models/gemini-4-neon",
+        "messages": [{"role": "user", "content": "ping"}],
+        "reasoning_effort": "medium",
+        "safety_identifier": "warp-user",
+    }, headers=headers)
+    assert response.status_code == 200
+    assert response.json() == completion
+    assert response.headers["x-request-id"] == "gem_req_1"
+    assert captured[0][0] == routes.GEMINI_OPENAI_BASE_URL + "/chat/completions"
+    assert captured[0][1] == "Bearer gemini-secret-key"
+    assert captured[0][2]["model"] == "gemini-4-neon"
+    assert captured[0][2]["reasoning_effort"] == "medium"
+    assert "safety_identifier" not in captured[0][2]
+    assert client.app.state.inference_active == 0
+
+    events = b'data: {"id":"chatcmpl_2","choices":[{"delta":{"content":"hi"}}]}\n\ndata: [DONE]\n\n'
+    mock_upstream(monkeypatch, lambda _req: httpx.Response(
+        200, content=events, headers={"Content-Type": "text/event-stream"},
+    ))
+    stream_resp = client.post("/inference/v1/chat/completions", json={
+        "model": "gemini-4-neon",
+        "messages": [{"role": "user", "content": "ping"}],
+        "stream": True,
+    }, headers=headers)
+    assert stream_resp.status_code == 200
+    assert stream_resp.content == events
+    assert stream_resp.headers["content-type"].startswith("text/event-stream")
+    assert client.app.state.inference_active == 0
+
+
+@pytest.mark.asyncio
+async def test_chat_completions_stream_cancellation_releases_slot(monkeypatch):
+    from starlette.requests import Request
+    monkeypatch.setenv("GEMINI_API_KEY", "gemini-secret-key")
+    closed = []
+
+    class Stream(httpx.AsyncByteStream):
+        async def __aiter__(self):
+            yield b'data: {"choices":[{"delta":{"content":"hi"}}]}\n\n'
+            await anyio.sleep_forever()
+
+        async def aclose(self):
+            await anyio.sleep(0)
+            closed.append(True)
+
+    mock_upstream(monkeypatch, lambda _req: httpx.Response(
+        200, stream=Stream(), headers={"content-type": "text/event-stream"},
+    ))
+    body = json.dumps({
+        "model": "gemini-4-neon",
+        "messages": [{"role": "user", "content": "hi"}],
+        "stream": True,
+    }).encode()
+
+    async def receive():
+        return {"type": "http.request", "body": body, "more_body": False}
+
+    app = FastAPI()
+    request = Request({"type": "http", "method": "POST", "headers": [], "app": app}, receive)
+    response = await routes.chat_completions(request)
+    assert await anext(response.body_iterator) == b'data: {"choices":[{"delta":{"content":"hi"}}]}\n\n'
+    with anyio.CancelScope() as scope:
+        scope.cancel()
+        await response.body_iterator.aclose()
+    assert closed == [True]
+    assert app.state.inference_active == 0

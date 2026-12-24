@@ -17,12 +17,34 @@ bearer = HTTPBearer(auto_error=False)
 MAX_BODY_BYTES = 4 * 1024 * 1024
 MAX_CONCURRENT = 4
 MIN_GPT_VERSION = (6, 1)
+MIN_GEMINI_VERSION = (4, 0)
+GEMINI_OPENAI_BASE_URL = "https://generativelanguage.googleapis.com/v1beta/openai"
 _GPT_VERSION_RE = re.compile(r"^gpt-(\d+)(?:\.(\d+))?(?:$|[-_])")
+_GEMINI_VERSION_RE = re.compile(r"^gemini-(\d+)(?:\.(\d+))?(?:$|[-_])")
 UNSUPPORTED_FIELDS = {
     "background", "conversation", "max_output_tokens", "max_tool_calls", "metadata", "moderation",
     "multi_agent", "prompt", "prompt_cache_retention", "temperature",
     "top_logprobs", "top_p", "truncation", "user", "previous_response_id",
 }
+
+
+def gemini_api_key() -> str:
+    return os.getenv("GEMINI_API_KEY", "").strip()
+
+
+def normalize_gemini_model(model: str) -> str:
+    cleaned = model.strip()
+    return cleaned[7:] if cleaned.lower().startswith("models/") else cleaned
+
+
+def is_allowed_gemini_model(model: str) -> bool:
+    normalized = normalize_gemini_model(model).lower()
+    if normalized == "gemini-helium" or normalized.startswith(("gemini-helium-", "gemini-helium_")):
+        return True
+    match = _GEMINI_VERSION_RE.match(normalized)
+    if not match:
+        return False
+    return (int(match.group(1)), int(match.group(2) or 0)) >= MIN_GEMINI_VERSION
 
 
 def get_store():
@@ -95,7 +117,7 @@ class KeyRequest(BaseModel):
 
 @router.get("/admin", dependencies=[Depends(require_owner)])
 def status(store: Store = Depends(get_store)):
-    return private_json(store.status())
+    return private_json({**store.status(), "gemini_configured": bool(gemini_api_key())})
 
 
 @router.post("/admin/keys", dependencies=[Depends(require_owner)])
@@ -144,24 +166,67 @@ def is_allowed_model(model: str) -> bool:
     return (int(match.group(1)), int(match.group(2) or 0)) >= MIN_GPT_VERSION
 
 
-@router.get("/v1/models", dependencies=[Depends(require_key)])
-async def models(store: Store = Depends(get_store)):
+async def fetch_openai_models(store: Store):
     token = await token_or_error(store)
     if isinstance(token, Response):
-        return token
+        return None, token
     try:
         async with httpx.AsyncClient(timeout=30) as client:
             response = await client.get(RESOURCE + "/models", headers={"Authorization": "Bearer " + token})
         if response.is_error:
-            return Response(response.content, status_code=response.status_code, headers=upstream_headers(response))
+            return None, Response(response.content, status_code=response.status_code, headers=upstream_headers(response))
         catalog = response.json()["models"]
-        return private_json({"object": "list", "data": [
+        return [
             {"id": item["slug"], "object": "model", "created": 0, "owned_by": "openai",
              "display_name": item.get("display_name", item["slug"])}
             for item in catalog if item.get("visibility") == "list" and is_allowed_model(item["slug"])
-        ]})
+        ], None
     except (httpx.HTTPError, ValueError, KeyError, TypeError):
-        return api_error("upstream_models_unavailable", 502)
+        return None, api_error("upstream_models_unavailable", 502)
+
+
+async def fetch_gemini_models(api_key: str):
+    try:
+        async with httpx.AsyncClient(timeout=30) as client:
+            response = await client.get(
+                GEMINI_OPENAI_BASE_URL + "/models",
+                headers={"Authorization": "Bearer " + api_key},
+            )
+        if response.is_error:
+            return None, Response(response.content, status_code=response.status_code, headers=upstream_headers(response))
+        catalog = response.json()["data"]
+        items, seen = [], set()
+        for item in catalog:
+            if not isinstance(item, dict) or not isinstance(item.get("id"), str):
+                continue
+            model_id = normalize_gemini_model(item["id"])
+            if model_id in seen or not is_allowed_gemini_model(model_id):
+                continue
+            seen.add(model_id)
+            items.append({
+                "id": model_id,
+                "object": "model",
+                "created": 0,
+                "owned_by": "google",
+                "display_name": item.get("display_name", model_id),
+            })
+        return items, None
+    except (httpx.HTTPError, ValueError, KeyError, TypeError):
+        return None, api_error("upstream_models_unavailable", 502)
+
+
+@router.get("/v1/models", dependencies=[Depends(require_key)])
+async def models(store: Store = Depends(get_store)):
+    gemini_key = gemini_api_key()
+    openai_models, openai_error = await fetch_openai_models(store)
+    if not gemini_key:
+        if openai_error is not None:
+            return openai_error
+        return private_json({"object": "list", "data": openai_models})
+    gemini_models, gemini_error = await fetch_gemini_models(gemini_key)
+    if openai_models is None and gemini_models is None:
+        return gemini_error or openai_error
+    return private_json({"object": "list", "data": [*(openai_models or []), *(gemini_models or [])]})
 
 
 def validate_tools(tools, allow_flat=False):
@@ -222,18 +287,41 @@ def validate_body(body):
     return None
 
 
-@router.post("/v1/responses", dependencies=[Depends(require_key)])
-async def responses(request: Request, store: Store = Depends(get_store)):
+async def read_json_body(request: Request):
     chunks, size = [], 0
     async for chunk in request.stream():
         size += len(chunk)
         if size > MAX_BODY_BYTES:
-            return api_error("request_too_large", 413)
+            return None, api_error("request_too_large", 413)
         chunks.append(chunk)
     try:
-        body = json.loads(b"".join(chunks))
+        return json.loads(b"".join(chunks)), None
     except (ValueError, UnicodeDecodeError):
-        return api_error("invalid_json")
+        return None, api_error("invalid_json")
+
+
+def validate_chat_completions_body(body):
+    if not isinstance(body, dict):
+        return "body_must_be_an_object"
+    if not isinstance(body.get("model"), str) or not body["model"].strip():
+        return "model_required"
+    if not is_allowed_gemini_model(body["model"]):
+        return "model_not_allowed"
+    if "stream" in body and not isinstance(body["stream"], bool):
+        return "stream_must_be_a_boolean"
+    messages = body.get("messages")
+    if not isinstance(messages, list) or not messages:
+        return "messages_must_be_a_nonempty_array"
+    if any(not isinstance(item, dict) for item in messages):
+        return "messages_items_must_be_objects"
+    return None
+
+
+@router.post("/v1/responses", dependencies=[Depends(require_key)])
+async def responses(request: Request, store: Store = Depends(get_store)):
+    body, body_error = await read_json_body(request)
+    if body_error is not None:
+        return body_error
     error = validate_body(body)
     if error:
         return api_error(error)
@@ -289,6 +377,79 @@ async def responses(request: Request, store: Store = Depends(get_store)):
                     yield chunk
             except httpx.HTTPError:
                 yield b'event: error\ndata: {"type":"error","code":"proxy_upstream_interrupted","message":"Upstream stream interrupted; completion was not confirmed."}\n\n'
+            finally:
+                try:
+                    with anyio.CancelScope(shield=True):
+                        await response.aclose()
+                        await client.aclose()
+                finally:
+                    request.app.state.inference_active -= 1
+
+        handed_off = True
+        headers = upstream_headers(response)
+        headers["content-type"] = "text/event-stream; charset=utf-8"
+        return StreamingResponse(stream(), status_code=response.status_code, headers=headers)
+    except httpx.HTTPError:
+        return api_error("upstream_unavailable", 502)
+    finally:
+        if not handed_off:
+            try:
+                with anyio.CancelScope(shield=True):
+                    if response is not None:
+                        await response.aclose()
+                    await client.aclose()
+            finally:
+                request.app.state.inference_active -= 1
+
+
+@router.post("/v1/chat/completions", dependencies=[Depends(require_key)])
+async def chat_completions(request: Request):
+    body, body_error = await read_json_body(request)
+    if body_error is not None:
+        return body_error
+    error = validate_chat_completions_body(body)
+    if error:
+        return api_error(error)
+    api_key = gemini_api_key()
+    if not api_key:
+        return api_error("gemini_api_key_not_configured", 503)
+    active = getattr(request.app.state, "inference_active", 0)
+    if active >= MAX_CONCURRENT:
+        return api_error("proxy_concurrency_limit", 429)
+    request.app.state.inference_active = active + 1
+    client = httpx.AsyncClient(timeout=httpx.Timeout(120, connect=15), follow_redirects=False)
+    response = None
+    handed_off = False
+    try:
+        is_stream = bool(body.get("stream", False))
+        upstream_body = {key: value for key, value in body.items() if key != "safety_identifier"}
+        upstream_body["model"] = normalize_gemini_model(body["model"])
+        req_headers = {"Authorization": "Bearer " + api_key}
+        if is_stream:
+            req_headers["Accept"] = "text/event-stream"
+        upstream_request = client.build_request(
+            "POST",
+            GEMINI_OPENAI_BASE_URL + "/chat/completions",
+            json=upstream_body,
+            headers=req_headers,
+        )
+        response = await client.send(upstream_request, stream=is_stream)
+        if response.is_error:
+            content = await response.aread() if is_stream else response.content
+            return Response(content, status_code=response.status_code, headers=upstream_headers(response))
+        if not is_stream:
+            return Response(response.content, status_code=response.status_code, headers=upstream_headers(response))
+        content_type = response.headers.get("content-type", "").lower()
+        if content_type and "text/event-stream" not in content_type:
+            return api_error("upstream_stream_expected", 502)
+        iterator = response.aiter_bytes()
+
+        async def stream():
+            try:
+                async for chunk in iterator:
+                    yield chunk
+            except httpx.HTTPError:
+                yield b'data: {"error":{"type":"proxy_error","code":"proxy_upstream_interrupted","message":"Upstream stream interrupted; completion was not confirmed."}}\n\n'
             finally:
                 try:
                     with anyio.CancelScope(shield=True):
