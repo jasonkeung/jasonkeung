@@ -23,6 +23,7 @@ const projects = [
 const ownerProjects = [
   { path: '/inference', name: 'Inference', description: 'Personal ChatGPT and Gemini gateway, API keys, TPS, and usage.' },
   { path: '/admin', name: 'Admin', description: 'Owner console for inference keys and service administration.' },
+  { path: 'https://tickr.nyc', name: 'Tickets', description: 'Event tickets and alerts on tickr.nyc.', external: true },
 ];
 
 function Home({ mediaOnDrive }) {
@@ -51,11 +52,12 @@ function Home({ mediaOnDrive }) {
     <main className="mx-auto max-w-4xl px-6 py-20">
       <h1 className="mb-10 text-5xl font-bold tracking-tight">Jason Keung</h1>
       <nav aria-label="Projects" className="grid gap-4 sm:grid-cols-3">
-        {cards.map(({ name, path, description }) => {
-          const external = mediaOnDrive && path === '/media';
+        {cards.map(({ name, path, description, external: isExternal }) => {
+          const external = isExternal || (mediaOnDrive && path === '/media');
+          const href = isExternal ? path : driveURL;
           const ProjectLink = external ? 'a' : Link;
           return (
-            <ProjectLink key={path} {...(external ? { href: driveURL } : { to: path })} className="rounded-xl border border-border bg-card p-5 hover:border-primary focus-visible:outline-2 focus-visible:outline-offset-2">
+            <ProjectLink key={path} {...(external ? { href } : { to: path })} className="rounded-xl border border-border bg-card p-5 hover:border-primary focus-visible:outline-2 focus-visible:outline-offset-2">
               <span className="flex items-center justify-between gap-2 text-lg font-semibold">{name}<ArrowUpRight size={16} aria-hidden="true" /></span>
               <span className="mt-2 block text-sm text-muted-foreground">{description}</span>
             </ProjectLink>
