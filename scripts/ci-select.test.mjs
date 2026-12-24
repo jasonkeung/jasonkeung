@@ -82,9 +82,9 @@ test('Inference changes select its tests, lint, and image', () => {
   }
 });
 
-test('workflow and selector changes select all jobs including Swift', () => {
+test('workflow and selector changes select all Linux jobs without queuing macOS Swift', () => {
   for (const file of ['.github/workflows/ci.yml', 'scripts/ci-select.test.mjs']) {
-    check([file], [...allLinux, 'macos_swift'], allImages);
+    check([file], allLinux, allImages);
   }
 });
 

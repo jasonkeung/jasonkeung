@@ -26,7 +26,6 @@ export function selectJobs(changedFiles, { eventName, forceAll = false } = {}) {
   for (const file of changedFiles) {
     if (file.startsWith('.github/workflows/') || file.startsWith('scripts/ci-select')) {
       add(allLinux);
-      selected.add('macos_swift');
     } else if (file.startsWith('.github/') || rootConfig.has(file)) {
       add(allLinux);
     } else if (file.startsWith('docs/') || file.startsWith('.agents/') || file.endsWith('.md')) {
