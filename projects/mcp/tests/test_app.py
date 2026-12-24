@@ -7,8 +7,29 @@ from mcp.client.session import ClientSession
 from mcp.client.streamable_http import streamable_http_client
 
 from app import bootstrap_monarch_session, mcp
-from test_eightsleep import EXPECTED as EIGHTSLEEP_TOOLS
-from test_oura import EXPECTED as OURA_TOOLS
+
+EIGHTSLEEP_TOOLS = {
+    "eightsleep_me",
+    "eightsleep_device_status",
+    "eightsleep_trends",
+    "eightsleep_set_temperature",
+    "eightsleep_set_power",
+    "eightsleep_set_away_mode",
+    "eightsleep_snooze_alarm",
+    "eightsleep_dismiss_alarm",
+}
+
+OURA_TOOLS = {
+    "oura_personal_info",
+    "oura_daily_sleep",
+    "oura_sleep_sessions",
+    "oura_daily_readiness",
+    "oura_daily_activity",
+    "oura_workouts",
+    "oura_heart_rate",
+    "oura_tags",
+    "oura_daily_spo2",
+}
 
 MONARCH_TOOLS = {
     "analyze_spending_patterns",
