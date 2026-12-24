@@ -35,6 +35,12 @@ it('does not expose other project routes on the canonical Drive host', () => {
   expect(screen.getByRole('link', { name: 'Back to Media' })).toHaveAttribute('href', '/');
 });
 
+it('does not expose /admin on the canonical Drive host', () => {
+  window.history.replaceState(null, '', '/admin');
+  render(<Site hostname="drive.jasonkeung.com" />);
+  expect(screen.getByRole('heading', { name: 'Page not found' })).toBeVisible();
+});
+
 it('opens Harvest Defense through Games without a configured backend', async () => {
   const user = userEvent.setup();
   const getContext = vi.spyOn(HTMLCanvasElement.prototype, 'getContext').mockReturnValue(null);

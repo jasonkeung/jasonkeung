@@ -5,6 +5,7 @@ import { SupabaseProvider, useSupabase } from './contexts/SupabaseContext';
 import { SimpleAuthProvider } from './contexts/SimpleAuthContext';
 import './index.css';
 
+const Admin = lazy(() => import('./pages/admin/App'));
 const Design = lazy(() => import('./design/App'));
 const Games = lazy(() => import('./games/App'));
 const Inference = lazy(() => import('./inference/App'));
@@ -70,6 +71,17 @@ function MediaOnDrive() {
   );
 }
 
+function AdminRoute() {
+  const { supabase } = useSupabase();
+  return supabase ? <Admin /> : (
+    <main className="mx-auto max-w-xl px-6 py-20">
+      <h1 className="text-3xl font-bold">Admin</h1>
+      <p className="mt-3">Connect your Supabase project to use Admin.</p>
+      <Link className="mt-4 inline-block underline" to="/">Back to Jason Keung</Link>
+    </main>
+  );
+}
+
 export default function Site({ hostname = window.location.hostname } = {}) {
   const onDrive = hostname === driveHost;
   const onPublicSite = hostname === 'jasonkeung.com' || hostname === 'www.jasonkeung.com';
@@ -80,6 +92,7 @@ export default function Site({ hostname = window.location.hostname } = {}) {
           <Routes>
             <Route index element={onDrive ? <MediaRoute onDrive /> : <Home mediaOnDrive={onPublicSite} />} />
             {!onDrive && <>
+              <Route path="/admin" element={<AdminRoute />} />
               <Route path="/media" element={onPublicSite ? <MediaOnDrive /> : <MediaRoute />} />
               <Route path="/games/*" element={<SimpleAuthProvider><Games /></SimpleAuthProvider>} />
               <Route path="/design" element={<Design />} />
