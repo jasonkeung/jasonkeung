@@ -22,6 +22,25 @@ TERMINAL_REFRESH_ERRORS = {
     "invalid_grant", "invalid_refresh_token", "token_expired",
     "refresh_token_expired", "refresh_token_invalidated", "refresh_token_reused",
 }
+# Reference API pricing (USD per 1M input / output tokens) for estimated value tracking.
+MODEL_RATES_PER_M = (
+    ("gpt-6.3", (2.50, 15.00)),
+    ("gpt-6.2", (1.75, 10.00)),
+    ("gpt-6.1", (1.75, 10.00)),
+    ("gemini-4", (1.25, 10.00)),
+    ("gemini-helium", (1.25, 10.00)),
+)
+DEFAULT_RATE_PER_M = (2.00, 10.00)
+
+
+def estimate_cost_usd(model: str, input_tokens: int, output_tokens: int) -> float:
+    normalized = model.strip().lower()
+    in_rate, out_rate = DEFAULT_RATE_PER_M
+    for prefix, rates in MODEL_RATES_PER_M:
+        if normalized.startswith(prefix):
+            in_rate, out_rate = rates
+            break
+    return (max(0, input_tokens) * in_rate + max(0, output_tokens) * out_rate) / 1_000_000.0
 
 
 class ConnectionProblem(Exception):
@@ -87,10 +106,64 @@ class Store:
                 raise ValueError("Registration identity does not match the saved account")
             state["registration"] = registration
 
+    def record_usage(self, model: str, input_tokens: int = 0, output_tokens: int = 0, duration_s: float = 0.0):
+        model_id = (model or "").strip()
+        if not model_id:
+            return
+        in_tok = max(0, int(input_tokens or 0))
+        out_tok = max(0, int(output_tokens or 0))
+        elapsed = max(0.0, float(duration_s or 0.0))
+        now = time.time()
+        with self.locked() as state:
+            usage = state.setdefault("usage", {})
+            entry = usage.setdefault(model_id, {
+                "requests": 0,
+                "input_tokens": 0,
+                "output_tokens": 0,
+                "total_seconds": 0.0,
+                "last_tps": None,
+                "last_used_at": None,
+            })
+            entry["requests"] += 1
+            entry["input_tokens"] += in_tok
+            entry["output_tokens"] += out_tok
+            if out_tok > 0 and elapsed > 0:
+                entry["total_seconds"] = round(float(entry.get("total_seconds", 0.0)) + elapsed, 4)
+                entry["last_tps"] = round(out_tok / elapsed, 2)
+            entry["last_used_at"] = now
+
     def status(self):
         with self.locked() as state:
             registration = state["registration"] or {}
             connected = bool(registration.get("refresh_token"))
+            usage_map = state.get("usage") or {}
+            usage_by_model = []
+            tot_req = tot_in = tot_out = 0
+            tot_sec = 0.0
+            tot_cost = 0.0
+            for model_id, entry in usage_map.items():
+                req = int(entry.get("requests", 0))
+                in_tok = int(entry.get("input_tokens", 0))
+                out_tok = int(entry.get("output_tokens", 0))
+                sec = float(entry.get("total_seconds", 0.0))
+                avg_tps = round(out_tok / sec, 2) if out_tok > 0 and sec > 0 else None
+                cost = round(estimate_cost_usd(model_id, in_tok, out_tok), 4)
+                tot_req += req
+                tot_in += in_tok
+                tot_out += out_tok
+                tot_sec += sec
+                tot_cost += cost
+                usage_by_model.append({
+                    "model": model_id,
+                    "requests": req,
+                    "input_tokens": in_tok,
+                    "output_tokens": out_tok,
+                    "avg_tps": avg_tps,
+                    "last_tps": entry.get("last_tps"),
+                    "estimated_cost_usd": cost,
+                    "last_used_at": entry.get("last_used_at"),
+                })
+            usage_by_model.sort(key=lambda item: item.get("last_used_at") or 0, reverse=True)
             return {
                 "connected": connected,
                 "plan_enabled": connected and REQUIRED_SCOPES.issubset(registration.get("scopes", [])),
@@ -98,6 +171,14 @@ class Store:
                 "client_id": registration.get("client_id"),
                 "expires_at": registration.get("expires_at"),
                 "keys": [{k: v for k, v in key.items() if k != "digest"} for key in state["keys"]],
+                "usage_by_model": usage_by_model,
+                "usage_totals": {
+                    "requests": tot_req,
+                    "input_tokens": tot_in,
+                    "output_tokens": tot_out,
+                    "avg_tps": round(tot_out / tot_sec, 2) if tot_out > 0 and tot_sec > 0 else None,
+                    "estimated_cost_usd": round(tot_cost, 4),
+                },
             }
 
     def create_key(self, name):

@@ -8,6 +8,10 @@ import { getUrl } from '../api';
 const OWNER = 'jason.keungg@gmail.com';
 const BASE_URL = 'https://api.jasonkeung.com/inference/v1';
 
+const formatCount = (n) => Number(n || 0).toLocaleString();
+const formatTps = (n) => (typeof n === 'number' ? `${n.toFixed(1)} tok/s` : '—');
+const formatUsd = (n) => `$${Number(n || 0).toFixed(n > 0 && n < 0.01 ? 4 : 2)}`;
+
 export default function InferenceApp() {
   const { supabase, auth } = useSupabase();
   const [user, setUser] = useState(null);
@@ -185,11 +189,59 @@ export default function InferenceApp() {
                 </ul>
               </Card>
               <Card className="p-6">
+                <div className="flex flex-wrap items-center justify-between gap-4">
+                  <h2 className="text-2xl font-semibold">Usage &amp; speed</h2>
+                  <span className="font-mono text-sm">
+                    {formatUsd(status.usage_totals?.estimated_cost_usd)} est. API value
+                  </span>
+                </div>
+                {status.usage_totals?.requests ? (
+                  <>
+                    <div className="mt-4 grid grid-cols-2 gap-4 sm:grid-cols-4">
+                      <div>
+                        <p className="font-mono text-xs uppercase text-muted-foreground">Requests</p>
+                        <p className="mt-1 font-mono text-lg">{formatCount(status.usage_totals.requests)}</p>
+                      </div>
+                      <div>
+                        <p className="font-mono text-xs uppercase text-muted-foreground">Output tokens</p>
+                        <p className="mt-1 font-mono text-lg">{formatCount(status.usage_totals.output_tokens)}</p>
+                      </div>
+                      <div>
+                        <p className="font-mono text-xs uppercase text-muted-foreground">Avg speed</p>
+                        <p className="mt-1 font-mono text-lg">{formatTps(status.usage_totals.avg_tps)}</p>
+                      </div>
+                      <div>
+                        <p className="font-mono text-xs uppercase text-muted-foreground">Est. API value</p>
+                        <p className="mt-1 font-mono text-lg">{formatUsd(status.usage_totals.estimated_cost_usd)}</p>
+                      </div>
+                    </div>
+                    <ul className="mt-4 divide-y divide-border">
+                      {(status.usage_by_model || []).map(row => (
+                        <li key={row.model} className="flex flex-wrap items-center justify-between gap-3 py-3 text-sm">
+                          <div>
+                            <p className="font-mono font-semibold">{row.model}</p>
+                            <p className="mt-0.5 text-xs text-muted-foreground">
+                              {formatCount(row.requests)} req · {formatCount(row.input_tokens)} in / {formatCount(row.output_tokens)} out
+                            </p>
+                          </div>
+                          <div className="text-right font-mono">
+                            <p>{formatTps(row.avg_tps)} <span className="text-xs text-muted-foreground">(last {formatTps(row.last_tps)})</span></p>
+                            <p className="text-xs text-muted-foreground">{formatUsd(row.estimated_cost_usd)} est.</p>
+                          </div>
+                        </li>
+                      ))}
+                    </ul>
+                  </>
+                ) : (
+                  <p className="mt-3 text-sm text-muted-foreground">No inference requests recorded yet.</p>
+                )}
+              </Card>
+              <Card className="p-6">
                 <h2 className="text-2xl font-semibold">Use the endpoint</h2>
                 <p className="text-sm">Base URL</p>
                 <code className="block break-all">{BASE_URL}</code>
                 <div><Button size="sm" variant="secondary" onClick={() => copy(BASE_URL)}>Copy base URL</Button></div>
-                <p className="text-muted-foreground">Use your generated key as the bearer token. List models with GET /models, then send POST /responses with stream: true, store: false, and an input array. Include conversation history in each request. Chat Completions is not supported.</p>
+                <p className="text-muted-foreground">Use your generated key as the bearer token. List models with GET /models, then send POST /responses or POST /chat/completions.</p>
                 <p className="text-sm text-muted-foreground">ChatGPT subscription limits still apply. This service never falls back to separately billed API access. A streamed request succeeds only when it receives response.completed.</p>
               </Card>
             </div>
