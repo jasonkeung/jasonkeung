@@ -1,6 +1,8 @@
 import json
 import os
 import re
+import time
+import uuid
 
 import anyio
 import httpx
@@ -305,7 +307,7 @@ def validate_chat_completions_body(body):
         return "body_must_be_an_object"
     if not isinstance(body.get("model"), str) or not body["model"].strip():
         return "model_required"
-    if not is_allowed_gemini_model(body["model"]):
+    if not is_allowed_gemini_model(body["model"]) and not is_allowed_model(body["model"]):
         return "model_not_allowed"
     if "stream" in body and not isinstance(body["stream"], bool):
         return "stream_must_be_a_boolean"
@@ -315,6 +317,364 @@ def validate_chat_completions_body(body):
     if any(not isinstance(item, dict) for item in messages):
         return "messages_items_must_be_objects"
     return None
+
+
+def _text_from_content(content) -> str:
+    if isinstance(content, str):
+        return content
+    if isinstance(content, list):
+        parts = []
+        for part in content:
+            if isinstance(part, str):
+                parts.append(part)
+            elif isinstance(part, dict) and part.get("type") in {"text", "input_text", "output_text"}:
+                parts.append(str(part.get("text", "")))
+        return "".join(parts)
+    return ""
+
+
+def _convert_user_content(content):
+    if isinstance(content, str):
+        return content
+    if not isinstance(content, list):
+        return ""
+    converted = []
+    for part in content:
+        if isinstance(part, str):
+            converted.append({"type": "input_text", "text": part})
+        elif isinstance(part, dict):
+            kind = part.get("type")
+            if kind in {"text", "input_text"}:
+                converted.append({"type": "input_text", "text": str(part.get("text", ""))})
+            elif kind == "image_url":
+                img = part.get("image_url")
+                url = img.get("url") if isinstance(img, dict) else img
+                if isinstance(url, str) and url:
+                    item = {"type": "input_image", "image_url": url}
+                    if isinstance(img, dict) and img.get("detail"):
+                        item["detail"] = img["detail"]
+                    converted.append(item)
+            elif kind == "input_image" and isinstance(part.get("image_url"), str):
+                converted.append(part)
+    return converted or ""
+
+
+def _chat_to_responses_body(body: dict) -> dict:
+    instructions_parts = []
+    input_items = []
+    for msg in body["messages"]:
+        role = msg.get("role")
+        content = msg.get("content")
+        if role == "system":
+            text = _text_from_content(content)
+            if text:
+                instructions_parts.append(text)
+        elif role == "developer":
+            input_items.append({"role": "developer", "content": _convert_user_content(content)})
+        elif role == "user":
+            input_items.append({"role": "user", "content": _convert_user_content(content)})
+        elif role == "assistant":
+            text = _text_from_content(content)
+            if text:
+                input_items.append({
+                    "type": "message",
+                    "role": "assistant",
+                    "content": [{"type": "output_text", "text": text}],
+                })
+            for tc in msg.get("tool_calls") or []:
+                if not isinstance(tc, dict):
+                    continue
+                fn = tc.get("function") if isinstance(tc.get("function"), dict) else {}
+                name = fn.get("name") or tc.get("name")
+                call_id = tc.get("id") or f"call_{uuid.uuid4().hex[:16]}"
+                args = fn.get("arguments", "")
+                if not isinstance(args, str):
+                    args = json.dumps(args)
+                if name:
+                    input_items.append({
+                        "type": "function_call",
+                        "call_id": call_id,
+                        "name": name,
+                        "arguments": args,
+                    })
+        elif role == "tool":
+            call_id = msg.get("tool_call_id")
+            if call_id:
+                input_items.append({
+                    "type": "function_call_output",
+                    "call_id": str(call_id),
+                    "output": _text_from_content(content),
+                })
+
+    flat_tools = []
+    passthrough_tools = []
+    for tool in body.get("tools") or []:
+        if not isinstance(tool, dict):
+            continue
+        kind = tool.get("type")
+        if kind == "function":
+            fn = tool.get("function") if isinstance(tool.get("function"), dict) else tool
+            if fn.get("name"):
+                entry = {"type": "function", "name": fn["name"]}
+                for field in ("description", "parameters", "strict"):
+                    if field in fn and fn[field] is not None:
+                        entry[field] = fn[field]
+                flat_tools.append(entry)
+        elif kind == "custom":
+            flat_tools.append(tool)
+        elif kind in {"namespace", "web_search", "web_search_preview"}:
+            passthrough_tools.append(tool)
+
+    if flat_tools:
+        input_items.insert(0, {"type": "additional_tools", "role": "developer", "tools": flat_tools})
+
+    upstream = {
+        "model": body["model"].strip(),
+        "input": input_items,
+        "stream": True,
+        "store": False,
+    }
+    if instructions_parts:
+        upstream["instructions"] = "\n\n".join(instructions_parts)
+    if passthrough_tools:
+        upstream["tools"] = passthrough_tools
+    tool_choice = body.get("tool_choice")
+    if isinstance(tool_choice, str) and tool_choice in {"auto", "none", "required"}:
+        upstream["tool_choice"] = tool_choice
+    elif isinstance(tool_choice, dict) and tool_choice.get("type") == "function":
+        fn = tool_choice.get("function") if isinstance(tool_choice.get("function"), dict) else tool_choice
+        if fn.get("name"):
+            upstream["tool_choice"] = {"type": "function", "name": fn["name"]}
+    if isinstance(body.get("parallel_tool_calls"), bool):
+        upstream["parallel_tool_calls"] = body["parallel_tool_calls"]
+    if isinstance(body.get("reasoning"), dict):
+        upstream["reasoning"] = body["reasoning"]
+    elif isinstance(body.get("reasoning_effort"), str) and body["reasoning_effort"].strip():
+        upstream["reasoning"] = {"effort": body["reasoning_effort"].strip()}
+    response_format = body.get("response_format")
+    if isinstance(response_format, dict):
+        fmt_type = response_format.get("type")
+        if fmt_type == "json_object":
+            upstream["text"] = {"format": {"type": "json_object"}}
+        elif fmt_type == "json_schema" and isinstance(response_format.get("json_schema"), dict):
+            js = response_format["json_schema"]
+            fmt = {"type": "json_schema", "name": js.get("name", "response"), "schema": js.get("schema", {})}
+            if "strict" in js:
+                fmt["strict"] = js["strict"]
+            upstream["text"] = {"format": fmt}
+    return upstream
+
+
+def _map_responses_usage(usage) -> dict | None:
+    if not isinstance(usage, dict):
+        return None
+    prompt_tokens = int(usage.get("input_tokens", 0))
+    completion_tokens = int(usage.get("output_tokens", 0))
+    total_tokens = int(usage.get("total_tokens", prompt_tokens + completion_tokens))
+    return {
+        "prompt_tokens": prompt_tokens,
+        "completion_tokens": completion_tokens,
+        "total_tokens": total_tokens,
+    }
+
+
+async def _iter_sse_events(byte_iterator):
+    buffer = ""
+    async for raw in byte_iterator:
+        buffer += raw.decode("utf-8", errors="replace").replace("\r\n", "\n")
+        while "\n\n" in buffer:
+            block, buffer = buffer.split("\n\n", 1)
+            data_lines = [line[5:].lstrip(" ") for line in block.split("\n") if line.startswith("data:")]
+            if not data_lines:
+                continue
+            payload = "\n".join(data_lines).strip()
+            if not payload or payload == "[DONE]":
+                continue
+            try:
+                event = json.loads(payload)
+            except ValueError:
+                continue
+            if isinstance(event, dict):
+                yield event
+
+
+async def _gpt_chat_completions(request: Request, body: dict, store: Store):
+    is_stream = bool(body.get("stream", False))
+    include_usage = bool(isinstance(body.get("stream_options"), dict) and body["stream_options"].get("include_usage"))
+    model = body["model"].strip()
+    active = getattr(request.app.state, "inference_active", 0)
+    if active >= MAX_CONCURRENT:
+        return api_error("proxy_concurrency_limit", 429)
+    request.app.state.inference_active = active + 1
+    client = httpx.AsyncClient(timeout=httpx.Timeout(120, connect=15), follow_redirects=False)
+    response = None
+    handed_off = False
+    try:
+        token = await token_or_error(store)
+        if isinstance(token, Response):
+            return token
+        upstream_body = _chat_to_responses_body(body)
+        upstream_request = client.build_request("POST", RESOURCE + "/responses", json=upstream_body, headers={
+            "Authorization": "Bearer " + token, "Accept": "text/event-stream",
+        })
+        response = await client.send(upstream_request, stream=True)
+        if response.is_error:
+            content = await response.aread()
+            return Response(content, status_code=response.status_code, headers=upstream_headers(response))
+        created = int(time.time())
+        fallback_id = f"chatcmpl-{uuid.uuid4().hex[:24]}"
+
+        if not is_stream:
+            completion_id = fallback_id
+            text_parts = []
+            tool_calls = []
+            tc_by_item = {}
+            usage = None
+            async for event in _iter_sse_events(response.aiter_bytes()):
+                etype = event.get("type")
+                if etype == "response.created" and isinstance(event.get("response"), dict):
+                    rid = event["response"].get("id")
+                    if isinstance(rid, str) and rid:
+                        completion_id = f"chatcmpl-{rid}"
+                elif etype == "response.output_text.delta":
+                    text_parts.append(str(event.get("delta", "")))
+                elif etype == "response.output_item.added":
+                    item = event.get("item")
+                    if isinstance(item, dict) and item.get("type") == "function_call":
+                        item_id = item.get("id") or f"item_{len(tool_calls)}"
+                        entry = {
+                            "id": item.get("call_id") or item_id,
+                            "type": "function",
+                            "function": {"name": item.get("name", ""), "arguments": item.get("arguments", "") or ""},
+                        }
+                        tc_by_item[item_id] = entry
+                        tool_calls.append(entry)
+                elif etype == "response.function_call_arguments.delta":
+                    entry = tc_by_item.get(event.get("item_id"))
+                    if entry is not None:
+                        entry["function"]["arguments"] += str(event.get("delta", ""))
+                elif etype == "response.function_call_arguments.done":
+                    entry = tc_by_item.get(event.get("item_id"))
+                    if entry is not None and isinstance(event.get("arguments"), str):
+                        entry["function"]["arguments"] = event["arguments"]
+                elif etype == "response.completed" and isinstance(event.get("response"), dict):
+                    usage = _map_responses_usage(event["response"].get("usage"))
+                elif etype in {"response.failed", "error"}:
+                    err = event.get("error") or (event.get("response") or {}).get("error") or {}
+                    code = err.get("code") or "upstream_error"
+                    return api_error(str(code), 502)
+            message = {"role": "assistant", "content": "".join(text_parts) if text_parts else None}
+            if tool_calls:
+                message["tool_calls"] = tool_calls
+            payload = {
+                "id": completion_id,
+                "object": "chat.completion",
+                "created": created,
+                "model": model,
+                "choices": [{
+                    "index": 0,
+                    "message": message,
+                    "finish_reason": "tool_calls" if tool_calls else "stop",
+                }],
+            }
+            if usage is not None:
+                payload["usage"] = usage
+            return JSONResponse(payload, status_code=200, headers=upstream_headers(response))
+
+        async def stream():
+            completion_id = fallback_id
+            sent_role = False
+            tc_by_item = {}
+            next_tc_index = 0
+            finished = False
+            usage = None
+
+            def chunk_line(delta, finish_reason=None, chunk_usage=None):
+                nonlocal sent_role
+                if not sent_role and delta is not None:
+                    delta = {"role": "assistant", **delta}
+                    sent_role = True
+                obj = {
+                    "id": completion_id,
+                    "object": "chat.completion.chunk",
+                    "created": created,
+                    "model": model,
+                    "choices": [] if delta is None else [{"index": 0, "delta": delta, "finish_reason": finish_reason}],
+                }
+                if chunk_usage is not None:
+                    obj["usage"] = chunk_usage
+                return f"data: {json.dumps(obj, separators=(',', ':'))}\n\n".encode("utf-8")
+
+            try:
+                async for event in _iter_sse_events(response.aiter_bytes()):
+                    etype = event.get("type")
+                    if etype == "response.created" and isinstance(event.get("response"), dict):
+                        rid = event["response"].get("id")
+                        if isinstance(rid, str) and rid:
+                            completion_id = f"chatcmpl-{rid}"
+                    elif etype == "response.output_text.delta":
+                        delta_text = event.get("delta", "")
+                        if delta_text:
+                            yield chunk_line({"content": delta_text})
+                    elif etype == "response.output_item.added":
+                        item = event.get("item")
+                        if isinstance(item, dict) and item.get("type") == "function_call":
+                            item_id = item.get("id") or f"item_{next_tc_index}"
+                            idx = next_tc_index
+                            next_tc_index += 1
+                            tc_by_item[item_id] = idx
+                            yield chunk_line({
+                                "tool_calls": [{
+                                    "index": idx,
+                                    "id": item.get("call_id") or item_id,
+                                    "type": "function",
+                                    "function": {"name": item.get("name", ""), "arguments": ""},
+                                }]
+                            })
+                    elif etype == "response.function_call_arguments.delta":
+                        idx = tc_by_item.get(event.get("item_id"))
+                        delta_args = event.get("delta", "")
+                        if idx is not None and delta_args:
+                            yield chunk_line({"tool_calls": [{"index": idx, "function": {"arguments": delta_args}}]})
+                    elif etype == "response.completed":
+                        if isinstance(event.get("response"), dict):
+                            usage = _map_responses_usage(event["response"].get("usage"))
+                        yield chunk_line({}, finish_reason="tool_calls" if tc_by_item else "stop")
+                        if include_usage and usage is not None:
+                            yield chunk_line(None, chunk_usage=usage)
+                        finished = True
+                    elif etype in {"response.failed", "error"}:
+                        yield b'data: {"error":{"type":"proxy_error","code":"upstream_error","message":"Upstream response failed."}}\n\n'
+                        finished = True
+                        break
+                if not finished:
+                    yield chunk_line({}, finish_reason="tool_calls" if tc_by_item else "stop")
+                yield b"data: [DONE]\n\n"
+            except httpx.HTTPError:
+                yield b'data: {"error":{"type":"proxy_error","code":"proxy_upstream_interrupted","message":"Upstream stream interrupted; completion was not confirmed."}}\n\n'
+            finally:
+                try:
+                    with anyio.CancelScope(shield=True):
+                        await response.aclose()
+                        await client.aclose()
+                finally:
+                    request.app.state.inference_active -= 1
+
+        handed_off = True
+        headers = upstream_headers(response)
+        headers["content-type"] = "text/event-stream; charset=utf-8"
+        return StreamingResponse(stream(), status_code=200, headers=headers)
+    except httpx.HTTPError:
+        return api_error("upstream_unavailable", 502)
+    finally:
+        if not handed_off:
+            try:
+                with anyio.CancelScope(shield=True):
+                    if response is not None:
+                        await response.aclose()
+                    await client.aclose()
+            finally:
+                request.app.state.inference_active -= 1
 
 
 @router.post("/v1/responses", dependencies=[Depends(require_key)])
@@ -403,13 +763,15 @@ async def responses(request: Request, store: Store = Depends(get_store)):
 
 
 @router.post("/v1/chat/completions", dependencies=[Depends(require_key)])
-async def chat_completions(request: Request):
+async def chat_completions(request: Request, store: Store = Depends(get_store)):
     body, body_error = await read_json_body(request)
     if body_error is not None:
         return body_error
     error = validate_chat_completions_body(body)
     if error:
         return api_error(error)
+    if is_allowed_model(body["model"]):
+        return await _gpt_chat_completions(request, body, store)
     api_key = gemini_api_key()
     if not api_key:
         return api_error("gemini_api_key_not_configured", 503)
