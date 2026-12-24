@@ -8,6 +8,7 @@ import './index.css';
 const Admin = lazy(() => import('./pages/admin/App'));
 const Design = lazy(() => import('./design/App'));
 const Games = lazy(() => import('./games/App'));
+const Inference = lazy(() => import('./inference/App'));
 const Media = lazy(() => import('./pages/media/App'));
 const driveHost = 'drive.jasonkeung.com';
 const driveURL = `https://${driveHost}/`;
@@ -95,6 +96,7 @@ export default function Site({ hostname = window.location.hostname } = {}) {
               <Route path="/media" element={onPublicSite ? <MediaOnDrive /> : <MediaRoute />} />
               <Route path="/games/*" element={<SimpleAuthProvider><Games /></SimpleAuthProvider>} />
               <Route path="/design" element={<Design />} />
+              <Route path="/inference" element={<Inference />} />
             </>}
             <Route path="*" element={<main className="p-6"><h1>Page not found</h1><Link to="/">Back to {onDrive ? 'Media' : 'Jason Keung'}</Link></main>} />
           </Routes>

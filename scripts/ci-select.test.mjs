@@ -4,9 +4,9 @@ import { posix } from 'node:path';
 import test from 'node:test';
 import { selectJobs } from './ci-select.mjs';
 
-const allLinux = ['lint', 'web', 'media', 'content', 'mcp',
-  'image_web', 'image_api', 'image_worker', 'image_mcp', 'images'];
-const allImages = ['web', 'api', 'worker', 'mcp'];
+const allLinux = ['lint', 'web', 'media', 'content', 'mcp', 'inference',
+  'image_web', 'image_api', 'image_worker', 'image_mcp', 'image_inference', 'images'];
+const allImages = ['web', 'api', 'worker', 'mcp', 'inference'];
 const workspaces = ['lint', 'web', 'image_web', 'images'];
 
 function check(files, expected, services = [], options = {}) {
@@ -76,9 +76,15 @@ test('MCP changes select its tests, lint, and image', () => {
   }
 });
 
-test('workflow and selector changes select all jobs including Swift', () => {
+test('Inference changes select its tests, lint, and image', () => {
+  for (const file of ['main.py', 'Dockerfile', 'requirements.txt', 'inference/router.py', 'tests/test_inference.py']) {
+    check([`projects/inference/${file}`], ['lint', 'inference', 'image_inference', 'images'], ['inference']);
+  }
+});
+
+test('workflow and selector changes select all Linux jobs without queuing macOS Swift', () => {
   for (const file of ['.github/workflows/ci.yml', 'scripts/ci-select.test.mjs']) {
-    check([file], [...allLinux, 'macos_swift'], allImages);
+    check([file], allLinux, allImages);
   }
 });
 
@@ -104,6 +110,7 @@ test('matrix entries carry the service-specific Docker build inputs', () => {
     { service: 'api', dockerfile: 'projects/media/backend/Dockerfile', context: 'projects/media/backend' },
     { service: 'worker', dockerfile: 'projects/media/worker/Dockerfile', context: 'projects/media' },
     { service: 'mcp', dockerfile: 'projects/mcp/Dockerfile', context: 'projects/mcp' },
+    { service: 'inference', dockerfile: 'projects/inference/Dockerfile', context: 'projects/inference' },
   ]);
 });
 

@@ -6,6 +6,7 @@ image=$2
 case "$service" in
   web) port=80; health=/healthz ;;
   api) port=8000; health=/health ;;
+  inference) port=8000; health=/health ;;
   mcp) port=8765; health=/health ;;
   worker)
     test "$(docker run --rm "$image" id -u)" = 10001
@@ -54,6 +55,10 @@ case "$service" in
     test "$(curl -sS -o /dev/null -w '%{http_code}' "$base/assets/does-not-exist.js")" = 404
     ;;
   mcp)
+    jq -e '. == {"status": "ok"}' "$work/health"
+    ;;
+  inference)
+    test "$(docker exec "$container" id -un)" = inference
     jq -e '. == {"status": "ok"}' "$work/health"
     ;;
   api)
