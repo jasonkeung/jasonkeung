@@ -683,3 +683,21 @@ def test_chat_completions_gpt_bridges_tool_calls_and_results(client, store, monk
     assert "".join(d["function"].get("arguments", "") for d in tool_deltas) == '{"path":"a.txt"}'
     assert chunks[-1]["choices"][0]["finish_reason"] == "tool_calls"
     assert client.app.state.inference_active == 0
+
+
+def test_usage_tracks_per_model_tps_and_estimated_cost(client, store):
+    store.record_usage("gpt-6.3-astra", input_tokens=100_000, output_tokens=20_000, duration_s=200.0)
+    store.record_usage("gpt-6.2-sol", input_tokens=50_000, output_tokens=10_000, duration_s=100.0)
+    res = client.get("/inference/admin", headers={"Authorization": "Bearer owner"})
+    assert res.status_code == 200
+    data = res.json()
+    by_model = {row["model"]: row for row in data["usage_by_model"]}
+    assert by_model["gpt-6.3-astra"]["requests"] == 1
+    assert by_model["gpt-6.3-astra"]["avg_tps"] == 100.0
+    assert by_model["gpt-6.3-astra"]["last_tps"] == 100.0
+    assert by_model["gpt-6.3-astra"]["estimated_cost_usd"] == pytest.approx(0.55, rel=1e-4)
+    assert by_model["gpt-6.2-sol"]["avg_tps"] == 100.0
+    assert data["usage_totals"]["requests"] == 2
+    assert data["usage_totals"]["output_tokens"] == 30_000
+    assert data["usage_totals"]["avg_tps"] == 100.0
+    assert data["usage_totals"]["estimated_cost_usd"] == pytest.approx(0.7375, rel=1e-4)

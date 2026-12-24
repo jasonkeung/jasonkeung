@@ -498,10 +498,20 @@ async def _iter_sse_events(byte_iterator):
                 yield event
 
 
+async def _safe_record_usage(store: Store, model: str, usage: dict | None, duration_s: float):
+    try:
+        in_tok = int((usage or {}).get("prompt_tokens") or (usage or {}).get("input_tokens") or 0)
+        out_tok = int((usage or {}).get("completion_tokens") or (usage or {}).get("output_tokens") or 0)
+        await run_in_threadpool(store.record_usage, model, in_tok, out_tok, duration_s)
+    except Exception:
+        pass
+
+
 async def _gpt_chat_completions(request: Request, body: dict, store: Store):
     is_stream = bool(body.get("stream", False))
     include_usage = bool(isinstance(body.get("stream_options"), dict) and body["stream_options"].get("include_usage"))
     model = body["model"].strip()
+    started = time.monotonic()
     active = getattr(request.app.state, "inference_active", 0)
     if active >= MAX_CONCURRENT:
         return api_error("proxy_concurrency_limit", 429)
@@ -579,6 +589,7 @@ async def _gpt_chat_completions(request: Request, body: dict, store: Store):
             }
             if usage is not None:
                 payload["usage"] = usage
+            await _safe_record_usage(store, model, usage, time.monotonic() - started)
             return JSONResponse(payload, status_code=200, headers=upstream_headers(response))
 
         async def stream():
@@ -588,9 +599,12 @@ async def _gpt_chat_completions(request: Request, body: dict, store: Store):
             next_tc_index = 0
             finished = False
             usage = None
+            first_token_at = None
 
             def chunk_line(delta, finish_reason=None, chunk_usage=None):
-                nonlocal sent_role
+                nonlocal sent_role, first_token_at
+                if first_token_at is None and delta:
+                    first_token_at = time.monotonic()
                 if not sent_role and delta is not None:
                     delta = {"role": "assistant", **delta}
                     sent_role = True
@@ -655,6 +669,9 @@ async def _gpt_chat_completions(request: Request, body: dict, store: Store):
             finally:
                 try:
                     with anyio.CancelScope(shield=True):
+                        await _safe_record_usage(
+                            store, model, usage, time.monotonic() - (first_token_at or started),
+                        )
                         await response.aclose()
                         await client.aclose()
                 finally:
@@ -685,6 +702,8 @@ async def responses(request: Request, store: Store = Depends(get_store)):
     error = validate_body(body)
     if error:
         return api_error(error)
+    model = body["model"].strip()
+    started = time.monotonic()
     # This service runs one Uvicorn worker; the limit includes open upstream streams.
     active = getattr(request.app.state, "inference_active", 0)
     if active >= MAX_CONCURRENT:
@@ -730,16 +749,44 @@ async def responses(request: Request, store: Store = Depends(get_store)):
                 return api_error("upstream_stream_expected", 502)
 
         async def stream():
+            usage = None
+            first_token_at = None
+            sse_buf = ""
+
+            def peek(raw_bytes):
+                nonlocal usage, first_token_at, sse_buf
+                sse_buf += raw_bytes.decode("utf-8", errors="ignore").replace("\r\n", "\n")
+                while "\n\n" in sse_buf:
+                    block, sse_buf = sse_buf.split("\n\n", 1)
+                    data_lines = [line[5:].lstrip(" ") for line in block.split("\n") if line.startswith("data:")]
+                    if not data_lines:
+                        continue
+                    try:
+                        ev = json.loads("\n".join(data_lines))
+                    except ValueError:
+                        continue
+                    if not isinstance(ev, dict):
+                        continue
+                    if first_token_at is None and ev.get("type") in {"response.output_text.delta", "response.function_call_arguments.delta"}:
+                        first_token_at = time.monotonic()
+                    if ev.get("type") == "response.completed" and isinstance(ev.get("response"), dict):
+                        usage = _map_responses_usage(ev["response"].get("usage"))
+
             try:
                 if prefix:
+                    peek(prefix)
                     yield prefix
                 async for chunk in iterator:
+                    peek(chunk)
                     yield chunk
             except httpx.HTTPError:
                 yield b'event: error\ndata: {"type":"error","code":"proxy_upstream_interrupted","message":"Upstream stream interrupted; completion was not confirmed."}\n\n'
             finally:
                 try:
                     with anyio.CancelScope(shield=True):
+                        await _safe_record_usage(
+                            store, model, usage, time.monotonic() - (first_token_at or started),
+                        )
                         await response.aclose()
                         await client.aclose()
                 finally:
@@ -784,8 +831,10 @@ async def chat_completions(request: Request, store: Store = Depends(get_store)):
     handed_off = False
     try:
         is_stream = bool(body.get("stream", False))
+        model = normalize_gemini_model(body["model"])
+        started = time.monotonic()
         upstream_body = {key: value for key, value in body.items() if key != "safety_identifier"}
-        upstream_body["model"] = normalize_gemini_model(body["model"])
+        upstream_body["model"] = model
         req_headers = {"Authorization": "Bearer " + api_key}
         if is_stream:
             req_headers["Accept"] = "text/event-stream"
@@ -800,6 +849,12 @@ async def chat_completions(request: Request, store: Store = Depends(get_store)):
             content = await response.aread() if is_stream else response.content
             return Response(content, status_code=response.status_code, headers=upstream_headers(response))
         if not is_stream:
+            try:
+                parsed = json.loads(response.content)
+                if isinstance(parsed, dict):
+                    await _safe_record_usage(store, model, parsed.get("usage"), time.monotonic() - started)
+            except ValueError:
+                pass
             return Response(response.content, status_code=response.status_code, headers=upstream_headers(response))
         content_type = response.headers.get("content-type", "").lower()
         if content_type and "text/event-stream" not in content_type:
@@ -807,14 +862,38 @@ async def chat_completions(request: Request, store: Store = Depends(get_store)):
         iterator = response.aiter_bytes()
 
         async def stream():
+            usage = None
+            first_token_at = None
+            sse_buf = ""
             try:
                 async for chunk in iterator:
+                    sse_buf += chunk.decode("utf-8", errors="ignore").replace("\r\n", "\n")
+                    while "\n\n" in sse_buf:
+                        block, sse_buf = sse_buf.split("\n\n", 1)
+                        for line in block.split("\n"):
+                            if not line.startswith("data:"):
+                                continue
+                            payload = line[5:].strip()
+                            if not payload or payload == "[DONE]":
+                                continue
+                            try:
+                                ev = json.loads(payload)
+                            except ValueError:
+                                continue
+                            if isinstance(ev, dict):
+                                if first_token_at is None and ev.get("choices"):
+                                    first_token_at = time.monotonic()
+                                if isinstance(ev.get("usage"), dict):
+                                    usage = ev["usage"]
                     yield chunk
             except httpx.HTTPError:
                 yield b'data: {"error":{"type":"proxy_error","code":"proxy_upstream_interrupted","message":"Upstream stream interrupted; completion was not confirmed."}}\n\n'
             finally:
                 try:
                     with anyio.CancelScope(shield=True):
+                        await _safe_record_usage(
+                            store, model, usage, time.monotonic() - (first_token_at or started),
+                        )
                         await response.aclose()
                         await client.aclose()
                 finally:
