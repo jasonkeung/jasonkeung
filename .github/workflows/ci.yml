@@ -145,8 +145,8 @@ jobs:
       - name: Install FFmpeg if needed
         run: |
           if ! command -v ffmpeg > /dev/null || ! command -v ffprobe > /dev/null; then
-            sudo apt-get update
-            sudo apt-get install -y ffmpeg
+            sudo apt-get update -o Acquire::Retries=3 -o Acquire::http::Timeout=30
+            sudo DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends ffmpeg
           fi
       - name: Smoke-test the standalone PostgreSQL schema
         env:
@@ -190,8 +190,8 @@ jobs:
       - name: Install FFmpeg if needed
         run: |
           if ! command -v ffmpeg > /dev/null || ! command -v ffprobe > /dev/null; then
-            sudo apt-get update
-            sudo apt-get install -y ffmpeg
+            sudo apt-get update -o Acquire::Retries=3 -o Acquire::http::Timeout=30
+            sudo DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends ffmpeg
           fi
       - run: node --test projects/content/*.test.mjs
 
