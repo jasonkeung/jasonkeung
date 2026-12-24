@@ -9,6 +9,12 @@ repositories:
 workerDefaults:
   model: auto
   environmentId: Cm40ZYqqqS68NPGALPtAkk
+  secrets:
+    - JASONKEUNG_ADMIN_URL
+    - JASONKEUNG_ADMIN_TOKEN
+    - JASONKEUNG_MCP_TOKEN
+    - CLOUDFLARE_API_TOKEN
+    - OPENROUTER_API_KEY
   mcpServers:
     Coolify:
       warpId: 01a2214f-ab9a-70fd-a6de-c9d71526fb76
