@@ -86,7 +86,7 @@ blueprint:
         Verify that the merged change deploys cleanly and runs without errors.
         1. Watch post-merge GitHub Actions / GHCR image publish workflows on `main`.
         2. Check relevant Coolify deployment status/logs (via the Coolify MCP) and verify the deployed `git_sha` and health endpoints (`https://jasonkeung.com/version.json`, `https://api.jasonkeung.com/health`, `https://api.jasonkeung.com/inference/health` as applicable) using `node scripts/verify-live.mjs --expect-sha <sha> --sha-url ...` per `docs/deployment.md`.
-        3. When web routes were touched (and Playwright is available), run `node scripts/verify-live.mjs` against the affected live public routes — and with `--auth` for private routes (`/`, `/inference`, `/admin`) when `FACTORY_EMAIL` and `FACTORY_PASSWORD` are available — to verify WebMCP tools, zero console/page/HTTP errors, and zero layout overflow.
+        3. When web routes were touched (and Playwright is available), run `node scripts/verify-live.mjs` against the affected live public routes — and with `--auth` for private routes (`/`, `/inference`, `/admin`) when `TEST_EMAIL` and `TEST_PASSWORD` are available — to verify WebMCP tools, zero console/page/HTTP errors, and zero layout overflow.
         4. If the deploy fails, `git_sha` fails to roll out, or live WebMCP/health checks fail: **roll back to the last healthy deployment/image in Coolify first** so production recovers immediately, confirm rollback health, and then route back to `ship` with the exact error to ship a fix-forward PR.
         5. Keep your report short and outcome-focused (what is live, or what broke, was rolled back, and is being fixed)—no code details.
       to:

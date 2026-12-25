@@ -211,10 +211,10 @@ async function main() {
   if (opts.auth) {
     const supabaseUrl = process.env.SUPABASE_URL || process.env.VITE_SUPABASE_URL;
     const anonKey = process.env.SUPABASE_ANON_KEY || process.env.VITE_SUPABASE_ANON_KEY;
-    const email = process.env.FACTORY_EMAIL;
-    const password = process.env.FACTORY_PASSWORD;
+    const email = process.env.TEST_EMAIL;
+    const password = process.env.TEST_PASSWORD;
     if (!supabaseUrl || !anonKey || !email || !password) {
-      throw new Error('Auth mode requires SUPABASE_URL, SUPABASE_ANON_KEY, FACTORY_EMAIL, and FACTORY_PASSWORD');
+      throw new Error('Auth mode requires SUPABASE_URL, SUPABASE_ANON_KEY, TEST_EMAIL, and TEST_PASSWORD');
     }
     sessionInjection = await signInSupabase({ supabaseUrl, anonKey, email, password });
   }

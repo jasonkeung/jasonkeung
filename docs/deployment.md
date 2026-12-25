@@ -133,7 +133,7 @@ Every push to `main` builds, smoke-tests, and publishes immutable container imag
   - API, Inference, and MCP return `{"status":"ok","git_sha":"<sha>"}` from `GET /health`.
 - **Live WebMCP verifier (`scripts/verify-live.mjs`):**
   - Polls `--sha-url` endpoints until `--expect-sha` matches, then opens affected live routes in headless Playwright with `document.modelContext` shimmed to check WebMCP tool registration, `snapshot()`, console/page/HTTP errors, and horizontal overflow.
-  - For private/owner routes (`/`, `/inference`, `/admin`), pass `--auth` with `SUPABASE_URL`, `SUPABASE_ANON_KEY`, `FACTORY_EMAIL` (`jason.keungg+test@gmail.com`), and `FACTORY_PASSWORD` (created as an auto-confirmed email/password user in Supabase). Operator access in Inference can be overridden or revoked via `INFERENCE_OPERATOR_EMAILS`.
+  - For private/owner routes (`/`, `/inference`, `/admin`), pass `--auth` with `SUPABASE_URL`, `SUPABASE_ANON_KEY`, `TEST_EMAIL` (`jason.keungg+test@gmail.com`), and `TEST_PASSWORD` (created as an auto-confirmed email/password user in Supabase). Operator access in Inference can be overridden or revoked via `INFERENCE_OPERATOR_EMAILS`.
 - **Coolify failure webhook → Warp Factory:**
   - Create an incoming webhook in Warp Factory to obtain a URL and `webhook_id`, point Coolify **Notifications → Webhook** (Deployment Failed / Container Status Changes) at that URL, and add `factory/automations/coolify-failure/automation.md` with `provider: webhook`, `event: received`, and `filter.webhook_ids: [<webhook_id>]`.
 
