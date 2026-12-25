@@ -259,6 +259,9 @@ jobs:
           tags: jasonkeung-ci
           build-args: |
             GIT_SHA=${{ github.sha }}
+            VITE_API_URL=${{ vars.VITE_API_URL }}
+            VITE_SUPABASE_URL=${{ vars.VITE_SUPABASE_URL }}
+            VITE_SUPABASE_ANON_KEY=${{ vars.VITE_SUPABASE_ANON_KEY }}
           load: true
           cache-from: type=gha,scope=${{ matrix.service }}
           cache-to: type=gha,mode=max,scope=${{ matrix.service }}

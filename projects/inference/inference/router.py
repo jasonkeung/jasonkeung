@@ -117,6 +117,11 @@ class KeyRequest(BaseModel):
     name: str = Field(min_length=1, max_length=80)
 
 
+@router.get("/health")
+def router_health():
+    return {"status": "ok", "git_sha": os.getenv("GIT_SHA") or os.getenv("SOURCE_COMMIT") or "unknown"}
+
+
 @router.get("/admin", dependencies=[Depends(require_owner)])
 def status(store: Store = Depends(get_store)):
     return private_json({**store.status(), "gemini_configured": bool(gemini_api_key())})
