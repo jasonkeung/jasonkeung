@@ -85,7 +85,9 @@ async def test_streamable_http_lists_all_tools_at_root(client):
 async def test_health(client):
     response = await client.get("/health")
     assert response.status_code == 200
-    assert response.json() == {"status": "ok"}
+    health = response.json()
+    assert health["status"] == "ok"
+    assert isinstance(health["git_sha"], str) and health["git_sha"]
 
 
 def test_bootstrap_monarch_session_writes_once_and_clears_env(tmp_path, monkeypatch):
