@@ -712,3 +712,10 @@ def test_operator_account_can_access_admin_and_can_be_revoked_by_env(client, mon
     monkeypatch.setenv("INFERENCE_OPERATOR_EMAILS", "")
     assert client.get("/inference/admin", headers={"Authorization": "Bearer operator"}).status_code == 403
     assert client.get("/inference/admin", headers={"Authorization": "Bearer owner"}).status_code == 200
+
+
+def test_inference_router_health_exposes_git_sha(client, monkeypatch):
+    monkeypatch.setenv("GIT_SHA", "abc1234")
+    res = client.get("/inference/health")
+    assert res.status_code == 200
+    assert res.json() == {"status": "ok", "git_sha": "abc1234"}
