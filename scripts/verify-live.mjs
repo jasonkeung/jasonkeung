@@ -112,11 +112,17 @@ export async function signInSupabase({ supabaseUrl, anonKey, email, password, fe
   const base = supabaseUrl.replace(/\/$/, '');
   const res = await fetchImpl(`${base}/auth/v1/token?grant_type=password`, {
     method: 'POST',
-    headers: { apikey: anonKey, 'Content-Type': 'application/json' },
+    headers: {
+      apikey: anonKey,
+      Authorization: `Bearer ${anonKey}`,
+      'Content-Type': 'application/json',
+    },
     body: JSON.stringify({ email, password }),
   });
   if (!res.ok) {
-    throw new Error(`Supabase password sign-in failed (${res.status})`);
+    const detail = await res.json().catch(() => null);
+    const code = detail?.error_code || detail?.error || detail?.msg || detail?.message || '';
+    throw new Error(`Supabase password sign-in failed (${res.status}${code ? `: ${code}` : ''})`);
   }
   const session = await res.json();
   return { key: supabaseStorageKey(base), session };
