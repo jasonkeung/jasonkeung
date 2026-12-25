@@ -15,6 +15,10 @@ workerDefaults:
     - JASONKEUNG_MCP_TOKEN
     - CLOUDFLARE_API_TOKEN
     - OPENROUTER_API_KEY
+    - TEST_EMAIL
+    - TEST_PASSWORD
+    - SUPABASE_URL
+    - SUPABASE_ANON_KEY
   mcpServers:
     Coolify:
       warpId: 01a2214f-ab9a-70fd-a6de-c9d71526fb76
