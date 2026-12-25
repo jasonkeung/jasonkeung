@@ -73,7 +73,9 @@ def test_standalone_lifespan_owns_only_resources_it_creates(monkeypatch, app):
     monkeypatch.setattr(resources, "create_pool", lambda: pool)
     monkeypatch.setattr(resources, "ensure_media_schema", ensure_schema)
     with TestClient(app) as client:
-        assert client.get("/health").json() == {"status": "ok"}
+        health = client.get("/health").json()
+        assert health["status"] == "ok"
+        assert isinstance(health["git_sha"], str) and health["git_sha"]
         assert app.state.db_pool is pool
         http_client = app.state.http_client
         assert not http_client.is_closed

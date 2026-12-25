@@ -40,6 +40,9 @@ curl -fsS --max-time 5 --retry 12 --retry-all-errors --retry-delay 2 "$base$heal
 
 case "$service" in
   web)
+    curl -fsS -D "$work/headers" "$base/version.json" > "$work/version.json"
+    jq -e '.status == "ok" and (.git_sha | type == "string" and length > 0)' "$work/version.json" > /dev/null
+    grep -Eiq '^Cache-Control: no-store[[:space:]]*$' "$work/headers"
     curl -fsS -D "$work/headers" "$base/games/wordle" > "$work/wordle.html"
     grep -Fq '<title>Jason Keung</title>' "$work/wordle.html"
     grep -Eiq '^Cache-Control: no-cache[[:space:]]*$' "$work/headers"
@@ -55,14 +58,14 @@ case "$service" in
     test "$(curl -sS -o /dev/null -w '%{http_code}' "$base/assets/does-not-exist.js")" = 404
     ;;
   mcp)
-    jq -e '. == {"status": "ok"}' "$work/health"
+    jq -e '.status == "ok" and (.git_sha | type == "string" and length > 0)' "$work/health" > /dev/null
     ;;
   inference)
     test "$(docker exec "$container" id -un)" = inference
-    jq -e '. == {"status": "ok"}' "$work/health"
+    jq -e '.status == "ok" and (.git_sha | type == "string" and length > 0)' "$work/health" > /dev/null
     ;;
   api)
     test "$(docker exec "$container" id -un)" = media
-    docker exec "$container" curl -fsS http://127.0.0.1:8000/health
+    docker exec "$container" curl -fsS http://127.0.0.1:8000/health | jq -e '.status == "ok" and (.git_sha | type == "string" and length > 0)' > /dev/null
     ;;
 esac

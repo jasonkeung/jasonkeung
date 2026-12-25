@@ -1,3 +1,5 @@
+import os
+
 from fastapi import FastAPI
 
 from .mcp import router
@@ -14,7 +16,7 @@ def create_internal_mcp_app(lifespan=None) -> FastAPI:
 
     @application.get("/health")
     def health():
-        return {"status": "ok"}
+        return {"status": "ok", "git_sha": os.getenv("GIT_SHA") or os.getenv("SOURCE_COMMIT") or "unknown"}
 
     return application
 

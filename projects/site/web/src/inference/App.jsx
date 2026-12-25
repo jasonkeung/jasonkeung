@@ -4,8 +4,8 @@ import { Button } from '@jasonkeung/design-system/button';
 import { Card } from '@jasonkeung/design-system/card';
 import { useSupabase } from '../contexts/SupabaseContext';
 import { getUrl } from '../api';
+import { isOwnerOrOperator, OWNER_EMAIL } from '../auth/owner';
 
-const OWNER = 'jason.keungg@gmail.com';
 const BASE_URL = 'https://api.jasonkeung.com/inference/v1';
 
 const formatCount = (n) => Number(n || 0).toLocaleString();
@@ -66,7 +66,7 @@ export default function InferenceApp() {
   }, [supabase]);
 
   useEffect(() => {
-    if (user?.email !== OWNER) return undefined;
+    if (!isOwnerOrOperator(user?.email)) return undefined;
     let alive = true;
     call().then(data => { if (alive) setStatus(data); }).catch(() => {
       if (alive) setError('Inference settings could not be loaded. Refresh to try again.');
@@ -97,10 +97,10 @@ export default function InferenceApp() {
           <h2 className="text-2xl font-semibold">Owner access</h2>
           <p className="mt-3 text-muted-foreground">Connect your Supabase project to manage inference settings.</p>
         </Card>
-      ) : user?.email !== OWNER ? (
+      ) : !isOwnerOrOperator(user?.email) ? (
         <Card className="mt-10 p-6">
           <h2 className="text-2xl font-semibold">Owner access</h2>
-          <p className="my-4">Only {OWNER} can connect an account or manage keys.</p>
+          <p className="my-4">Only {OWNER_EMAIL} can connect an account or manage keys.</p>
           {user && <p className="mb-4">Signed in as {user.email}. Switch to the owner account to continue.</p>}
           <div>
             <Button disabled={busy} onClick={() => act(async () => {

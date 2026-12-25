@@ -12,7 +12,7 @@ from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from pydantic import BaseModel, Field
 from starlette.concurrency import run_in_threadpool
 
-from .store import ConnectionProblem, OWNER_EMAIL, RESOURCE, Store
+from .store import ConnectionProblem, RESOURCE, Store, allowed_admin_emails
 
 router = APIRouter()
 bearer = HTTPBearer(auto_error=False)
@@ -98,7 +98,7 @@ def require_owner(
         raise
     except Exception:
         raise HTTPException(401, "Invalid authentication token") from None
-    if email != OWNER_EMAIL or not confirmed:
+    if not email or email.strip().lower() not in allowed_admin_emails() or not confirmed:
         raise HTTPException(403, "Only the owner can manage inference")
 
 

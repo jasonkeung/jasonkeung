@@ -42,7 +42,7 @@ mcp.settings.transport_security = TransportSecuritySettings(enable_dns_rebinding
 
 @mcp.custom_route("/health", methods=["GET"])
 async def health(_request: Request) -> JSONResponse:
-    return JSONResponse({"status": "ok"})
+    return JSONResponse({"status": "ok", "git_sha": os.getenv("GIT_SHA") or os.getenv("SOURCE_COMMIT") or "unknown"})
 
 
 if __name__ == "__main__":

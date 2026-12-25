@@ -1,6 +1,7 @@
 FROM python:3.12-slim-bookworm
+ARG GIT_SHA=unknown
 LABEL org.opencontainers.image.source="https://github.com/jasonkeung/jasonkeung"
-ENV PYTHONDONTWRITEBYTECODE=1 PYTHONUNBUFFERED=1
+ENV PYTHONDONTWRITEBYTECODE=1 PYTHONUNBUFFERED=1 GIT_SHA=${GIT_SHA}
 WORKDIR /app
 
 # Coolify uses curl inside the container to probe /health.

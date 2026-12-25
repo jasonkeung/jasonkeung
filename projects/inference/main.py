@@ -25,4 +25,4 @@ app.include_router(inference_router, prefix="/inference")
 
 @app.get("/health")
 def health():
-    return {"status": "ok"}
+    return {"status": "ok", "git_sha": os.getenv("GIT_SHA") or os.getenv("SOURCE_COMMIT") or "unknown"}

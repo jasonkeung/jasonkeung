@@ -1,5 +1,7 @@
 # syntax=docker/dockerfile:1
 FROM ghcr.io/astral-sh/uv:python3.13-bookworm-slim
+ARG GIT_SHA=unknown
+LABEL org.opencontainers.image.source="https://github.com/jasonkeung/jasonkeung"
 
 RUN apt-get update \
     && apt-get install -y --no-install-recommends git \
@@ -13,7 +15,8 @@ ENV UV_COMPILE_BYTECODE=1 \
     UV_PYTHON_DOWNLOADS=0 \
     MONARCH_SESSION_DIR=/data \
     MCP_HTTP_HOST=0.0.0.0 \
-    MCP_HTTP_PORT=8765
+    MCP_HTTP_PORT=8765 \
+    GIT_SHA=${GIT_SHA}
 
 WORKDIR /app
 

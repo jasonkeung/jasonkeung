@@ -38,6 +38,8 @@ def client(store, monkeypatch):
     def verify_owner(token):
         if token == "owner":
             return OWNER_EMAIL, True
+        if token == "operator":
+            return "jason.keungg+test@gmail.com", True
         if token == "other":
             return "other@example.com", True
         raise ValueError("Invalid")
@@ -701,3 +703,12 @@ def test_usage_tracks_per_model_tps_and_estimated_cost(client, store):
     assert data["usage_totals"]["output_tokens"] == 30_000
     assert data["usage_totals"]["avg_tps"] == 100.0
     assert data["usage_totals"]["estimated_cost_usd"] == pytest.approx(0.7375, rel=1e-4)
+
+
+def test_operator_account_can_access_admin_and_can_be_revoked_by_env(client, monkeypatch):
+    monkeypatch.delenv("INFERENCE_OPERATOR_EMAILS", raising=False)
+    assert client.get("/inference/admin", headers={"Authorization": "Bearer operator"}).status_code == 200
+    assert client.get("/inference/admin", headers={"Authorization": "Bearer other"}).status_code == 403
+    monkeypatch.setenv("INFERENCE_OPERATOR_EMAILS", "")
+    assert client.get("/inference/admin", headers={"Authorization": "Bearer operator"}).status_code == 403
+    assert client.get("/inference/admin", headers={"Authorization": "Bearer owner"}).status_code == 200

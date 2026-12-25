@@ -1,6 +1,7 @@
 FROM python:3.12-slim-bookworm
+ARG GIT_SHA=unknown
 LABEL org.opencontainers.image.source="https://github.com/jasonkeung/jasonkeung"
-ENV PYTHONDONTWRITEBYTECODE=1 PYTHONUNBUFFERED=1 INFERENCE_DATA_DIR=/data/inference
+ENV PYTHONDONTWRITEBYTECODE=1 PYTHONUNBUFFERED=1 INFERENCE_DATA_DIR=/data/inference GIT_SHA=${GIT_SHA}
 WORKDIR /app
 
 RUN apt-get update \
