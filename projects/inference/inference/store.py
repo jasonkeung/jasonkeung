@@ -14,6 +14,13 @@ from pathlib import Path
 import httpx
 
 OWNER_EMAIL = "jason.keungg@gmail.com"
+DEFAULT_OPERATOR_EMAILS = ("jason.keungg+test@gmail.com",)
+
+
+def allowed_admin_emails() -> set[str]:
+    configured = os.environ.get("INFERENCE_OPERATOR_EMAILS")
+    extras = DEFAULT_OPERATOR_EMAILS if configured is None else configured.split(",")
+    return {OWNER_EMAIL.lower(), *(e.strip().lower() for e in extras if e.strip())}
 ISSUER = "https://auth.openai.com"
 RESOURCE = "https://api.openai.com/v1"
 TOKEN_URL = ISSUER + "/api/accounts/oauth/token"

@@ -41,3 +41,11 @@ it('shows all screen and service cards on the home page when signed in as owner'
   expect(screen.getByRole('link', { name: /^Games/ })).toHaveAttribute('href', '/games');
   expect(screen.getByRole('link', { name: /^Design Field Guide/ })).toHaveAttribute('href', '/design');
 });
+
+it('shows all screen and service cards on the home page for the factory test operator account', async () => {
+  authState.user = { email: 'jason.keungg+test@gmail.com' };
+  window.history.replaceState(null, '', '/');
+  render(<Site hostname="jasonkeung.com" />);
+  expect(await screen.findByRole('link', { name: /^Inference/ })).toHaveAttribute('href', '/inference');
+  expect(screen.getByRole('link', { name: /^Admin/ })).toHaveAttribute('href', '/admin');
+});

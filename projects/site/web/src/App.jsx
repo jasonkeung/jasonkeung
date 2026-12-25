@@ -3,6 +3,7 @@ import { ArrowUpRight } from 'lucide-react';
 import { BrowserRouter, Link, Route, Routes } from 'react-router-dom';
 import { SupabaseProvider, useSupabase } from './contexts/SupabaseContext';
 import { SimpleAuthProvider } from './contexts/SimpleAuthContext';
+import { isOwnerOrOperator } from './auth/owner';
 import './index.css';
 
 const Admin = lazy(() => import('./pages/admin/App'));
@@ -12,7 +13,6 @@ const Inference = lazy(() => import('./inference/App'));
 const Media = lazy(() => import('./pages/media/App'));
 const driveHost = 'drive.jasonkeung.com';
 const driveURL = `https://${driveHost}/`;
-const OWNER_EMAIL = 'jason.keungg@gmail.com';
 
 const projects = [
   { path: '/media', name: 'Media', description: 'A private library for photos and videos.' },
@@ -34,7 +34,7 @@ function Home({ mediaOnDrive }) {
     if (!supabase) return undefined;
     let alive = true;
     const sync = (user) => {
-      if (alive) setIsOwner(user?.email === OWNER_EMAIL);
+      if (alive) setIsOwner(isOwnerOrOperator(user?.email));
     };
     supabase.auth.getUser().then(({ data }) => sync(data?.user ?? null)).catch(() => sync(null));
     const { data: { subscription } } = supabase.auth.onAuthStateChange((_event, session) => {

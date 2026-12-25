@@ -605,7 +605,9 @@ def test_internal_mcp_disabled_without_secret(internal_mcp, monkeypatch, secret)
     response = rpc(client, SERVICE_SECRET, "initialize")
     assert response.status_code == 503
     assert response.json() == {"detail": "Internal MCP is not configured"}
-    assert client.get("/health").json() == {"status": "ok"}
+    health = client.get("/health").json()
+    assert health["status"] == "ok"
+    assert isinstance(health["git_sha"], str) and health["git_sha"]
     assert client.get("/openapi.json").status_code == 404
 
 

@@ -26,7 +26,7 @@ Check:
 2. **Test hygiene**: New or edited tests follow `test-hygiene` — no wall-clock `time.sleep`/`setTimeout` synchronization, no tautological/stub-only tests or `mock_calls ==` brittleness, and tests are actually discovered by CI. Grade down to `partial` if a PR introduces flaky timing waits or tautological tests.
 3. **Repo invariants**: Followed `AGENTS.md` and `docs/deployment.md`.
 4. **CI & merge**: Required CI checks passed and the PR merged cleanly into `main` without bypassing branch protections.
-5. **Live deploy check**: When deployed services (web, api, worker, mcp, Coolify services) were touched, post-merge workflows, Coolify logs/status, and live health endpoints (`/healthz`, `/health`, etc.) were checked; if anything failed, it routed back to `ship` immediately.
+5. **Live deploy check**: When deployed services (web, api, worker, inference, mcp, Coolify services) were touched, post-merge workflows, Coolify logs/status, and live `git_sha` + health/WebMCP checks (`/version.json`, `/health`, `scripts/verify-live.mjs`) were checked; if anything failed, production was rolled back first and it routed back to `ship` immediately.
 6. **Pure questions / docs-only**: If no code or deployable service changed, score `verified` as long as the answer/change was accurate.
 
 When scoring below `verified`, state which check, invariant, or deploy verification step was missed.
