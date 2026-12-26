@@ -6,5 +6,5 @@ platform:
   linux:
     dockerImage: warpdotdev/dev-base:latest
 setupCommands:
-  - (cd /workspace/jasonkeung && npm ci --ignore-scripts --no-audit --no-fund) || echo "warn: node dependency pre-install skipped"
-  - (cd /workspace/jasonkeung && if command -v uv >/dev/null 2>&1; then uv venv .venv && uv pip install --python .venv/bin/python -q -r projects/media/requirements-ci.txt; elif command -v python3 >/dev/null 2>&1; then python3 -m venv .venv && .venv/bin/pip install --no-cache-dir -q -r projects/media/requirements-ci.txt; fi) || echo "warn: python venv pre-install skipped"
+  - '(cd /workspace/jasonkeung && npm ci --ignore-scripts --no-audit --no-fund) || echo "warn: node dependency pre-install skipped"'
+  - '(cd /workspace/jasonkeung && if command -v uv >/dev/null 2>&1; then uv venv .venv && uv pip install --python .venv/bin/python -q -r projects/media/requirements-ci.txt; elif command -v python3 >/dev/null 2>&1; then python3 -m venv .venv && .venv/bin/pip install --no-cache-dir -q -r projects/media/requirements-ci.txt; fi) || echo "warn: python venv pre-install skipped"'
