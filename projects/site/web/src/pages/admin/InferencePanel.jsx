@@ -72,8 +72,8 @@ export default function InferencePanel({ token, onAuthError }) {
       }
     } catch (failure) {
       if (signal?.aborted) return;
-      if (failure?.status === 401 || failure?.status === 403) {
-        onAuthError({ status: failure.status, message: failure.detail || '' });
+      if (failure?.status === 403) {
+        onAuthError({ status: 403, message: failure.detail || '' });
         return;
       }
       setState((prev) => ({

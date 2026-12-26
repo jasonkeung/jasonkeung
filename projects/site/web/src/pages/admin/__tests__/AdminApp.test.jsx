@@ -85,6 +85,32 @@ describe('AdminApp', () => {
     expect(await screen.findByText('This Google account does not have access to Admin.')).toBeVisible();
   });
 
+  it('keeps health indicators and Inference tab accessible when Traffic analytics returns 401', async () => {
+    const user = userEvent.setup();
+    authState.session = { access_token: 'tok-ok', user: { id: 'u1', email: 'jason.keungg@gmail.com' } };
+    vi.stubGlobal('fetch', vi.fn().mockImplementation(async (url) => {
+      const path = new URL(url).pathname;
+      if (path === '/health' || path === '/tickrhealth') {
+        return jsonResponse({ status: 'ok' });
+      }
+      if (path === '/inference/admin') {
+        return jsonResponse({
+          keys: [{ id: 'k1', name: 'CLI Key', prefix: 'jk_live_1234', created_at: '2026-12-20T00:00:00Z' }],
+          models: ['gpt-5'],
+        });
+      }
+      return jsonResponse({ detail: 'Invalid authentication token' }, 401);
+    }));
+
+    renderAdmin();
+
+    expect(await screen.findByLabelText('API OK')).toBeVisible();
+    expect(await screen.findByText(/Traffic analytics rejected authentication \(401\)/)).toBeVisible();
+
+    await user.click(screen.getByRole('tab', { name: 'Inference' }));
+    expect(await screen.findByText('CLI Key')).toBeVisible();
+  });
+
   it('shows API and Tickets health, traffic metrics, app drill-down, events filter, users, and remote jobs', async () => {
     const user = userEvent.setup();
     authState.session = { access_token: 'tok-ok', user: { id: 'u1', email: 'jason.keungg@gmail.com' } };
