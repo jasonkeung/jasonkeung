@@ -68,13 +68,13 @@ export function fetchAdminSummary(token, { days = '30', app = '', label = '', si
   const params = new URLSearchParams({ days: String(days) });
   if (app) params.set('app', app);
   if (label) params.set('label', label);
-  return adminRequest(token, `/admin/summary?${params}`, { signal });
+  return adminRequest(token, `/api/media/admin/summary?${params}`, { signal });
 }
 
 export function fetchAdminBreakdown(token, { days = '30', app = '', signal } = {}) {
   const params = new URLSearchParams({ days: String(days) });
   if (app) params.set('app', app);
-  return adminRequest(token, `/admin/breakdown?${params}`, { signal });
+  return adminRequest(token, `/api/media/admin/breakdown?${params}`, { signal });
 }
 
 export function fetchAdminEvents(
@@ -89,19 +89,19 @@ export function fetchAdminEvents(
   if (app) params.set('app', app);
   if (label) params.set('label', label);
   if (excludeSelf) params.set('exclude_self', 'true');
-  return adminRequest(token, `/admin/events?${params}`, { signal });
+  return adminRequest(token, `/api/media/admin/events?${params}`, { signal });
 }
 
 export function fetchAdminUsers(token, { signal } = {}) {
-  return adminRequest(token, '/admin/users', { signal });
+  return adminRequest(token, '/api/media/admin/users', { signal });
 }
 
 export function fetchAdminJobs(token, { signal } = {}) {
-  return adminRequest(token, '/admin/jobs', { signal });
+  return adminRequest(token, '/api/media/admin/jobs', { signal });
 }
 
 export function runAdminJob(token, jobName) {
-  return adminRequest(token, `/admin/jobs/${encodeURIComponent(jobName)}/run`, {
+  return adminRequest(token, `/api/media/admin/jobs/${encodeURIComponent(jobName)}/run`, {
     method: 'POST',
     body: {},
   });

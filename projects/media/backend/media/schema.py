@@ -8,6 +8,7 @@ MIGRATIONS = (
     "0086_media_collections_and_priority.sql",
     "0087_media_visual_people.sql",
     "0088_media_edit_sharing.sql",
+    "0089_analytics_events.sql",
 )
 
 
