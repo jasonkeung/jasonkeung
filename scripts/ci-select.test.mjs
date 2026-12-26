@@ -19,8 +19,9 @@ function check(files, expected, services = [], options = {}) {
   assert.deepEqual(JSON.parse(matrix).map(image => image.service), services);
 }
 
-test('docs-only and empty changes skip every optional job', () => {
+test('docs-only, factory-only, and empty changes skip every optional job', () => {
   check(['docs/deployment.md', 'AGENTS.md', 'README.md', '.agents/skills/tool/SKILL.md',
+    'factory/factory.yaml', 'factory/runners/worker.yaml',
     'projects/site/web/README.md', 'docs/diagram.svg'], []);
   check([], []);
 });

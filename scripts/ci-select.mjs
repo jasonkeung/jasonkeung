@@ -28,7 +28,7 @@ export function selectJobs(changedFiles, { eventName, forceAll = false } = {}) {
       add(allLinux);
     } else if (file.startsWith('.github/') || rootConfig.has(file)) {
       add(allLinux);
-    } else if (file.startsWith('docs/') || file.startsWith('.agents/') || file.endsWith('.md')) {
+    } else if (file.startsWith('docs/') || file.startsWith('.agents/') || file.startsWith('factory/') || file.endsWith('.md')) {
       continue;
     } else if (file.startsWith('packages/design-system/') || file.startsWith('projects/site/web/')) {
       add(['lint', 'web', 'image_web']);
