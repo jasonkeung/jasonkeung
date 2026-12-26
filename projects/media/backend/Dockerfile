@@ -13,6 +13,7 @@ COPY requirements.txt .
 RUN pip install --no-cache-dir -r requirements.txt && useradd --uid 10001 --create-home media
 
 COPY main.py serve.py db.py supabase_auth.py ./
+COPY analytics/ analytics/
 COPY media/ media/
 COPY migrations/0083_media_people_and_speaker_decisions.sql migrations/
 COPY migrations/0084_media_living_notes_and_multimodal_search.sql migrations/
@@ -20,6 +21,7 @@ COPY migrations/0085_media_voiceprints_and_inbox.sql migrations/
 COPY migrations/0086_media_collections_and_priority.sql migrations/
 COPY migrations/0087_media_visual_people.sql migrations/
 COPY migrations/0088_media_edit_sharing.sql migrations/
+COPY migrations/0089_analytics_events.sql migrations/
 COPY connections/ connections/
 COPY wordhunt/ wordhunt/
 COPY wordle/ wordle/
