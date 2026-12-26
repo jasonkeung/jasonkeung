@@ -72,19 +72,15 @@ function SignedIn({ token, email, signOut, theme, onToggleTheme }) {
     setAuthError((prev) => prev || error);
   }, []);
 
-  if (authError) {
-    const forbidden = authError.status === 403;
-    const unauthorized = authError.status === 401;
+  useEffect(() => {
+    setAuthError(null);
+  }, [token]);
+
+  if (authError?.status === 403) {
     return (
       <main className="mx-auto grid min-h-dvh max-w-sm content-center gap-4 px-5">
         <h1 className={`${heading} text-4xl`}>Admin</h1>
-        <p role="alert">
-          {forbidden
-            ? 'This Google account does not have access to Admin.'
-            : unauthorized
-              ? 'Your session expired. Sign in again.'
-              : 'Could not verify Admin access.'}
-        </p>
+        <p role="alert">This Google account does not have access to Admin.</p>
         <div className="flex gap-2">
           <Button variant="ghost" onClick={signOut}>Sign out</Button>
         </div>

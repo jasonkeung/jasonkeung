@@ -301,6 +301,7 @@ export default function TrafficPanel({ token, days, app, label, onFilterChange, 
   const [summary, setSummary] = useState(null);
   const [summaryLoading, setSummaryLoading] = useState(true);
   const [summaryError, setSummaryError] = useState('');
+  const [reloadCount, setReloadCount] = useState(0);
 
   const [appBreakdown, setAppBreakdown] = useState(null);
   const [labelBreakdown, setLabelBreakdown] = useState(null);
@@ -327,12 +328,19 @@ export default function TrafficPanel({ token, days, app, label, onFilterChange, 
   }, [days, app, label, excludeSelf]);
 
   const handlePossibleAuthError = useCallback((error) => {
-    if (error?.status === 401 || error?.status === 403) {
-      onAuthError({ status: error.status, message: error.detail || '' });
+    if (error?.status === 403) {
+      onAuthError({ status: 403, message: error.detail || '' });
       return true;
     }
     return false;
   }, [onAuthError]);
+
+  const formatPanelError = useCallback((error, fallback) => {
+    if (error?.status === 401) {
+      return 'Traffic analytics rejected authentication (401). Analytics may be disabled on the backend.';
+    }
+    return error?.detail || fallback;
+  }, []);
 
   useEffect(() => {
     let active = true;
@@ -342,11 +350,11 @@ export default function TrafficPanel({ token, days, app, label, onFilterChange, 
       .catch((error) => {
         if (!active || error?.name === 'AbortError') return;
         if (!handlePossibleAuthError(error)) {
-          setSummaryError(error?.detail || 'Could not load app breakdown.');
+          setSummaryError(formatPanelError(error, 'Could not load app breakdown.'));
         }
       });
     return () => { active = false; controller.abort(); };
-  }, [token, days, handlePossibleAuthError]);
+  }, [token, days, reloadCount, handlePossibleAuthError, formatPanelError]);
 
   useEffect(() => {
     if (!app) {
@@ -382,11 +390,11 @@ export default function TrafficPanel({ token, days, app, label, onFilterChange, 
         if (!active || error?.name === 'AbortError') return;
         setSummaryLoading(false);
         if (!handlePossibleAuthError(error)) {
-          setSummaryError(error?.detail || 'Could not load traffic summary.');
+          setSummaryError(formatPanelError(error, 'Could not load traffic summary.'));
         }
       });
     return () => { active = false; controller.abort(); };
-  }, [token, days, app, label, handlePossibleAuthError]);
+  }, [token, days, app, label, reloadCount, handlePossibleAuthError, formatPanelError]);
 
   useEffect(() => {
     let active = true;
@@ -410,11 +418,11 @@ export default function TrafficPanel({ token, days, app, label, onFilterChange, 
       .catch((error) => {
         if (!active || error?.name === 'AbortError') return;
         if (!handlePossibleAuthError(error)) {
-          setEventsError(error?.detail || 'Could not load recent events.');
+          setEventsError(formatPanelError(error, 'Could not load recent events.'));
         }
       });
     return () => { active = false; controller.abort(); };
-  }, [token, days, app, label, eventsOffset, excludeSelf, handlePossibleAuthError]);
+  }, [token, days, app, label, eventsOffset, excludeSelf, reloadCount, handlePossibleAuthError, formatPanelError]);
 
   useEffect(() => {
     let active = true;
@@ -425,11 +433,11 @@ export default function TrafficPanel({ token, days, app, label, onFilterChange, 
       .catch((error) => {
         if (!active || error?.name === 'AbortError') return;
         if (!handlePossibleAuthError(error)) {
-          setUsersError(error?.detail || 'Could not load users.');
+          setUsersError(formatPanelError(error, 'Could not load users.'));
         }
       });
     return () => { active = false; controller.abort(); };
-  }, [token, handlePossibleAuthError]);
+  }, [token, reloadCount, handlePossibleAuthError, formatPanelError]);
 
   useEffect(() => {
     let active = true;
@@ -599,7 +607,12 @@ export default function TrafficPanel({ token, days, app, label, onFilterChange, 
       </div>
 
       {summaryError && (
-        <p role="alert" className="text-sm text-[color:var(--danger-text)]">{summaryError}</p>
+        <div className="flex flex-wrap items-center justify-between gap-3 border-t border-border pt-4">
+          <p role="alert" className="text-sm text-[color:var(--danger-text)]">{summaryError}</p>
+          <Button type="button" variant="outline" size="sm" onClick={() => setReloadCount((c) => c + 1)}>
+            Try again
+          </Button>
+        </div>
       )}
 
       {summaryLoading && !summary ? (
@@ -757,7 +770,7 @@ export default function TrafficPanel({ token, days, app, label, onFilterChange, 
           </label>
         </div>
 
-        {eventsError && (
+        {eventsError && eventsError !== summaryError && (
           <p role="alert" className="text-sm text-[color:var(--danger-text)]">{eventsError}</p>
         )}
 
@@ -821,7 +834,7 @@ export default function TrafficPanel({ token, days, app, label, onFilterChange, 
 
       <section aria-labelledby="users-heading" className="space-y-4 border-t border-border pt-6">
         <h2 id="users-heading" className={`${heading} text-2xl`}>Users</h2>
-        {usersError && (
+        {usersError && usersError !== summaryError && (
           <p role="alert" className="text-sm text-[color:var(--danger-text)]">{usersError}</p>
         )}
         {!users ? (
