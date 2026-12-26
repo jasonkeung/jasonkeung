@@ -4,6 +4,7 @@
 !serve.py
 !db.py
 !supabase_auth.py
+!analytics/**
 !media/**
 !migrations/0083_media_people_and_speaker_decisions.sql
 !migrations/0084_media_living_notes_and_multimodal_search.sql
@@ -11,6 +12,7 @@
 !migrations/0086_media_collections_and_priority.sql
 !migrations/0087_media_visual_people.sql
 !migrations/0088_media_edit_sharing.sql
+!migrations/0089_analytics_events.sql
 !connections/**
 !wordhunt/**
 !wordle/**

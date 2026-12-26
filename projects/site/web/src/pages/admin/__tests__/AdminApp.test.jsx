@@ -131,7 +131,7 @@ describe('AdminApp', () => {
           503,
         );
       }
-      if (path === '/admin/breakdown') {
+      if (path === '/api/media/admin/breakdown') {
         const app = parsed.searchParams.get('app');
         if (app === 'tickets') {
           return jsonResponse({
@@ -148,7 +148,7 @@ describe('AdminApp', () => {
           items: [{ key: 'tickets', count: 60 }, { key: 'games', count: 15 }],
         });
       }
-      if (path === '/admin/summary') {
+      if (path === '/api/media/admin/summary') {
         const app = parsed.searchParams.get('app');
         return jsonResponse({
           app,
@@ -166,7 +166,7 @@ describe('AdminApp', () => {
           unique_users: 4,
         });
       }
-      if (path === '/admin/events') {
+      if (path === '/api/media/admin/events') {
         const excludeSelf = parsed.searchParams.get('exclude_self') === 'true';
         const events = excludeSelf
           ? [{ id: 2, created_at: '2026-12-26T18:00:00Z', app: 'tickets', event_type: 'pageview', label: 'home', path: '/tickets/landing', email: null }]
@@ -176,13 +176,13 @@ describe('AdminApp', () => {
           ];
         return jsonResponse({ events, total: events.length });
       }
-      if (path === '/admin/users') {
+      if (path === '/api/media/admin/users') {
         return jsonResponse({
           users: [{ user_id: 'u1', display_name: 'Jason Keung', email: 'jason.keungg@gmail.com', created_at: '2026-12-01T00:00:00Z' }],
           total: 1,
         });
       }
-      if (path === '/admin/jobs') {
+      if (path === '/api/media/admin/jobs') {
         return jsonResponse({
           jobs: [{
             name: 'archive_ticket_events',
@@ -194,15 +194,15 @@ describe('AdminApp', () => {
               run_id: 'run-1',
               status: 'succeeded',
               finished_at: '2026-12-26T20:00:00Z',
-              logs_path: '/admin/jobs/run-1/logs',
+              logs_path: '/api/media/admin/jobs/run-1/logs',
             },
           }],
         });
       }
-      if (path === '/admin/jobs/run-1/logs') {
+      if (path === '/api/media/admin/jobs/run-1/logs') {
         return jsonResponse({ run_id: 'run-1', job_name: 'archive_ticket_events', status: 'succeeded', logs: 'Archived 12 events.' });
       }
-      if (method === 'POST' && path === '/admin/jobs/archive_ticket_events/run') {
+      if (method === 'POST' && path === '/api/media/admin/jobs/archive_ticket_events/run') {
         jobTriggered = true;
         return jsonResponse({ run: { run_id: 'run-2', status: 'queued' } }, 202);
       }
@@ -230,11 +230,11 @@ describe('AdminApp', () => {
     await user.click(screen.getByRole('checkbox', { name: 'Exclude events from me' }));
     await waitFor(() => {
       expect(fetchMock).toHaveBeenCalledWith(
-        expect.stringContaining('/admin/events?'),
+        expect.stringContaining('/api/media/admin/events?'),
         expect.any(Object),
       );
       const calledExcludeSelf = fetchMock.mock.calls.some(([calledUrl]) =>
-        calledUrl.includes('/admin/events') && calledUrl.includes('exclude_self=true'),
+        calledUrl.includes('/api/media/admin/events') && calledUrl.includes('exclude_self=true'),
       );
       expect(calledExcludeSelf).toBe(true);
     });

@@ -1,9 +1,10 @@
 import { lazy, Suspense, useEffect, useState } from 'react';
 import { ArrowUpRight } from 'lucide-react';
-import { BrowserRouter, Link, Route, Routes } from 'react-router-dom';
+import { BrowserRouter, Link, Route, Routes, useLocation } from 'react-router-dom';
 import { SupabaseProvider, useSupabase } from './contexts/SupabaseContext';
 import { SimpleAuthProvider } from './contexts/SimpleAuthContext';
 import { isOwnerOrOperator } from './auth/owner';
+import { trackPageview } from './analytics/trackPageview';
 import './index.css';
 
 const Admin = lazy(() => import('./pages/admin/App'));
@@ -111,12 +112,57 @@ function AdminRoute() {
   );
 }
 
+function routeTrackingTarget(pathname, onDrive) {
+  if (onDrive) return null;
+  if (pathname === '/' || pathname === '') return { app: 'site', label: 'home' };
+  if (pathname === '/admin' || pathname.startsWith('/admin/')) return null;
+  if (pathname === '/media' || pathname.startsWith('/media/')) return null;
+  if (pathname === '/design' || pathname.startsWith('/design/')) return { app: 'site', label: 'design' };
+  if (pathname === '/inference' || pathname.startsWith('/inference/')) return { app: 'inference', label: 'console' };
+  if (pathname === '/games' || pathname === '/games/') return { app: 'games', label: 'home' };
+  if (pathname.startsWith('/games/')) {
+    const slug = pathname.slice('/games/'.length).split('/')[0];
+    return { app: 'games', label: slug || 'home' };
+  }
+  return null;
+}
+
+function PageviewTracker({ onDrive }) {
+  const { pathname } = useLocation();
+  const { supabase } = useSupabase() || {};
+
+  useEffect(() => {
+    const target = routeTrackingTarget(pathname, onDrive);
+    if (!target) return undefined;
+    let active = true;
+    const send = async () => {
+      let token = null;
+      if (supabase) {
+        try {
+          const { data } = await supabase.auth.getSession();
+          token = data?.session?.access_token ?? null;
+        } catch {
+          token = null;
+        }
+      }
+      if (active) {
+        trackPageview({ ...target, path: pathname, token });
+      }
+    };
+    send();
+    return () => { active = false; };
+  }, [pathname, onDrive, supabase]);
+
+  return null;
+}
+
 export default function Site({ hostname = window.location.hostname } = {}) {
   const onDrive = hostname === driveHost;
   const onPublicSite = hostname === 'jasonkeung.com' || hostname === 'www.jasonkeung.com';
   return (
     <BrowserRouter>
       <SupabaseProvider>
+        <PageviewTracker onDrive={onDrive} />
         <Suspense fallback={<p role="status" className="p-6">Loading…</p>}>
           <Routes>
             <Route index element={onDrive ? <MediaRoute onDrive /> : <Home mediaOnDrive={onPublicSite} />} />
