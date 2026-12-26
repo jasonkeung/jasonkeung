@@ -1,0 +1,32 @@
+# yaml-language-server: $schema=https://app.warp.dev/api/v1/factory-files/schemas/v1alpha1/runner.schema.json
+description: Linux worker runner for jasonkeung with pre-installed workspace Node and Python lint/test dependencies.
+platform:
+  os: linux
+  arch: x86_64
+  linux:
+    dockerImage: warpdotdev/dev-base:latest
+setupCommands:
+  - |
+    set -eu
+    REPO="$(pwd)"
+    if [ ! -f "$REPO/package.json" ] && [ -f "$REPO/jasonkeung/package.json" ]; then
+      REPO="$REPO/jasonkeung"
+    elif [ ! -f "$REPO/package.json" ] && [ -f /workspace/jasonkeung/package.json ]; then
+      REPO="/workspace/jasonkeung"
+    fi
+    cd "$REPO"
+    npm ci --ignore-scripts --no-audit --no-fund
+  - |
+    set -u
+    REPO="$(pwd)"
+    if [ ! -f "$REPO/package.json" ] && [ -f "$REPO/jasonkeung/package.json" ]; then
+      REPO="$REPO/jasonkeung"
+    elif [ ! -f "$REPO/package.json" ] && [ -f /workspace/jasonkeung/package.json ]; then
+      REPO="/workspace/jasonkeung"
+    fi
+    cd "$REPO" || exit 0
+    if command -v uv >/dev/null 2>&1; then
+      uv venv .venv && uv pip install --python .venv/bin/python -q -r projects/media/requirements-ci.txt || echo "warn: python venv setup skipped"
+    elif command -v python3 >/dev/null 2>&1; then
+      python3 -m venv .venv && .venv/bin/pip install --no-cache-dir -q -r projects/media/requirements-ci.txt || echo "warn: python venv setup skipped"
+    fi
