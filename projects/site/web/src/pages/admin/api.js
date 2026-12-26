@@ -1,11 +1,15 @@
 import { getUrl } from '@/api';
 
-export function inferenceBaseUrl() {
-  return `${getUrl().replace(/\/$/, '')}/inference/v1`;
+function apiOrigin() {
+  return getUrl().replace(/\/$/, '');
 }
 
-export async function inferenceAdminRequest(token, path = '', { method = 'GET', body, signal } = {}) {
-  const response = await fetch(`${getUrl().replace(/\/$/, '')}/inference/admin${path}`, {
+export function inferenceBaseUrl() {
+  return `${apiOrigin()}/inference/v1`;
+}
+
+async function authorizedJsonRequest(token, url, { method = 'GET', body, signal } = {}) {
+  const response = await fetch(url, {
     method,
     signal,
     cache: 'no-store',
@@ -13,19 +17,98 @@ export async function inferenceAdminRequest(token, path = '', { method = 'GET', 
     redirect: 'error',
     headers: {
       ...(token && { Authorization: `Bearer ${token}` }),
-      ...(body && { 'Content-Type': 'application/json' }),
+      ...(body !== undefined && { 'Content-Type': 'application/json' }),
     },
-    ...(body && { body: JSON.stringify(body) }),
+    ...(body !== undefined && { body: JSON.stringify(body) }),
   });
   if (!response.ok) {
     const payload = await response.json().catch(() => ({}));
     const detail = typeof payload?.detail === 'string' ? payload.detail : '';
-    throw Object.assign(new Error(detail || 'Inference admin request failed'), {
+    throw Object.assign(new Error(detail || `Request failed (${response.status})`), {
       status: response.status,
       detail,
     });
   }
   return response.status === 204 ? null : response.json();
+}
+
+export async function inferenceAdminRequest(token, path = '', options = {}) {
+  return authorizedJsonRequest(token, `${apiOrigin()}/inference/admin${path}`, options);
+}
+
+export async function adminRequest(token, path, options = {}) {
+  return authorizedJsonRequest(token, `${apiOrigin()}${path}`, options);
+}
+
+export async function fetchHealthStatus(path, { signal } = {}) {
+  try {
+    const response = await fetch(`${apiOrigin()}${path}`, {
+      signal,
+      cache: 'no-store',
+      credentials: 'omit',
+      redirect: 'error',
+    });
+    const data = await response.json().catch(() => null);
+    return {
+      state: response.ok && data?.status === 'ok' ? 'ok' : 'unhealthy',
+      data,
+      checkedAt: new Date(),
+    };
+  } catch (error) {
+    if (error?.name === 'AbortError') throw error;
+    return {
+      state: 'error',
+      data: null,
+      checkedAt: new Date(),
+    };
+  }
+}
+
+export function fetchAdminSummary(token, { days = '30', app = '', label = '', signal } = {}) {
+  const params = new URLSearchParams({ days: String(days) });
+  if (app) params.set('app', app);
+  if (label) params.set('label', label);
+  return adminRequest(token, `/admin/summary?${params}`, { signal });
+}
+
+export function fetchAdminBreakdown(token, { days = '30', app = '', signal } = {}) {
+  const params = new URLSearchParams({ days: String(days) });
+  if (app) params.set('app', app);
+  return adminRequest(token, `/admin/breakdown?${params}`, { signal });
+}
+
+export function fetchAdminEvents(
+  token,
+  { days = '30', app = '', label = '', limit = 50, offset = 0, excludeSelf = false, signal } = {},
+) {
+  const params = new URLSearchParams({
+    days: String(days),
+    limit: String(limit),
+    offset: String(offset),
+  });
+  if (app) params.set('app', app);
+  if (label) params.set('label', label);
+  if (excludeSelf) params.set('exclude_self', 'true');
+  return adminRequest(token, `/admin/events?${params}`, { signal });
+}
+
+export function fetchAdminUsers(token, { signal } = {}) {
+  return adminRequest(token, '/admin/users', { signal });
+}
+
+export function fetchAdminJobs(token, { signal } = {}) {
+  return adminRequest(token, '/admin/jobs', { signal });
+}
+
+export function runAdminJob(token, jobName) {
+  return adminRequest(token, `/admin/jobs/${encodeURIComponent(jobName)}/run`, {
+    method: 'POST',
+    body: {},
+  });
+}
+
+export function fetchAdminJobLogs(token, logsPath, { signal } = {}) {
+  return adminRequest(token, logsPath, { signal });
 }
 
 export function normalizeKeyEntry(entry, index = 0) {
