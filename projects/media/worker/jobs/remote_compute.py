@@ -106,7 +106,7 @@ class RemoteComputeClient:
         deadline = monotonic() + timeout_seconds
         state = created
         while True:
-            status = state.get("status")
+            status = state.get("state") or state.get("status")
             if status == "succeeded":
                 result = state.get("result")
                 return result if isinstance(result, dict) else {}

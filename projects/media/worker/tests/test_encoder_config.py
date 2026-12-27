@@ -199,9 +199,9 @@ class RemoteComputeTest(TestCase):
 
     def test_run_job_polls_until_succeeded(self):
         responses = iter([
-            _FakeHTTPResponse({"id": "abc123", "status": "queued"}),
-            _FakeHTTPResponse({"id": "abc123", "status": "running"}),
-            _FakeHTTPResponse({"id": "abc123", "status": "succeeded", "result": {"duration_ms": 4200}}),
+            _FakeHTTPResponse({"id": "abc123", "state": "queued"}),
+            _FakeHTTPResponse({"id": "abc123", "state": "running"}),
+            _FakeHTTPResponse({"id": "abc123", "state": "succeeded", "result": {"duration_ms": 4200}}),
         ])
         calls = []
 
@@ -228,7 +228,7 @@ class RemoteComputeTest(TestCase):
 
     def test_run_job_raises_on_remote_failure(self):
         responses = iter([
-            _FakeHTTPResponse({"id": "abc123", "status": "failed", "error": "nvenc oom"}),
+            _FakeHTTPResponse({"id": "abc123", "state": "failed", "error": "nvenc oom"}),
         ])
         client = RemoteComputeClient(
             "https://compute.cozycommons.dev",
