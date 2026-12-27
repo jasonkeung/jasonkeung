@@ -8,9 +8,12 @@ from .source import (
     MediaError,
     display_dimensions,
     ensure_space,
+    ffmpeg_max_alloc,
+    ffmpeg_threads,
     input_args,
     probe,
     run_media,
+    video_encoder_args,
     video_stream,
 )
 
@@ -48,15 +51,17 @@ def video_derivatives(source: Path, paths: dict[str, Path]) -> None:
     info = probe(source)
     stream = video_stream(info)
     display_dimensions(stream)
+    max_alloc = ffmpeg_max_alloc()
+    threads = ffmpeg_threads()
     base = [
         "ffmpeg",
         "-nostdin",
         "-v",
         "error",
         "-max_alloc",
-        "134217728",
+        max_alloc,
         "-threads",
-        "2",
+        threads,
         "-filter_threads",
         "1",
         *input_args(source),
@@ -96,16 +101,7 @@ def video_derivatives(source: Path, paths: dict[str, Path]) -> None:
                 "0:a:0?",
                 "-vf",
                 square_pixel_scale(1280, 720),
-                "-c:v",
-                "libx264",
-                "-pix_fmt",
-                "yuv420p",
-                "-threads",
-                "2",
-                "-preset",
-                "fast",
-                "-crf",
-                "23",
+                *video_encoder_args(1280, 720),
                 "-c:a",
                 "aac",
                 "-ac",
@@ -135,9 +131,9 @@ def video_derivatives(source: Path, paths: dict[str, Path]) -> None:
                     "-v",
                     "error",
                     "-max_alloc",
-                    "134217728",
+                    max_alloc,
                     "-threads",
-                    "2",
+                    threads,
                     *input_args(source),
                     "-vn",
                     "-map",

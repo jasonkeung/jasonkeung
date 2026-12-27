@@ -21,12 +21,39 @@ from backend.media.storage import BlobStore, StorageError
 
 from .backfill_audio import run_startup_backfill
 from .jobs.handlers import HANDLERS, process
-from .jobs.source import MediaError
+from .jobs.remote_compute import configured_remote_compute
+from .jobs.source import MediaError, ffmpeg_max_alloc, ffmpeg_threads, resolve_video_encoder
 from .jobs.visual_people import process_pending_portraits
 from .queue import Job, MediaQueue
 
 LOGGER = logging.getLogger("media-worker")
 POLL_SECONDS = 5
+
+
+def _parse_job_type_list(raw: str, env_name: str) -> list[str]:
+    names = [item.strip() for item in raw.split(",") if item.strip()]
+    unknown = [name for name in names if name not in HANDLERS]
+    if unknown:
+        raise ValueError(f"Unknown job type(s) in {env_name}: {', '.join(unknown)}")
+    return names
+
+
+def configured_job_types() -> list[str]:
+    include_raw = os.getenv("MEDIA_WORKER_JOB_TYPES", "").strip()
+    exclude_raw = os.getenv("MEDIA_WORKER_EXCLUDE_JOB_TYPES", "").strip()
+    selected = (
+        _parse_job_type_list(include_raw, "MEDIA_WORKER_JOB_TYPES")
+        if include_raw
+        else list(HANDLERS)
+    )
+    if exclude_raw:
+        excluded = set(_parse_job_type_list(exclude_raw, "MEDIA_WORKER_EXCLUDE_JOB_TYPES"))
+        selected = [name for name in selected if name not in excluded]
+    # Preserve canonical handler ordering and deduplicate.
+    ordered = [name for name in HANDLERS if name in set(selected)]
+    if not ordered:
+        raise ValueError("Worker must subscribe to at least one job type")
+    return ordered
 
 
 def log(event: str, *, level: int = logging.INFO, **fields) -> None:
@@ -67,9 +94,10 @@ def poll(
     scratch_root: Path,
     shutdown: Event,
     concurrency: int,
+    job_types: list[str] | None = None,
 ) -> None:
     worker_id = uuid4().hex
-    job_types = list(HANDLERS)
+    active_job_types = list(HANDLERS) if job_types is None else list(job_types)
     tasks = set()
     next_recovery = 0.0
     next_portrait_check = 0.0
@@ -88,10 +116,10 @@ def poll(
             try:
                 if monotonic() >= next_recovery:
                     next_recovery = monotonic() + 60
-                    queue.recover_expired(job_types)
+                    queue.recover_expired(active_job_types)
                 if shutdown.is_set():
                     break
-                job = queue.claim(worker_id, job_types)
+                job = queue.claim(worker_id, active_job_types)
             except (psycopg.Error, KeyError, TypeError, ValueError) as exc:
                 log("queue_poll_failed", level=logging.ERROR, error=type(exc).__name__)
                 shutdown.wait(POLL_SECONDS)
@@ -143,8 +171,13 @@ def main() -> int:
         signal.signal(sig, lambda *_: shutdown.set())
     try:
         concurrency = int(os.getenv("MEDIA_WORKER_CONCURRENCY", "1"))
-        if not 1 <= concurrency <= 4:
-            raise ValueError("MEDIA_WORKER_CONCURRENCY must be between 1 and 4")
+        if not 1 <= concurrency <= 8:
+            raise ValueError("MEDIA_WORKER_CONCURRENCY must be between 1 and 8")
+        job_types = configured_job_types()
+        threads = ffmpeg_threads()
+        ffmpeg_max_alloc()
+        video_encoder = resolve_video_encoder()
+        remote_compute = configured_remote_compute()
         database_url = os.environ["DATABASE_URL"].strip()
         if not database_url:
             raise ValueError("Missing DATABASE_URL")
@@ -167,7 +200,14 @@ def main() -> int:
         scratch() as scratch_root,
     ):
         ensure_media_schema(pool)
-        log("worker_started", concurrency=concurrency)
+        log(
+            "worker_started",
+            concurrency=concurrency,
+            video_encoder=video_encoder,
+            ffmpeg_threads=threads,
+            remote_compute=remote_compute is not None,
+            job_types=job_types,
+        )
         if (
             os.getenv("MEDIA_OWNER_ID")
             and (
@@ -185,7 +225,7 @@ def main() -> int:
                 daemon=True,
                 name="startup-backfill",
             ).start()
-        poll(MediaQueue(pool), store, scratch_root, shutdown, concurrency)
+        poll(MediaQueue(pool), store, scratch_root, shutdown, concurrency, job_types)
     log("worker_stopped")
     return 0
 

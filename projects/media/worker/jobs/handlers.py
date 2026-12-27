@@ -11,6 +11,7 @@ from .edit_render import render_edit
 from .keyframes import describe_keyframes
 from .metadata import extract_metadata
 from .proxy import JPEG, MP4, M4A, photo_preview, video_derivatives
+from .remote_compute import configured_remote_compute
 from .source import download
 from .transcribe import index_transcript, transcribe
 from .understand import refresh_day_note, synthesize_clip
@@ -45,16 +46,38 @@ def generate_proxy(
         if store.head(key) is None
     }
     if paths:
-        source = download(store, asset, scratch)
-        if asset["media_type"] == "video":
-            video_derivatives(source, paths)
+        remote = configured_remote_compute() if asset["media_type"] == "video" else None
+        if remote is not None:
+            ttl = 3600
+            outputs = {}
+            for kind in paths:
+                signed_put = store.presign_put_output(
+                    keys[kind], expires_in=ttl, content_type=types[kind]
+                )
+                outputs[kind] = {
+                    "url": signed_put.url,
+                    "headers": signed_put.headers,
+                }
+            remote.run_job(
+                "media.generate_proxy@1",
+                {
+                    "source_url": store.presign_get(asset["storage_key"], expires_in=ttl),
+                    "outputs": outputs,
+                },
+                idempotency_key=f"generate-proxy-{job.asset_id}-{job.id}-a{job.attempts}",
+                timeout_seconds=1800,
+            )
         else:
-            photo_preview(source, asset["filename"], paths["thumbnail"])
-        for kind, path in paths.items():
-            if not path.exists():
-                continue
-            with path.open("rb") as body:
-                store.put_if_absent(keys[kind], body, content_type=types[kind])
+            source = download(store, asset, scratch)
+            if asset["media_type"] == "video":
+                video_derivatives(source, paths)
+            else:
+                photo_preview(source, asset["filename"], paths["thumbnail"])
+            for kind, path in paths.items():
+                if not path.exists():
+                    continue
+                with path.open("rb") as body:
+                    store.put_if_absent(keys[kind], body, content_type=types[kind])
     ready = {kind: key for kind, key in keys.items() if store.head(key) is not None}
     queue.upsert_derivatives(job, ready)
     if asset["media_type"] == "image" and "thumbnail" in ready:
