@@ -1,4 +1,6 @@
+from functools import lru_cache
 import json
+import os
 import subprocess
 from pathlib import Path
 from shutil import disk_usage
@@ -10,6 +12,115 @@ RANGE_BYTES = 8 * 1024 * 1024
 MAX_SOURCE_BYTES = 5 * 1024**3
 MAX_PROXY_BYTES = 512 * 1024**2
 SCRATCH_RESERVE_BYTES = 1024**3
+DEFAULT_FFMPEG_THREADS = 2
+DEFAULT_FFMPEG_MAX_ALLOC = 134_217_728
+VALID_VIDEO_ENCODERS = ("auto", "libx264", "h264_nvenc")
+
+
+def ffmpeg_threads() -> str:
+    raw = os.getenv("MEDIA_FFMPEG_THREADS", "").strip()
+    if not raw:
+        return str(DEFAULT_FFMPEG_THREADS)
+    value = int(raw)
+    if not 0 <= value <= 64:
+        raise ValueError("MEDIA_FFMPEG_THREADS must be between 0 and 64")
+    return str(value)
+
+
+def ffmpeg_max_alloc() -> str:
+    raw = os.getenv("MEDIA_FFMPEG_MAX_ALLOC", "").strip()
+    if not raw:
+        return str(DEFAULT_FFMPEG_MAX_ALLOC)
+    value = int(raw)
+    if value < DEFAULT_FFMPEG_MAX_ALLOC:
+        raise ValueError(
+            f"MEDIA_FFMPEG_MAX_ALLOC must be at least {DEFAULT_FFMPEG_MAX_ALLOC}"
+        )
+    return str(value)
+
+
+@lru_cache(maxsize=1)
+def _probe_nvenc() -> bool:
+    try:
+        result = subprocess.run(
+            [
+                "ffmpeg",
+                "-nostdin",
+                "-v",
+                "error",
+                "-f",
+                "lavfi",
+                "-i",
+                "color=c=black:s=256x256:d=0.1",
+                "-frames:v",
+                "1",
+                "-c:v",
+                "h264_nvenc",
+                "-f",
+                "null",
+                "-",
+            ],
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            timeout=15,
+            check=False,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return False
+    return result.returncode == 0
+
+
+def resolve_video_encoder() -> str:
+    configured = os.getenv("MEDIA_VIDEO_ENCODER", "auto").strip().lower() or "auto"
+    if configured not in VALID_VIDEO_ENCODERS:
+        raise ValueError(
+            f"MEDIA_VIDEO_ENCODER must be one of {', '.join(VALID_VIDEO_ENCODERS)}"
+        )
+    if configured == "auto":
+        return "h264_nvenc" if _probe_nvenc() else "libx264"
+    return configured
+
+
+def video_encoder_args(
+    width: int, height: int, *, encoder: str | None = None
+) -> list[str]:
+    selected = encoder if encoder is not None else resolve_video_encoder()
+    high_res = width * height > 1920 * 1080
+    if selected == "h264_nvenc":
+        return [
+            "-c:v",
+            "h264_nvenc",
+            "-pix_fmt",
+            "yuv420p",
+            "-preset",
+            "p4",
+            "-rc",
+            "vbr",
+            "-cq",
+            "20" if high_res else "23",
+            "-b:v",
+            "0",
+        ]
+    if selected == "libx264":
+        # The default x264 lookahead alone can exhaust the 1 GiB worker at 4K.
+        extra = (
+            ["-tune", "zerolatency", "-refs", "2", "-crf", "20"]
+            if high_res
+            else ["-crf", "23"]
+        )
+        return [
+            "-c:v",
+            "libx264",
+            "-pix_fmt",
+            "yuv420p",
+            "-threads",
+            ffmpeg_threads(),
+            "-preset",
+            "fast",
+            *extra,
+        ]
+    raise ValueError(f"Unsupported video encoder: {selected}")
 
 
 class MediaError(Exception):

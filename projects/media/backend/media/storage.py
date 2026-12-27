@@ -104,6 +104,12 @@ class BlobStore(ABC):
     ) -> SignedPut:
         """Sign a conditional write and return the headers the uploader must send."""
 
+    def presign_put_output(
+        self, key: str, *, expires_in: int, content_type: str
+    ) -> SignedPut:
+        """Sign an output upload whose final size and hash are computed by a remote worker."""
+        raise NotImplementedError("BlobStore does not support unbounded presigned PUT")
+
     @abstractmethod
     def list_prefix(self, prefix: str) -> Iterator[Blob]:
         """Iterate the objects whose exact keys start with the prefix."""
@@ -227,6 +233,17 @@ class R2BlobStore(BlobStore):
                 "x-amz-meta-sha256": sha256,
             },
         )
+
+    def presign_put_output(
+        self, key: str, *, expires_in: int, content_type: str
+    ) -> SignedPut:
+        url = self._presign(
+            "put_object",
+            key,
+            expires_in,
+            ContentType=content_type,
+        )
+        return SignedPut(url, {"Content-Type": content_type})
 
     def list_prefix(self, prefix: str) -> Iterator[Blob]:
         try:

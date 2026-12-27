@@ -51,3 +51,21 @@ Move the worker to capacity sized for the workload before raising limits.
 The container stops claiming on termination and drains active jobs.
 Incomplete claims left after a forced stop are retried after six hours,
 subject to the job's attempt limit.
+
+### GPU / Home PC rendering
+
+The worker image ships with Debian `ffmpeg` compiled with `h264_nvenc` and sets
+`NVIDIA_DRIVER_CAPABILITIES=video,compute,utility`. Optional runtime env vars:
+
+- `MEDIA_VIDEO_ENCODER`: `auto` (default — probes `h264_nvenc` once at startup and
+  falls back to `libx264`), `h264_nvenc`, or `libx264`.
+- `MEDIA_FFMPEG_THREADS`: integer `0`–`64` (default `2`; `0` lets FFmpeg auto-detect).
+- `MEDIA_FFMPEG_MAX_ALLOC`: bytes per FFmpeg allocation (default `134217728` = 128 MiB).
+- `MEDIA_WORKER_CONCURRENCY`: `1`–`8` (default `1`).
+- `MEDIA_WORKER_JOB_TYPES` / `MEDIA_WORKER_EXCLUDE_JOB_TYPES`: optional comma-separated
+  job filters (e.g. `render_edit,generate_proxy` for a dedicated GPU render host).
+- `MEDIA_COMPUTE_URL` / `MEDIA_COMPUTE_TOKEN`: optional Cozy Commons Compute API
+  endpoint and `media` project producer bearer token. When both are set, `render_edit`
+  (`media.render_edit@1`) and video `generate_proxy` (`media.generate_proxy@1`) offload
+  FFmpeg work to the remote GPU worker using short-lived presigned R2 GET/PUT URLs while
+  keeping Postgres and R2 credentials on the VPS.

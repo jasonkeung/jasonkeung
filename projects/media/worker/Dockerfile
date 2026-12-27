@@ -38,6 +38,7 @@ ENV MEDIA_GEOCODER_DB_PATH=/app/data/geonames_cities15000.sqlite
 
 ENV PYTHONUNBUFFERED=1 PYTHONDONTWRITEBYTECODE=1 \
     MEDIA_VOICEPRINT_MODEL_PATH=/app/models/campplus_zh_en.onnx \
-    MEDIA_WORKER_SCRATCH=/tmp/media-worker OMP_NUM_THREADS=2 OPENBLAS_NUM_THREADS=1
+    MEDIA_WORKER_SCRATCH=/tmp/media-worker OMP_NUM_THREADS=2 OPENBLAS_NUM_THREADS=1 \
+    NVIDIA_DRIVER_CAPABILITIES=video,compute,utility
 USER 10001
 CMD ["python", "-m", "worker.runner"]
