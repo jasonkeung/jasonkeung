@@ -26,12 +26,7 @@ RUN pip install --no-cache-dir -r requirements.txt
 COPY worker/runner.py worker/queue.py worker/backfill_audio.py ./worker/
 COPY worker/jobs/*.py ./worker/jobs/
 COPY backend/media/__init__.py backend/media/config.py backend/media/geo.py backend/media/storage.py backend/media/indexing.py backend/media/languages.py backend/media/captions.py backend/media/providers.py backend/media/schema.py backend/media/voiceprints.py backend/media/voiceprint_catalog.py backend/media/faceprints.py ./backend/media/
-COPY backend/migrations/0083_media_people_and_speaker_decisions.sql ./backend/migrations/
-COPY backend/migrations/0084_media_living_notes_and_multimodal_search.sql ./backend/migrations/
-COPY backend/migrations/0085_media_voiceprints_and_inbox.sql ./backend/migrations/
-COPY backend/migrations/0086_media_collections_and_priority.sql ./backend/migrations/
-COPY backend/migrations/0087_media_visual_people.sql ./backend/migrations/
-COPY backend/migrations/0088_media_edit_sharing.sql ./backend/migrations/
+COPY backend/migrations/*.sql ./backend/migrations/
 COPY worker/data/ ./worker/data/
 RUN mkdir -p /app/data && python -m worker.jobs.geocode --build /app/data/geonames_cities15000.sqlite
 ENV MEDIA_GEOCODER_DB_PATH=/app/data/geonames_cities15000.sqlite
