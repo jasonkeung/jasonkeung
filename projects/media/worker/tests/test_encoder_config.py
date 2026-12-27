@@ -1,4 +1,3 @@
-import io
 import json
 import os
 import subprocess
@@ -10,7 +9,7 @@ from uuid import UUID
 
 from backend.media.storage import Blob, BlobStore, SignedPut
 from worker.jobs.edit_render import _segment_command, render_edit
-from worker.jobs.handlers import HANDLERS, generate_proxy
+from worker.jobs.handlers import HANDLERS
 from worker.jobs.remote_compute import (
     RemoteComputeClient,
     configured_remote_compute,
