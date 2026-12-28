@@ -70,7 +70,9 @@ class StorageError(Exception):
 
 class BlobStore(ABC):
     @abstractmethod
-    def put_if_absent(self, key: str, body: BinaryIO, *, content_type: str) -> bool:
+    def put_if_absent(
+        self, key: str, body: BinaryIO, *, content_type: str, sha256: str | None = None
+    ) -> bool:
         """Write from the stream's current position; return false if the key already exists."""
 
     @abstractmethod
@@ -120,7 +122,9 @@ class R2BlobStore(BlobStore):
         self._client = client
         self._bucket = bucket
 
-    def put_if_absent(self, key: str, body: BinaryIO, *, content_type: str) -> bool:
+    def put_if_absent(
+        self, key: str, body: BinaryIO, *, content_type: str, sha256: str | None = None
+    ) -> bool:
         offset = body.tell()
         digest = hashlib.md5(usedforsecurity=False)
         try:
@@ -128,15 +132,18 @@ class R2BlobStore(BlobStore):
                 digest.update(chunk)
         finally:
             body.seek(offset)
+        params = {
+            "Bucket": self._bucket,
+            "Key": key,
+            "Body": body,
+            "ContentType": content_type,
+            "ContentMD5": b64encode(digest.digest()).decode("ascii"),
+            "IfNoneMatch": "*",
+        }
+        if sha256 is not None:
+            params["Metadata"] = {"sha256": sha256}
         try:
-            self._client.put_object(
-                Bucket=self._bucket,
-                Key=key,
-                Body=body,
-                ContentType=content_type,
-                ContentMD5=b64encode(digest.digest()).decode("ascii"),
-                IfNoneMatch="*",
-            )
+            self._client.put_object(**params)
         except ClientError as exc:
             if exc.response["ResponseMetadata"]["HTTPStatusCode"] == 412:
                 return False

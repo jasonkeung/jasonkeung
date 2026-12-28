@@ -526,11 +526,20 @@ class FakePostgres:
 
     def _search_moments(self, params: dict) -> list[dict]:
         assets = {row["id"]: row for row in self.tables["media_assets"]}
+        collection_asset_ids = None
+        if collection_id := params.get("collection_id"):
+            collection_asset_ids = {
+                row["asset_id"]
+                for row in self.tables["media_collection_items"]
+                if row["owner_id"] == params["owner_id"]
+                and row["collection_id"] == collection_id
+            }
         rows = [
             row
             for row in self.tables["media_moments"]
             if row["owner_id"] == params["owner_id"]
             and (params["asset_id"] is None or row["asset_id"] == params["asset_id"])
+            and (collection_asset_ids is None or row["asset_id"] in collection_asset_ids)
             and (params["source_kind"] is None or row["source_kind"] == params["source_kind"])
         ]
         people = {
@@ -780,12 +789,25 @@ class FakePostgres:
             return list({tuple(row.items()): row for row in projected}.values())
         return projected
 
-    @staticmethod
-    def _filter(rows: list[dict], where_raw: str, args: list) -> list[dict]:
+    def _filter(self, rows: list[dict], where_raw: str, args: list) -> list[dict]:
         result = list(rows)
         arg_idx = 0
-        for cond in [c.strip() for c in where_raw.split(" AND ")]:
-            if m := re.match(r"^(\w+)\s*=\s*ANY\(%s(?:::[\w\[\]]+)?\)$", cond):
+        collection_subquery = (
+            "id IN (SELECT asset_id FROM media_collection_items WHERE owner_id = %s AND collection_id = %s)"
+        )
+        sentinel = "__COLLECTION_SUBQUERY__"
+        normalized_where = where_raw.replace(collection_subquery, sentinel)
+        for cond in [c.strip() for c in normalized_where.split(" AND ")]:
+            if cond == sentinel:
+                owner_id, collection_id = args[arg_idx], args[arg_idx + 1]
+                arg_idx += 2
+                expected = {
+                    row["asset_id"]
+                    for row in self.tables["media_collection_items"]
+                    if row["owner_id"] == owner_id and row["collection_id"] == collection_id
+                }
+                result = [r for r in result if r.get("id") in expected]
+            elif m := re.match(r"^(\w+)\s*=\s*ANY\(%s(?:::[\w\[\]]+)?\)$", cond):
                 col = m.group(1)
                 expected = set(args[arg_idx])
                 arg_idx += 1

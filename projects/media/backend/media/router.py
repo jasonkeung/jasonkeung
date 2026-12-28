@@ -4,9 +4,11 @@ import secrets
 from base64 import b64decode
 from collections import defaultdict
 from datetime import date
-from hashlib import sha256
+from hashlib import md5, sha256
 from io import BytesIO
 from math import ceil, floor
+from pathlib import PurePosixPath
+from tempfile import SpooledTemporaryFile
 from typing import Annotated, Literal
 from uuid import UUID, uuid4
 
@@ -24,6 +26,7 @@ from pydantic import (
     ConfigDict,
     Field,
     StringConstraints,
+    TypeAdapter,
     ValidationError,
     field_validator,
     model_validator,
@@ -103,6 +106,9 @@ LOGGER = logging.getLogger(__name__)
 GET_TTL = 300
 PUT_TTL = 3600
 MAX_UPLOAD_BYTES = 5 * 1024**3 - 5 * 1024**2
+WEB_UPLOAD_MAX_BYTES = 512 * 1024 * 1024
+WEB_UPLOAD_OVERHEAD = 65536
+_AWARE_DATETIME = TypeAdapter(AwareDatetime)
 NAME = Annotated[
     str, StringConstraints(strip_whitespace=True, min_length=1, max_length=100)
 ]
@@ -522,6 +528,204 @@ def complete_ingest(
         ) from None
 
 
+def _safe_upload_filename(raw_name: str | None) -> str:
+    if not raw_name:
+        raise HTTPException(422, "Provide a supported media filename")
+    name = PurePosixPath(raw_name.replace("\\", "/")).name.strip()
+    if (
+        not name
+        or len(name) > 255
+        or not name.isprintable()
+        or "/" in name
+        or "\\" in name
+        or not media_format(name)
+    ):
+        raise HTTPException(
+            422, "Expected a supported media filename without directory components"
+        )
+    return name
+
+
+def _parse_optional_uuid(value: object, field_name: str) -> UUID | None:
+    if value is None:
+        return None
+    if not isinstance(value, str):
+        raise HTTPException(422, f"{field_name} must be a UUID")
+    text = value.strip()
+    if not text:
+        return None
+    try:
+        return UUID(text)
+    except ValueError:
+        raise HTTPException(422, f"{field_name} must be a valid UUID") from None
+
+
+def _parse_optional_captured_at(value: object):
+    if value is None:
+        return None
+    if not isinstance(value, str):
+        raise HTTPException(422, "captured_at must be an ISO 8601 timestamp with timezone")
+    text = value.strip()
+    if not text:
+        return None
+    try:
+        return _AWARE_DATETIME.validate_python(text)
+    except ValidationError:
+        raise HTTPException(
+            422, "captured_at must be an ISO 8601 timestamp with timezone"
+        ) from None
+
+
+def _finish_web_upload(
+    request: Request,
+    principal: Principal,
+    db,
+    *,
+    tmp: SpooledTemporaryFile,
+    filename: str,
+    sha256_hex: str,
+    md5_hex: str,
+    size_bytes: int,
+    collection_id: UUID | None,
+    note: str | None,
+    captured_at,
+) -> dict:
+    owner_id = str(principal.owner_id)
+    if collection_id is not None:
+        _collection(db, owner_id, str(collection_id))
+
+    existing = _by_hash(db, principal, sha256_hex)
+    media_type, content_type = media_format(filename)
+    already_exists = False
+    if existing:
+        if (
+            existing["status"] != "verified"
+            or existing["size_bytes"] != size_bytes
+            or existing["etag"] != md5_hex
+        ):
+            raise HTTPException(409, "Digest conflicts with an existing catalog entry")
+        asset = existing
+        already_exists = True
+    else:
+        key = original_key(sha256_hex, filename)
+        store = _store(request)
+        tmp.seek(0)
+        created = store.put_if_absent(
+            key, tmp, content_type=content_type, sha256=sha256_hex
+        )
+        if not created:
+            blob = store.head(key)
+            if (
+                blob is None
+                or blob.size_bytes != size_bytes
+                or blob.etag.lower() != md5_hex
+                or (blob.sha256 is not None and blob.sha256 != sha256_hex)
+            ):
+                raise HTTPException(409, "Stored object did not pass verification")
+        try:
+            asset = AssetRegistration(
+                storage_key=key,
+                filename=filename,
+                media_type=media_type,
+                content_type=content_type,
+                size_bytes=size_bytes,
+                etag=md5_hex,
+                status="verified",
+                captured_at=captured_at,
+                sha256=sha256_hex,
+                device_id=None,
+            ).register(db, principal.owner_id)
+        except pg_errors.UniqueViolation:
+            raise HTTPException(
+                409, "Digest conflicts with an existing catalog entry"
+            ) from None
+
+    asset_uuid = UUID(str(asset["id"]))
+    if collection_id is not None:
+        add_collection_item(collection_id, asset_uuid, principal, db)
+    if note:
+        patch_asset_note(asset_uuid, NoteEdit(user_note=note), principal, db)
+
+    enriched = _with_derivatives(request, [dict(asset)], principal, db)[0]
+    return {
+        "asset": enriched,
+        "already_exists": already_exists,
+        "collection_id": str(collection_id) if collection_id is not None else None,
+    }
+
+
+@router.post("/upload", status_code=201)
+async def upload_media(request: Request, principal: Owner, db: CatalogDB):
+    content_type = request.headers.get("content-type", "").split(";", 1)[0].strip().lower()
+    if content_type != "multipart/form-data":
+        raise HTTPException(415, "Send multipart/form-data")
+
+    async def limited_stream():
+        total = 0
+        async for chunk in request.stream():
+            total += len(chunk)
+            if total > WEB_UPLOAD_MAX_BYTES + WEB_UPLOAD_OVERHEAD:
+                raise MultiPartException("Upload file exceeds maximum allowed size")
+            yield chunk
+
+    try:
+        parser = MultiPartParser(
+            request.headers, limited_stream(), max_files=1, max_fields=4
+        )
+        form = await parser.parse()
+    except MultiPartException as exc:
+        status = 413 if exc.message == "Upload file exceeds maximum allowed size" else 422
+        raise HTTPException(status, exc.message) from None
+
+    tmp = SpooledTemporaryFile(max_size=4 * 1024 * 1024)
+    try:
+        file = form.get("file")
+        if not isinstance(file, UploadFile):
+            raise HTTPException(422, "Provide a media file")
+        filename = _safe_upload_filename(file.filename)
+        collection_id = _parse_optional_uuid(form.get("collection_id"), "collection_id")
+        captured_at = _parse_optional_captured_at(form.get("captured_at"))
+        raw_note = form.get("note")
+        if raw_note is not None and not isinstance(raw_note, str):
+            raise HTTPException(422, "note must be a string")
+        note = raw_note.strip() if isinstance(raw_note, str) else ""
+        if len(note) > 2000:
+            raise HTTPException(422, "note must be at most 2000 characters")
+
+        sha_hasher = sha256()
+        md5_hasher = md5(usedforsecurity=False)
+        size_bytes = 0
+        while chunk := await file.read(1024 * 1024):
+            size_bytes += len(chunk)
+            if size_bytes > WEB_UPLOAD_MAX_BYTES:
+                raise HTTPException(413, "Upload file exceeds maximum allowed size")
+            sha_hasher.update(chunk)
+            md5_hasher.update(chunk)
+            tmp.write(chunk)
+        if size_bytes == 0:
+            raise HTTPException(422, "Uploaded file is empty")
+    finally:
+        await form.close()
+
+    try:
+        return await run_in_threadpool(
+            _finish_web_upload,
+            request,
+            principal,
+            db,
+            tmp=tmp,
+            filename=filename,
+            sha256_hex=sha_hasher.hexdigest(),
+            md5_hex=md5_hasher.hexdigest(),
+            size_bytes=size_bytes,
+            collection_id=collection_id,
+            note=note or None,
+            captured_at=captured_at,
+        )
+    finally:
+        tmp.close()
+
+
 def _with_derivatives(
     request: Request, rows: list[dict], principal: Principal, db, *, kinds=DISPLAY_DERIVATIVES
 ) -> list[dict]:
@@ -874,6 +1078,7 @@ def list_assets(
     db: CatalogDB,
     media_type: MediaType | None = None,
     device_id: UUID | None = None,
+    collection_id: UUID | None = None,
     status: AssetStatus | None = None,
     offset: Annotated[int, Query(ge=0)] = 0,
     limit: Annotated[int, Query(ge=1, le=100)] = 50,
@@ -886,6 +1091,11 @@ def list_assets(
     if device_id is not None:
         clauses.append("device_id = %s")
         params.append(str(device_id))
+    if collection_id is not None:
+        clauses.append(
+            "id IN (SELECT asset_id FROM media_collection_items WHERE owner_id = %s AND collection_id = %s)"
+        )
+        params.extend([str(principal.owner_id), str(collection_id)])
     if status is not None:
         clauses.append("status = %s")
         params.append(status)
@@ -1202,12 +1412,30 @@ HEARD_IN_MOMENT = """
 """
 
 
-def _search_moments(db, owner_id, query, vector, source_kind, asset_id, limit, person_id, presence):
+def _search_moments(
+    db,
+    owner_id,
+    query,
+    vector,
+    source_kind,
+    asset_id,
+    limit,
+    person_id,
+    presence,
+    collection_id=None,
+):
     filters = "m.owner_id = %(owner_id)s"
     if source_kind is not None:
         filters += " AND m.source_kind = %(source_kind)s"
     if asset_id is not None:
         filters += " AND m.asset_id = %(asset_id)s"
+    if collection_id is not None:
+        filters += """ AND EXISTS (
+            SELECT 1 FROM public.media_collection_items ci
+            WHERE ci.owner_id = m.owner_id
+              AND ci.collection_id = %(collection_id)s
+              AND ci.asset_id = m.asset_id
+        )"""
 
     if person_id is not None:
         visible = f"""EXISTS (
@@ -1287,6 +1515,7 @@ def _search_moments(db, owner_id, query, vector, source_kind, asset_id, limit, p
                 "embedding": _vector_literal(vector),
                 "source_kind": source_kind,
                 "asset_id": str(asset_id) if asset_id else None,
+                "collection_id": str(collection_id) if collection_id else None,
                 "limit": limit,
                 "person_id": str(person_id) if person_id else None,
                 "presence": presence,
@@ -1320,6 +1549,7 @@ def search_media(
     q: Annotated[str, Query(min_length=1, max_length=500)],
     source_kind: Literal["transcript", "visual", "annotation"] | None = None,
     asset_id: UUID | None = None,
+    collection_id: UUID | None = None,
     limit: Annotated[int, Query(ge=1, le=50)] = 20,
     rerank: bool = True,
     person_id: UUID | None = None,
@@ -1345,7 +1575,16 @@ def search_media(
             LOGGER.warning("Media reranker configuration invalid (%s)", type(exc).__name__)
     stage1_limit = max(limit * 2, 60)
     results = _search_moments(
-        db, principal.owner_id, query, vector, source_kind, asset_id, stage1_limit, person_id, presence,
+        db,
+        principal.owner_id,
+        query,
+        vector,
+        source_kind,
+        asset_id,
+        stage1_limit,
+        person_id,
+        presence,
+        collection_id,
     )
     if reranker and results:
         try:
