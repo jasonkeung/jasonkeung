@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
+import { setImmediate } from 'node:timers/promises';
 
 import {
   buildWebMcpInitScript,
@@ -37,18 +38,23 @@ test('parseArgs collects sha urls, route urls, and flags', () => {
   assert.equal(opts.requireWebMcp, true);
 });
 
-test('waitForSha polls until expected git_sha is live', async () => {
+test('waitForSha polls until expected git_sha is live', async ({ mock }) => {
+  mock.timers.enable({ apis: ['Date', 'setTimeout'] });
   let calls = 0;
   const fetchImpl = async () => {
     calls += 1;
     const sha = calls < 2 ? 'oldsha1' : '7bf6de20abcdef';
     return { ok: true, status: 200, json: async () => ({ status: 'ok', git_sha: sha }) };
   };
-  const res = await waitForSha('https://jasonkeung.com/version.json', '7bf6de2', {
+  const pending = waitForSha('https://jasonkeung.com/version.json', '7bf6de2', {
     waitMs: 500,
     pollMs: 10,
     fetchImpl,
   });
+  await setImmediate();
+  assert.equal(calls, 1);
+  mock.timers.tick(10);
+  const res = await pending;
   assert.equal(res.ok, true);
   assert.equal(res.git_sha, '7bf6de20abcdef');
   assert.equal(calls, 2);

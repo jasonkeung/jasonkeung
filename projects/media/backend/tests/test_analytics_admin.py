@@ -1,10 +1,13 @@
-from contextlib import contextmanager
-from datetime import datetime, timezone
+import os
+from contextlib import nullcontext
+from pathlib import Path
 from uuid import UUID
 
 import jwt
+import psycopg
 import pytest
 from fastapi.testclient import TestClient
+from psycopg.rows import dict_row
 
 from main import app
 from media import auth as media_auth
@@ -13,121 +16,13 @@ OWNER_ID = UUID("bc40f0de-a1db-44c1-a6c1-3bd09e0837bb")
 OTHER_ID = UUID("11111111-2222-3333-4444-555555555555")
 
 
-class FakeAnalyticsDB:
-    def __init__(self):
-        self.rows = []
-        self._next_id = 1
-
-    @contextmanager
-    def connection(self):
-        yield self
-
-    def execute(self, sql, params=None):
-        params = list(params or ())
-        normalized = " ".join(sql.split()).lower()
-
-        if normalized.startswith("insert into public.analytics_events"):
-            app_name, event_type, label, path, user_id, email, session_id, ip_address = params
-            self.rows.append({
-                "id": self._next_id,
-                "created_at": datetime.now(timezone.utc),
-                "app": app_name,
-                "event_type": event_type,
-                "label": label,
-                "path": path,
-                "user_id": user_id,
-                "email": email,
-                "session_id": session_id,
-                "ip_address": ip_address,
-            })
-            self._next_id += 1
-            return _Result([])
-
-        if "select event_type, label, created_at, session_id, user_id" in normalized:
-            filtered = self._filter(normalized, params)
-            return _Result(filtered)
-
-        if "group by app" in normalized or "group by label" in normalized:
-            group_col = "label" if "group by label" in normalized else "app"
-            filtered = [r for r in self._filter(normalized, params) if r["event_type"] == "pageview"]
-            counts = {}
-            for row in filtered:
-                key = row.get(group_col)
-                if key:
-                    counts[key] = counts.get(key, 0) + 1
-            items = sorted(
-                [{"key": k, "count": v} for k, v in counts.items()],
-                key=lambda item: (-item["count"], item["key"]),
-            )
-            return _Result(items)
-
-        if normalized.startswith("select count(*)::int as total from public.analytics_events"):
-            filtered = self._filter(normalized, params)
-            return _Result([{"total": len(filtered)}])
-
-        if "select id, created_at, app, event_type, label, path, email, session_id" in normalized:
-            limit, offset = params[-2], params[-1]
-            filtered = self._filter(normalized, params[:-2])
-            ordered = sorted(filtered, key=lambda r: (r["created_at"], r["id"]), reverse=True)
-            return _Result(ordered[offset : offset + limit])
-
-        if "select count(distinct user_id)::int as total" in normalized:
-            users = {r["user_id"] for r in self.rows if r["user_id"] is not None}
-            return _Result([{"total": len(users)}])
-
-        if "select user_id::text as user_id" in normalized:
-            limit = params[0]
-            by_user = {}
-            for row in self.rows:
-                uid = row["user_id"]
-                if uid is None:
-                    continue
-                entry = by_user.setdefault(
-                    str(uid),
-                    {"user_id": str(uid), "email": row["email"], "created_at": row["created_at"]},
-                )
-                if row["email"]:
-                    entry["email"] = row["email"]
-                if row["created_at"] < entry["created_at"]:
-                    entry["created_at"] = row["created_at"]
-            return _Result(list(by_user.values())[:limit])
-
-        raise AssertionError(f"Unhandled SQL in FakeAnalyticsDB: {sql}")
-
-    def _filter(self, normalized, params):
-        idx = 0
-        since = params[idx]
-        idx += 1
-        rows = [r for r in self.rows if r["created_at"] >= since]
-        if "app = %s" in normalized:
-            app_val = params[idx]
-            idx += 1
-            rows = [r for r in rows if r["app"] == app_val]
-        if "label = %s" in normalized:
-            label_val = params[idx]
-            idx += 1
-            rows = [r for r in rows if r["label"] == label_val]
-        if "user_id <> %s" in normalized:
-            excluded = params[idx]
-            idx += 1
-            rows = [r for r in rows if r["user_id"] is None or r["user_id"] != excluded]
-        return rows
-
-
-class _Result:
-    def __init__(self, rows):
-        self._rows = rows
-
-    def fetchall(self):
-        return list(self._rows)
-
-    def fetchone(self):
-        return self._rows[0] if self._rows else None
-
-
 @pytest.fixture
 def analytics_client(monkeypatch):
-    fake_db = FakeAnalyticsDB()
+    database_url = os.getenv("MEDIA_TEST_DATABASE_URL")
+    if not database_url:
+        if os.getenv("CI") == "true":
+            pytest.fail("Media CI must provide MEDIA_TEST_DATABASE_URL for analytics coverage")
+        pytest.skip("Set MEDIA_TEST_DATABASE_URL to a disposable PostgreSQL database")
     monkeypatch.setenv("MEDIA_OWNER_ID", str(OWNER_ID))
 
     def fake_verify(token: str) -> UUID:
@@ -138,15 +33,23 @@ def analytics_client(monkeypatch):
         raise media_auth.AuthVerificationError("Invalid token")
 
     monkeypatch.setattr(media_auth, "verify_supabase_token", fake_verify)
-    app.state.db_pool = fake_db
-    try:
-        yield TestClient(app), fake_db
-    finally:
-        del app.state.db_pool
+    migration = Path(__file__).resolve().parents[1] / "migrations" / "0089_analytics_events.sql"
+    with psycopg.connect(database_url, row_factory=dict_row) as conn, conn.transaction(force_rollback=True):
+        conn.execute(migration.read_text())
+        assert conn.execute("SELECT 1 FROM public.analytics_events LIMIT 1").fetchone() is None, (
+            "Analytics tests require a disposable database with no existing analytics events"
+        )
+
+        class TestPool:
+            def connection(self):
+                return nullcontext(conn)
+
+        monkeypatch.setattr(app.state, "db_pool", TestPool(), raising=False)
+        yield TestClient(app)
 
 
 def test_track_pageview_and_admin_queries(analytics_client):
-    client, _db = analytics_client
+    client = analytics_client
     owner_jwt = jwt.encode(
         {"sub": str(OWNER_ID), "email": "jason.keungg@gmail.com"},
         "unused",

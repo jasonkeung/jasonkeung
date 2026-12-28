@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import { globSync, readFileSync, statSync } from 'node:fs';
 import { posix } from 'node:path';
 import test from 'node:test';
+import { fileURLToPath } from 'node:url';
 import { selectJobs } from './ci-select.mjs';
 
 const allLinux = ['lint', 'web', 'media', 'content', 'mcp', 'inference',
@@ -117,6 +118,7 @@ test('matrix entries carry the service-specific Docker build inputs', () => {
 
 test('every production Docker COPY source selects its image', () => {
   const root = new URL('../', import.meta.url);
+  const cwd = fileURLToPath(root);
   const { image_matrix: matrix } = selectJobs([], { eventName: 'push' });
   for (const { service, dockerfile, context } of JSON.parse(matrix)) {
     const job = 'image_' + service.replaceAll('-', '_');
@@ -129,7 +131,7 @@ test('every production Docker COPY source selects its image', () => {
       assert.ok(Array.isArray(paths) && paths.length >= 2, `Invalid COPY in ${dockerfile}: ${operands}`);
       for (const source of paths.slice(0, -1)) {
         const path = posix.join(context, source);
-        const matches = /[*?[]/.test(source) ? globSync(path, { cwd: root }) : [path];
+        const matches = /[*?[]/.test(source) ? globSync(path, { cwd }) : [path];
         assert.ok(matches.length, `${dockerfile} COPY source ${path} matched no files`);
         for (const match of matches) {
           const file = statSync(new URL(match, root)).isDirectory() ? posix.join(match, 'sample.txt') : match;
