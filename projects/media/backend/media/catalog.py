@@ -13,6 +13,7 @@ _MEDIA_TYPES: dict[str, tuple[MediaType, str]] = {
     ".mp4": ("video", "video/mp4"),
     ".mov": ("video", "video/quicktime"),
     ".m4v": ("video", "video/mp4"),
+    ".webm": ("video", "video/webm"),
     ".jpg": ("image", "image/jpeg"),
     ".jpeg": ("image", "image/jpeg"),
     ".png": ("image", "image/png"),

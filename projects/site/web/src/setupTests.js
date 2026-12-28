@@ -59,3 +59,9 @@ if (!Element.prototype.releasePointerCapture) {
 if (!Element.prototype.getAnimations) {
   Element.prototype.getAnimations = () => [];
 }
+
+if (!globalThis.CSS) {
+  globalThis.CSS = { supports: () => false };
+} else if (!globalThis.CSS.supports) {
+  globalThis.CSS.supports = () => false;
+}

@@ -369,3 +369,118 @@ def test_backfill_preserves_keys_and_can_retry_without_moving_objects(setup):
     assert len(tables["media_jobs"]) == 2
     store.get_range.assert_not_called()
     store.put_if_absent.assert_not_called()
+
+
+def test_web_upload_is_owner_only_and_deduplicates_with_collection_and_note(setup):
+    client, _, tables, store = setup
+    store.put_if_absent.return_value = True
+
+    ingest_token = new_token(client, "ingest:write")["token"]
+    for headers, expected in (
+        ({}, 401),
+        (bearer("other-jwt"), 403),
+        (bearer(ingest_token), 403),
+    ):
+        resp = client.post(
+            "upload",
+            headers=headers,
+            files={"file": ("bounce.mp4", b"video-data", "video/mp4")},
+        )
+        assert resp.status_code == expected
+
+    # Create a collection first
+    col_resp = client.post(
+        "collections",
+        headers=bearer(),
+        json={"name": "Geometric Physics 2D", "description": "2D sim refs"},
+    )
+    assert col_resp.status_code == 201
+    collection_id = col_resp.json()["id"]
+
+    # Reject non-multipart, unsupported extensions, empty files, unknown collection
+    assert client.post("upload", headers=bearer(), json={"x": 1}).status_code == 415
+    assert (
+        client.post(
+            "upload",
+            headers=bearer(),
+            files={"file": ("script.txt", b"hello", "text/plain")},
+        ).status_code
+        == 422
+    )
+    assert (
+        client.post(
+            "upload",
+            headers=bearer(),
+            files={"file": ("empty.mp4", b"", "video/mp4")},
+        ).status_code
+        == 422
+    )
+    assert (
+        client.post(
+            "upload",
+            headers=bearer(),
+            files={"file": ("clip.mp4", b"video-data", "video/mp4")},
+            data={"collection_id": str(uuid4())},
+        ).status_code
+        == 404
+    )
+
+    payload = b"synthetic 2d geometric physics reference video"
+    expected_sha = hashlib.sha256(payload).hexdigest()
+    expected_md5 = hashlib.md5(payload, usedforsecurity=False).hexdigest()
+
+    upload_resp = client.post(
+        "upload",
+        headers=bearer(),
+        files={"file": ("/nested/ring-escape.webm", payload, "video/webm")},
+        data={
+            "collection_id": collection_id,
+            "note": "  Ball accelerates 5% per bounce  ",
+        },
+    )
+    assert upload_resp.status_code == 201, upload_resp.text
+    body = upload_resp.json()
+    assert body["already_exists"] is False
+    assert body["collection_id"] == collection_id
+    asset = body["asset"]
+    assert asset["filename"] == "ring-escape.webm"
+    assert asset["media_type"] == "video"
+    assert asset["content_type"] == "video/webm"
+    assert asset["sha256"] == expected_sha
+    assert asset["etag"] == expected_md5
+    assert asset["device_id"] is None
+    assert asset["derivatives"]["proxy"]["status"] == "pending"
+    store.put_if_absent.assert_called_once()
+    call_kwargs = store.put_if_absent.call_args.kwargs
+    assert call_kwargs["content_type"] == "video/webm"
+    assert call_kwargs["sha256"] == expected_sha
+
+    # Asset is attached to collection and note is stored
+    col_detail = client.get(f"collections/{collection_id}", headers=bearer()).json()
+    assert [a["id"] for a in col_detail["assets"]] == [asset["id"]]
+    note_resp = client.get(f"assets/{asset['id']}/note", headers=bearer()).json()
+    assert note_resp["user_note"] == "Ball accelerates 5% per bounce"
+
+    # Re-uploading identical bytes deduplicates without calling put_if_absent again
+    dup_resp = client.post(
+        "upload",
+        headers=bearer(),
+        files={"file": ("copy.mp4", payload, "video/mp4")},
+        data={"collection_id": collection_id},
+    )
+    assert dup_resp.status_code == 201, dup_resp.text
+    assert dup_resp.json()["already_exists"] is True
+    assert dup_resp.json()["asset"]["id"] == asset["id"]
+    assert store.put_if_absent.call_count == 1
+
+    # Listing assets filtered by collection_id returns only collection members
+    other_resp = client.post(
+        "upload",
+        headers=bearer(),
+        files={"file": ("standalone.mp4", b"other-video-bytes", "video/mp4")},
+    )
+    assert other_resp.status_code == 201
+    filtered = client.get(
+        f"assets?collection_id={collection_id}", headers=bearer()
+    ).json()
+    assert [a["id"] for a in filtered["assets"]] == [asset["id"]]

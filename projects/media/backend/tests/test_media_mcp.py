@@ -718,3 +718,60 @@ def test_review_requires_exactly_one_source_and_returns_native_blocks(internal_m
         monkeypatch.setattr(media_auth, "INTERNAL_MCP_SCOPES", frozenset({scope}))
         result = tool_call(client, SERVICE_SECRET, "review_media", {"asset_id": ASSET_A})
         assert tool_data(result, is_error=True) == "Token scope is insufficient"
+
+
+def test_list_assets_and_search_media_filter_by_collection_id(internal_mcp):
+    client, _, tables, _, _ = internal_mcp
+    col = tool_data(
+        tool_call(
+            client,
+            SERVICE_SECRET,
+            "create_collection",
+            {"name": "Geometric Physics 2D", "asset_ids": [ASSET_A]},
+        )
+    )
+    collection_id = col["id"]
+
+    listed = tool_data(
+        tool_call(
+            client,
+            SERVICE_SECRET,
+            "list_assets",
+            {"media_type": "video", "collection_id": collection_id},
+        )
+    )
+    assert [a["id"] for a in listed["assets"]] == [ASSET_A]
+
+    tables["media_moments"].append(
+        {
+            "id": str(uuid4()),
+            "owner_id": OWNER,
+            "asset_id": ASSET_B,
+            "start_ms": 0,
+            "end_ms": 2000,
+            "source_kind": "visual",
+            "description": "bouncing geometric ring simulation",
+            "metadata": {},
+        }
+    )
+    tables["media_moments"].append(
+        {
+            "id": str(uuid4()),
+            "owner_id": OWNER,
+            "asset_id": ASSET_A,
+            "start_ms": 0,
+            "end_ms": 2000,
+            "source_kind": "visual",
+            "description": "bouncing geometric ring simulation",
+            "metadata": {},
+        }
+    )
+    searched = tool_data(
+        tool_call(
+            client,
+            SERVICE_SECRET,
+            "search_media",
+            {"query": "geometric ring", "collection_id": collection_id, "rerank": False},
+        )
+    )
+    assert [r["asset_id"] for r in searched["results"]] == [ASSET_A]

@@ -150,3 +150,27 @@ def test_presign_download_keeps_unicode_name_in_attachment_disposition(r2):
     assert query["response-content-disposition"] == [
         "attachment; filename*=UTF-8''%C3%A5%22.mp4"
     ]
+
+
+def test_conditional_put_includes_sha256_metadata_when_supplied(r2):
+    client, store = r2
+    body = BytesIO(b"video-bytes")
+    digest = hashlib.sha256(b"video-bytes").hexdigest()
+    expected = {
+        "Bucket": BUCKET,
+        "Key": KEY,
+        "Body": body,
+        "ContentType": "video/mp4",
+        "ContentMD5": b64encode(
+            hashlib.md5(b"video-bytes", usedforsecurity=False).digest()
+        ).decode(),
+        "IfNoneMatch": "*",
+        "Metadata": {"sha256": digest},
+    }
+    with Stubber(client) as stub:
+        stub.add_response("put_object", {}, expected)
+        assert (
+            store.put_if_absent(KEY, body, content_type="video/mp4", sha256=digest)
+            is True
+        )
+        stub.assert_no_pending_responses()
