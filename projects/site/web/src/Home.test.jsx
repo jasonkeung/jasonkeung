@@ -25,7 +25,6 @@ it('hides private service cards on the home page for non-owners', async () => {
   window.history.replaceState(null, '', '/');
   render(<Site hostname="jasonkeung.com" />);
   expect(await screen.findByRole('link', { name: /^Games/ })).toBeVisible();
-  expect(screen.queryByRole('link', { name: /^Content/ })).not.toBeInTheDocument();
   expect(screen.queryByRole('link', { name: /^Inference/ })).not.toBeInTheDocument();
   expect(screen.queryByRole('link', { name: /^Admin/ })).not.toBeInTheDocument();
   expect(screen.queryByRole('link', { name: /^Tickets/ })).not.toBeInTheDocument();
@@ -35,8 +34,7 @@ it('shows all screen and service cards on the home page when signed in as owner'
   authState.user = { email: 'jason.keungg@gmail.com' };
   window.history.replaceState(null, '', '/');
   render(<Site hostname="jasonkeung.com" />);
-  expect(await screen.findByRole('link', { name: /^Content/ })).toHaveAttribute('href', '/content');
-  expect(screen.getByRole('link', { name: /^Inference/ })).toHaveAttribute('href', '/inference');
+  expect(await screen.findByRole('link', { name: /^Inference/ })).toHaveAttribute('href', '/inference');
   expect(screen.getByRole('link', { name: /^Admin/ })).toHaveAttribute('href', '/admin');
   expect(screen.getByRole('link', { name: /^Tickets/ })).toHaveAttribute('href', 'https://tickr.nyc');
   expect(screen.getByRole('link', { name: /^Media/ })).toHaveAttribute('href', 'https://drive.jasonkeung.com/');

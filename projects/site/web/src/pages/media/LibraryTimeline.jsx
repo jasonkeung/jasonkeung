@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from 'react';
-import { Film, Images, MapPin, Play, RefreshCw } from 'lucide-react';
+import { Film, Images, MapPin, Play, RefreshCw, Upload } from 'lucide-react';
 import { Card } from '@jasonkeung/design-system/card';
 import { assetPath, mediaRequest, presignedUrl } from './api';
 import { displayDate, mediaGroups, readableMetadata } from './format';
@@ -9,6 +9,7 @@ import TripsView from './TripsView';
 import NoteEditor from './NoteEditor';
 import SearchBar from './SearchBar';
 import SearchResults from './SearchResults';
+import UploadDialog from './UploadDialog';
 import { Button } from '@jasonkeung/design-system/button';
 
 const filters = [['all', 'All'], ['video', 'Videos'], ['image', 'Photos']];
@@ -133,6 +134,7 @@ export default function LibraryTimeline({ token, devices }) {
   const [notes, setNotes] = useState(null);
   const [notesError, setNotesError] = useState(false);
   const [showTrips, setShowTrips] = useState(false);
+  const [uploadOpen, setUploadOpen] = useState(false);
   const [search, setSearch] = useState(emptySearch);
   const [moment, setMoment] = useState(null);
   const [momentBusy, setMomentBusy] = useState(false);
@@ -348,6 +350,9 @@ export default function LibraryTimeline({ token, devices }) {
             ))}
           </div>}
           <div className="ml-auto flex gap-1">
+            <Button variant="outline" size="sm" onClick={() => setUploadOpen(true)}>
+              <Upload aria-hidden="true" /> Upload
+            </Button>
             <Button variant={showTrips ? 'secondary' : 'ghost'} size="sm" aria-pressed={showTrips}
               onClick={() => setShowTrips(!showTrips)}>Trips</Button>
             {!showTrips && <Button variant="ghost" size="icon" aria-label="Refresh library" onClick={() => refresh()} disabled={loading} title="Refresh library"><RefreshCw aria-hidden="true" /></Button>}
@@ -397,6 +402,13 @@ export default function LibraryTimeline({ token, devices }) {
           previous={moment.index > 0 ? () => stepMoment(-1) : null}
           next={moment.index < search.results.length - 1 ? () => stepMoment(1) : null}
           navigationBusy={momentBusy} navigationError={momentError} />
+      )}
+      {uploadOpen && (
+        <UploadDialog
+          token={token}
+          onClose={() => setUploadOpen(false)}
+          onUploaded={() => refresh()}
+        />
       )}
     </>
   );

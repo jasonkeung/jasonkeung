@@ -8,7 +8,6 @@ import { trackPageview } from './analytics/trackPageview';
 import './index.css';
 
 const Admin = lazy(() => import('./pages/admin/App'));
-const Content = lazy(() => import('./pages/content/App'));
 const Design = lazy(() => import('./design/App'));
 const Games = lazy(() => import('./games/App'));
 const Inference = lazy(() => import('./inference/App'));
@@ -23,7 +22,6 @@ const projects = [
 ];
 
 const ownerProjects = [
-  { path: '/content', name: 'Content', description: 'Upload reference videos into Drive to study and build content formats.' },
   { path: '/inference', name: 'Inference', description: 'Personal ChatGPT and Gemini gateway, API keys, TPS, and usage.' },
   { path: '/admin', name: 'Admin', description: 'Owner console for inference keys and service administration.' },
   { path: 'https://tickr.nyc', name: 'Tickets', description: 'Event tickets and alerts on tickr.nyc.', external: true },
@@ -114,22 +112,10 @@ function AdminRoute() {
   );
 }
 
-function ContentRoute() {
-  const { supabase } = useSupabase();
-  return supabase ? <Content /> : (
-    <main className="mx-auto max-w-xl px-6 py-20">
-      <h1 className="text-3xl font-bold">Content</h1>
-      <p className="mt-3">Connect your Supabase project to use Content.</p>
-      <Link className="mt-4 inline-block underline" to="/">Back to Jason Keung</Link>
-    </main>
-  );
-}
-
 function routeTrackingTarget(pathname, onDrive) {
   if (onDrive) return null;
   if (pathname === '/' || pathname === '') return { app: 'site', label: 'home' };
   if (pathname === '/admin' || pathname.startsWith('/admin/')) return null;
-  if (pathname === '/content' || pathname.startsWith('/content/')) return null;
   if (pathname === '/media' || pathname.startsWith('/media/')) return null;
   if (pathname === '/design' || pathname.startsWith('/design/')) return { app: 'site', label: 'design' };
   if (pathname === '/inference' || pathname.startsWith('/inference/')) return { app: 'inference', label: 'console' };
@@ -182,7 +168,6 @@ export default function Site({ hostname = window.location.hostname } = {}) {
             <Route index element={onDrive ? <MediaRoute onDrive /> : <Home mediaOnDrive={onPublicSite} />} />
             {!onDrive && <>
               <Route path="/admin" element={<AdminRoute />} />
-              <Route path="/content" element={<ContentRoute />} />
               <Route path="/media" element={onPublicSite ? <MediaOnDrive /> : <MediaRoute />} />
               <Route path="/games/*" element={<SimpleAuthProvider><Games /></SimpleAuthProvider>} />
               <Route path="/design" element={<Design />} />
