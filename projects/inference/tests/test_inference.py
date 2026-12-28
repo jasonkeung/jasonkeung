@@ -1,6 +1,8 @@
+import fcntl
 import json
 import time
 from concurrent.futures import ThreadPoolExecutor
+from threading import Event
 from types import SimpleNamespace
 
 import httpx
@@ -115,14 +117,27 @@ def test_management_and_keys_are_separate_authorities(client, store):
 def test_refresh_is_serialized_and_survives_restart(store, monkeypatch):
     store.install(registration(expires_at=0), store.prepare()["host_id"])
     calls = []
+    refreshing = Event()
+    release_refresh = Event()
+
     def refresh(_url, **kwargs):
         calls.append(kwargs["data"])
-        time.sleep(0.03)
+        refreshing.set()
+        assert release_refresh.wait(timeout=5), "Test did not release the refresh request"
         return httpx.Response(200, json={"access_token": "new-access", "refresh_token": "new-refresh", "expires_in": 3600})
+
     monkeypatch.setattr("inference.store.httpx.post", refresh)
-    with ThreadPoolExecutor(max_workers=4) as pool:
-        result = list(pool.map(lambda _: Store(store.directory).access_token(), range(4)))
-    assert result == ["new-access"] * 4
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        first = pool.submit(store.access_token)
+        try:
+            assert refreshing.wait(timeout=5), "Store did not start the refresh request"
+            with (store.directory / "state.lock").open("a") as contender:
+                with pytest.raises(BlockingIOError):
+                    fcntl.flock(contender, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            second = pool.submit(Store(store.directory).access_token)
+        finally:
+            release_refresh.set()
+        assert first.result(timeout=5) == second.result(timeout=5) == "new-access"
     assert len(calls) == 1
     assert calls[0]["refresh_token"] == "refresh-secret"
     assert Store(store.directory).access_token() == "new-access"

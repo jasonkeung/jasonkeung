@@ -1,4 +1,4 @@
-import { cleanup, render, screen } from '@testing-library/react';
+import { act, cleanup, render, screen } from '@testing-library/react';
 import { afterEach, expect, it, vi } from 'vitest';
 
 const authState = vi.hoisted(() => ({ user: null }));
@@ -23,8 +23,10 @@ afterEach(cleanup);
 it('hides private service cards on the home page for non-owners', async () => {
   authState.user = { email: 'visitor@example.com' };
   window.history.replaceState(null, '', '/');
-  render(<Site hostname="jasonkeung.com" />);
-  expect(await screen.findByRole('link', { name: /^Games/ })).toBeVisible();
+  await act(async () => {
+    render(<Site hostname="jasonkeung.com" />);
+  });
+  expect(screen.getByRole('link', { name: /^Games/ })).toBeVisible();
   expect(screen.queryByRole('link', { name: /^Inference/ })).not.toBeInTheDocument();
   expect(screen.queryByRole('link', { name: /^Admin/ })).not.toBeInTheDocument();
   expect(screen.queryByRole('link', { name: /^Tickets/ })).not.toBeInTheDocument();

@@ -165,6 +165,8 @@ jobs:
           PY
       - run: python -m pytest tests -q
         working-directory: projects/media/backend
+        env:
+          MEDIA_TEST_DATABASE_URL: postgresql://postgres:ci-test@127.0.0.1:5432/postgres
       - run: python -m pytest worker/tests -q
         working-directory: projects/media
       - run: python -m unittest discover -s Tests -v
