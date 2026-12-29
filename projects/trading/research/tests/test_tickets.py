@@ -418,3 +418,37 @@ def test_clock_retirement_cancels_buys_and_preserves_exits():
     for hour in (25, 25.5):
         held.step(replace(frame(hour, bid=13000, ask=14000), clock_retired=True))
     assert held.reports()["clock"]["sold"] == 1
+
+
+def test_forward_strategy_never_backfills_and_replays_its_retirement(monkeypatch):
+    from trading_research.tickets import engine as module
+
+    monkeypatch.setitem(module.SIGNALS, "depth-v2", lambda *_: True)
+    monkeypatch.setattr(module, "STRATEGIES", (*module.STRATEGIES, "depth-v2"))
+    engine = Engine(FEES)
+    with closing(store.open_run("pilot", "live", FEES)) as db, db:
+        for f in (frame(), frame(0.5), replace(frame(1), active=("depth-v2",)), frame(1.5)):
+            store.record(db, f)
+            store.apply(db, engine, f)
+        restored = Engine(FEES)
+        store.replay(db, restored, write=False)
+        assert restored.reports() == engine.reports()
+        assert list(db.execute("SELECT action FROM journal WHERE strategy='depth-v2'")) == [
+            ("submit_buy",), ("cancel_buy",)
+        ]
+
+
+def test_private_metrics_are_filtered_and_converted_to_dollars():
+    from trading_research.tickets import experiments
+
+    with closing(store.open_run("pilot", "live", FEES)) as db, db:
+        store.record(db, frame(event="private"))
+        store.record(db, frame(0.5, event="private"))
+    result = experiments.run("pilot", BASE, BASE + HOUR)
+    directory = store.location("pilot").parent / "experiments"
+    directory.mkdir()
+    (directory / "pilot-1.json").write_text(json.dumps(result))
+    summary, = experiments.summaries("pilot")
+    assert summary["scenarios"]["base"]["ticket-clock"]["fees_usd"] == 5.25
+    assert not any(key in json.dumps(summary) for key in ("private", "rules", "costs", "sha256"))
+    assert "cash" not in summary["scenarios"]["base"]["ticket-clock"]

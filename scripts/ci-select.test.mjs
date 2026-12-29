@@ -173,3 +173,24 @@ test('reviewer can edit methods alone and cannot change the rules or escape trad
   }
   check([path], ['lint', 'trading']);
 });
+
+test('ticket reviewer is confined to signal logic, synthetic tests or standalone methods', async () => {
+  const { checkReviewer } = await import('./trading-reviewer.mjs');
+  const file = path => ({ path: 'projects/trading/' + path, mode: '100644' });
+  const signals = file('research/src/trading_research/tickets/strategies.py');
+  const run = changes => checkReviewer(changes, '', '', true);
+  run([signals, file('research/tests/test_ticket_strategy_depth.py')]);
+  assert.throws(() => checkReviewer([signals]));
+  for (const path of ['engine/src/paper.rs', 'research/src/trading_research/tickets/service.py', 'research/tests/test_tickets.py']) {
+    assert.throws(() => run([file(path)]));
+  }
+});
+
+test('ticket reviewer cannot edit its protected prompt', async () => {
+  const { checkReviewer } = await import('./trading-reviewer.mjs');
+  const path = 'projects/trading/TICKET_REVIEWER.md';
+  const base = readFileSync(path, 'utf8');
+  const review = after => checkReviewer([{ path, mode: '100644' }], base, after, true);
+  review(base.replace('Review backtests', 'Inspect backtests'));
+  assert.throws(() => review('changed' + base));
+});

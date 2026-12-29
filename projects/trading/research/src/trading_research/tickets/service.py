@@ -12,6 +12,7 @@ from urllib.request import urlopen
 from zoneinfo import ZoneInfo
 
 from . import experiments, feed, runner, store
+from .strategies import ACTIVE
 from .engine import Costs, Engine, STARTING_CASH, STRATEGIES
 
 URL = "https://raw.githubusercontent.com/jasonkeung/jasonkeung/ticket-news/projects/trading/news.json"
@@ -170,7 +171,10 @@ def publish(engine, at, failures, usable, directory=Path("/public"), *, db=None)
         failures=failures,
         usable_books=usable,
         strategies=rows,
+        active_ids=["ticket-cash", *("ticket-" + key for key in ACTIVE)],
     )
+    if db is not None:
+        snapshot["backtests"] = experiments.summaries(RUN)
     tmp = directory / "tickets.tmp"
     tmp.write_text(json.dumps(snapshot, allow_nan=False))
     tmp.chmod(0o644)

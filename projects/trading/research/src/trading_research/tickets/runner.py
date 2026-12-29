@@ -12,6 +12,7 @@ from http.client import HTTPException
 from pathlib import Path
 
 from . import feed, store
+from .strategies import ACTIVE
 from .engine import Costs, Engine, Frame, HOUR, Rules, Book
 
 FEED_ERRORS = (OSError, HTTPException, ValueError, TypeError, KeyError, AttributeError, OverflowError)
@@ -61,7 +62,7 @@ def poll(db, engine: Engine, pages: int, limit: int):
         books = feed.normalize(rows, at, live=True)
         usable += sum(at - b.observed <= engine.rules.fresh for b in books)
         with db:
-            frame = Frame(at, event, start, books, store.confirmed(db, event, at), clock_retired=True)
+            frame = Frame(at, event, start, books, store.confirmed(db, event, at), clock_retired=True, active=ACTIVE)
             store.record(db, frame)
             store.apply(db, engine, frame)
             db.execute("UPDATE events SET last_poll=? WHERE event=?", (at.isoformat(), event))

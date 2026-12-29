@@ -101,7 +101,7 @@ def test_public_metrics_only(tmp_path):
     engine = Engine(Costs(500, 25, 500, 25))
     service.publish(engine, "2030-01-01T00:00:00Z", 0, 3, tmp_path)
     data = json.loads((tmp_path / "tickets.json").read_text())
-    assert set(data) == {"source", "as_of_ms", "strategies", "usable_books", "failures"}
+    assert set(data) == {"active_ids", "source", "as_of_ms", "strategies", "usable_books", "failures"}
     assert len(data["strategies"]) == 4
     for row in data["strategies"]:
         assert row["final_equity_usd"] == 1000

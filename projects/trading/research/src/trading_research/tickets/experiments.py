@@ -11,6 +11,7 @@ from datetime import timedelta
 from . import store
 from .engine import Costs, Engine, Rules
 from .feed import instant
+from .strategies import ACTIVE
 
 
 def evaluate(frames, costs, rules=Rules()):
@@ -27,7 +28,7 @@ def evaluate(frames, costs, rules=Rules()):
     count = confirmed = 0
     events = set()
     for raw in frames:
-        frame = replace(store.unpack(raw), clock_retired=False)  # Keep timing as an offline control.
+        frame = replace(store.unpack(raw), clock_retired=False, active=ACTIVE)  # Keep timing as an offline control.
         digest.update(raw.encode() + b"\n")
         count += 1
         first = first or frame.at
@@ -122,3 +123,36 @@ def schedule(name, at):
         threading.Thread(target=worker, daemon=True).start()
     except RuntimeError:
         print("Ticket experiment thread unavailable", flush=True)
+
+
+def summaries(name):
+    """Return one rolling window. Overlapping windows must never be added up."""
+    directory = store.location(name).parent / "experiments"
+    paths = sorted(directory.glob(f"{name}-*.json"), reverse=True)
+    for path in paths[:2]:
+        try:
+            data = json.loads(path.read_bytes())
+            scenarios = {}
+            for key in ("base", "zero_residual", "slower_transfer", "earlier_entry", "later_entry"):
+                rows = data["scenarios"][key]["reports"]
+                scenarios[key] = {
+                    "ticket-" + strategy: {
+                        metric + ("_usd" if money else ""): row[metric] / 100 if money else row[metric]
+                        for metric in ("pnl", "fees", "realized", "max_drawdown", "bought", "sold", "expired", "inventory")
+                        if type(row.get(metric)) is int
+                        for money in (metric in ("pnl", "fees", "realized", "max_drawdown"),)
+                    }
+                    for strategy, row in rows.items()
+                    if strategy in ("cash", "clock", *ACTIVE)
+                }
+            result = dict(
+                start_ms=int(instant(data["first"]).timestamp() * 1000),
+                end_ms=int(instant(data["last"]).timestamp() * 1000),
+                scenarios=scenarios,
+                **{k: data[k] for k in ("events", "frames", "confirmed_frames") if type(data.get(k)) is int},
+            )
+            json.dumps(result, allow_nan=False)
+            return [result]
+        except (OSError, ValueError, KeyError, TypeError, AttributeError, OverflowError):
+            continue
+    return []

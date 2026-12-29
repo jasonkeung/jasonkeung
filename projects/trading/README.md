@@ -195,3 +195,9 @@ uv run --locked --project projects/trading/research trading-research tickets swe
 ```
 
 Use chronological discovery and validation windows with a gap at least as long as the position lifecycle, and a separate untouched forward period. Group outcomes by underlying event and compare the same eligible universe. Count expiries and unresolved inventory. Report every tested variant. Require completed independent episodes, adverse assumptions and held-out replication before making roster decisions.
+
+### Scheduled research inputs
+
+Both public paper feeds expose an additive `backtests` array. Read it directly from the dashboard JSON. Each item contains UTC millisecond window bounds and a map of scenarios keyed by strategy ID within each scenario. Missing windows or IDs mean unavailable evidence. The Polymarket US feed carries up to six completed captures (legacy starts can be null). Ticket results show the latest rolling sweep and convert money to USD. New reports appear on a subsequent dashboard update. Keep raw captures, event identifiers, parameters, weights and private configurations off the public feed.
+
+The ticket worker reads Tickr directly every ten minutes plus processing time, prioritizing exposed events within a 75-event poll budget. New live frames record eligible entry IDs. During restore, legacy frames permit the original signals only. Offline sweeps test today's active predicates against prior observations and include the retired timing benchmark. A changed predicate requires a fresh ID. Preserve past implementations. The scheduled ticket reviewer follows [its own instructions](TICKET_REVIEWER.md).

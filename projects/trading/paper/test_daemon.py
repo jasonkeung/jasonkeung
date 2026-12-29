@@ -244,3 +244,17 @@ class HistoricalCapture(unittest.TestCase):
             self.assertTrue(recorder.jobs.empty())
             recorder.segment()
             self.assertEqual(recorder.jobs.get_nowait().read_bytes(), b"4\n5\n")
+
+    def test_summary_excludes_private_fields_and_damaged_reports(self):
+        import tempfile
+        from experiments import summaries, SCENARIOS
+
+        with tempfile.TemporaryDirectory() as root:
+            directory = Path(root)
+            private = {"strategy_id": "maker", "fill_count": 4, "market": "private", "net_pnl_usd": "secret"}
+            scenario = dict(as_of_ms=900, strategies=[private, {"strategy_id": "unknown"}])
+            (directory / "1.json").write_text(json.dumps(dict(markets=["private"], scenarios=dict.fromkeys(SCENARIOS, scenario))))
+            (directory / "2.json").write_text("invalid")
+            report, = summaries(directory, {"maker"})
+            self.assertEqual(report["scenarios"]["base"], {"maker": {"fill_count": 4}})
+            self.assertNotIn("private", json.dumps(report))

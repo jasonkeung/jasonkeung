@@ -1,11 +1,22 @@
 """Long-only ticket paper portfolios. All monetary values are USD cents."""
 
+import re
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta
 
+from .strategies import ACTIVE, SIGNALS
+
 HOUR = timedelta(hours=1)
 STARTING_CASH = 100_000
-STRATEGIES = ("cash", "clock", "pressure", "confirmed")
+STRATEGIES = ("cash", "clock", *SIGNALS)
+if (
+    len(set(STRATEGIES)) != len(STRATEGIES)
+    or any(not re.fullmatch(r"[a-z0-9][a-z0-9_-]{0,47}", key) for key in SIGNALS)
+    or not set(ACTIVE) <= SIGNALS.keys()
+    or len(set(ACTIVE)) != len(ACTIVE)
+    or len(ACTIVE) + 1 > 10
+):
+    raise ValueError("invalid ticket roster")
 
 
 @dataclass(frozen=True)
@@ -84,6 +95,7 @@ class Frame:
     confirmed: bool = False
     changed: tuple[str, ...] | None = None
     clock_retired: bool = False
+    active: tuple[str, ...] = ("pressure", "confirmed")  # Legacy frames predate roster tracking.
 
 
 @dataclass(frozen=True)
@@ -221,22 +233,24 @@ class Engine:
                 continue
             last[tier] = book
             self.watermark[event, tier] = book.observed
+            if previous and book.observed - previous.observed > self.rules.fresh:
+                previous = None
             rising = (
                 previous is not None
-                and book.observed - previous.observed <= self.rules.fresh
                 and book.bid * 100 >= previous.bid * (100 + self.rules.bid_rise_pct)
                 and book.ask_qty * 100 <= previous.ask_qty * self.rules.ask_remaining_pct
                 and book.bid_qty >= self.rules.depth_ratio * book.ask_qty
             )
             for p in self.portfolios:
-                self.trade(p, frame, book, rising, self.costs)
+                self.trade(p, frame, book, rising, self.costs, previous)
 
-    def trade(self, p: Portfolio, frame: Frame, book: Book, rising: bool, costs: Costs):
+    def trade(self, p: Portfolio, frame: Frame, book: Book, rising: bool, costs: Costs, previous: Book | None):
         now, event, tier = frame.at, frame.event, book.tier
         remaining = frame.start - now
         order = p.orders.get(event)
         ticket = p.inventory.get(event)
-        if frame.clock_retired and p.name == "clock" and not ticket:
+        retired = frame.clock_retired if p.name == "clock" else p.name not in frame.active
+        if retired and not ticket:
             if order:
                 self.cancel(p, event, "retired")
             return
@@ -296,7 +310,7 @@ class Engine:
             if p.name == "clock":
                 if remaining > self.rules.clock_hours * HOUR:
                     return
-            elif not rising or (p.name == "confirmed" and not frame.confirmed):
+            elif SIGNALS[p.name](book, previous, rising, frame.confirmed, remaining) is not True:
                 return
             reserved = sum(costs.buy(o.limit) for o in p.orders.values() if o.side == "buy")
             if buy > min(self.rules.max_cost_cents, p.cash - reserved) or sell * 100 < buy * self.rules.coverage_pct:

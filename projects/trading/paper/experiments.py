@@ -96,6 +96,8 @@ class Recorder:
             path = self.jobs.get()
             try:
                 result = sweep(path, self.specs)
+                with path.open("rb") as tape:
+                    result["start_ms"] = json.loads(tape.readline())["recv_ts_ms"]
                 tmp = path.with_suffix(".tmp")
                 tmp.write_text(json.dumps(result, sort_keys=True))
                 tmp.replace(path.with_suffix(".json"))
@@ -108,3 +110,32 @@ class Recorder:
                 }), flush=True)
             except (OSError, ValueError, subprocess.SubprocessError):
                 print("Historical replay failed. Live portfolios unaffected.", flush=True)
+
+
+def summaries(root, ids):
+    """Only numeric metrics for current strategy IDs may leave private storage."""
+    output = []
+    for path in sorted(root.glob("*.json"), reverse=True)[:6]:
+        try:
+            report = json.loads(path.read_bytes())
+            start = report.get("start_ms")
+            end = report["scenarios"]["base"]["as_of_ms"]
+            if type(end) is not int or (start is not None and type(start) is not int):
+                continue
+            scenarios = {}
+            for key in SCENARIOS:
+                rows = report["scenarios"][key]["strategies"]
+                scenarios[key] = {
+                    row["strategy_id"]: {
+                        field: row[field] for field in (
+                            "net_pnl_usd", "fill_count", "completed_episodes",
+                            "max_drawdown_pct", "total_submitted_orders", "fees_paid_usd",
+                        ) if type(row.get(field)) in (int, float)
+                    } for row in rows if row["strategy_id"] in ids
+                }
+            item = dict(start_ms=start, end_ms=end, scenarios=scenarios)
+            json.dumps(item, allow_nan=False)
+            output.append(item)
+        except (OSError, ValueError, KeyError, TypeError, AttributeError):
+            continue
+    return output

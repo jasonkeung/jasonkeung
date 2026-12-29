@@ -2,6 +2,8 @@ import { execFileSync } from 'node:child_process';
 import { TextDecoder } from 'node:util';
 import { pathToFileURL } from 'node:url';
 
+const ticketPrompt = 'projects/trading/TICKET_REVIEWER.md';
+const ticketPaths = /^projects\/trading\/research\/(?:src\/trading_research\/tickets\/strategies|tests\/test_ticket_strategy_[a-z0-9_]+)\.py$/;
 const prompt = 'projects/trading/REVIEWER.md';
 const begin = '<!-- BEGIN REVIEW METHODS -->';
 const end = '<!-- END REVIEW METHODS -->';
@@ -17,14 +19,16 @@ function protectedText(text) {
   return [parts[0], tail[1]];
 }
 
-export function checkReviewer(changes, before, after) {
+export function checkReviewer(changes, before, after, ticket = false) {
+  const method = ticket ? ticketPrompt : prompt;
   if (!changes.length) throw new Error('Empty reviewer diff');
   for (const { path, mode } of changes) {
-    if (mode !== '100644' || (path !== prompt && !allowed.test(path))) {
+    const permitted = ticket ? ticketPaths.test(path) : allowed.test(path) && !path.includes('/trading_research/tickets/');
+    if (mode !== '100644' || (path !== method && !permitted)) {
       throw new Error('Reviewer changes must be regular files in approved research paths');
     }
   }
-  if (!changes.some(change => change.path === prompt)) return;
+  if (!changes.some(change => change.path === method)) return;
   if (changes.length !== 1) throw new Error('Prompt updates require a standalone PR');
   const expected = protectedText(before);
   if (protectedText(after).some((part, i) => part !== expected[i])) {
@@ -45,6 +49,8 @@ if (process.argv[1] && pathToFileURL(process.argv[1]).href === import.meta.url) 
   for (let i = 0; i < diff.length - 1; i += 2) {
     changes.push({ path: diff[i + 1], mode: diff[i].split(' ')[1] });
   }
-  const read = sha => changes.some(c => c.path === prompt) ? git('show', sha + ':' + prompt) : '';
-  checkReviewer(changes, read(base), read(head));
+  const ticket = process.env.GITHUB_HEAD_REF?.startsWith('trading-research/ticket-');
+  const method = ticket ? ticketPrompt : prompt;
+  const read = sha => changes.some(c => c.path === method) ? git('show', sha + ':' + method) : '';
+  checkReviewer(changes, read(base), read(head), ticket);
 }
