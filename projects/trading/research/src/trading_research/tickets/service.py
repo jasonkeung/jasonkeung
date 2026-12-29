@@ -108,6 +108,7 @@ def serve():
                 print(
                     json.dumps(
                         dict(
+                            fee_model=store.fee_model(costs),
                             at=at,
                             failures=failures,
                             discoveries=discoveries,
