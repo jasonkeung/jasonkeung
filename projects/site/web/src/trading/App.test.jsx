@@ -13,7 +13,8 @@ afterEach(() => {
 const paper = { ...demo, source: 'paper', as_of_ms: Date.now() };
 
 function open(feed) {
-  vi.stubGlobal('fetch', feed);
+  vi.stubGlobal('fetch', (url, options) => url.startsWith('https://raw.githubusercontent.com/')
+    ? Promise.resolve({ ok: false }) : feed(url, options));
   render(<MemoryRouter><Trading /></MemoryRouter>);
 }
 
@@ -54,4 +55,30 @@ it('flags stale results and halted strategies', async () => {
   }) }));
   expect(await screen.findByText('Halted')).toBeVisible();
   expect(screen.getByRole('status')).toHaveTextContent('Last known results');
+});
+
+it('shows venue-specific public notes, changes and aggregate ticket accounting', async () => {
+  const strategies = ['cash', 'clock', 'pressure', 'confirmed'].map(key => ({
+    strategy_id: 'ticket-' + key, final_equity_usd: 1000, net_pnl_usd: 0, return_on_capital_pct: 0,
+    fees_paid_usd: 0, max_drawdown_usd: 0, fill_count: 0, bought: 0, sold: 0, expired: 0, inventory: 0, realized_usd: 0,
+  }));
+  const snapshot = { source: 'crowdvolt-paper', as_of_ms: Date.now(), failures: 0, usable_books: 3, strategies };
+  open(vi.fn().mockResolvedValue({ ok: true, json: async () => snapshot }));
+  fireEvent.click(screen.getByRole('link', { name: 'CrowdVolt' }));
+  fireEvent.click(await screen.findByRole('link', { name: 'Supply pressure' }));
+  expect(screen.getByText(/Does shrinking supply/)).toBeVisible();
+  expect(screen.getByText('Modeled fees')).toBeVisible();
+  expect(screen.getByText('Change log')).toBeVisible();
+  fireEvent.click(screen.getByRole('link', { name: 'News-confirmed pressure' }));
+  expect(screen.getByText(/Does independent evidence/)).toBeVisible();
+  expect(screen.queryByText(/Does shrinking supply/)).toBeNull();
+});
+
+it('renders a public journal excerpt as text and links the full history', async () => {
+  vi.stubGlobal('fetch', async url => url === '/trading/current.json'
+    ? { ok: true, json: async () => ({ ...paper, strategies: [paper.strategies.find(row => row.strategy_id === 'inventory-mm')] }) }
+    : { ok: true, text: async () => '## 2026-12-29T00:00:00Z\nExperiment/test outcome: Keep collecting.' });
+  render(<MemoryRouter><Trading /></MemoryRouter>);
+  expect(await screen.findByText('Keep collecting.')).toBeVisible();
+  expect(screen.getByRole('link', { name: 'Full research journal' }).href).toMatch(/journal\/inventory-mm.md$/);
 });

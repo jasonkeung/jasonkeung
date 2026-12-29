@@ -6,12 +6,13 @@ import sqlite3
 import sys
 import time
 from contextlib import closing
+from pathlib import Path
 from datetime import timedelta
 from urllib.request import urlopen
 from zoneinfo import ZoneInfo
 
 from . import feed, runner, store
-from .engine import Costs, Engine
+from .engine import Costs, Engine, STARTING_CASH, STRATEGIES
 
 URL = "https://raw.githubusercontent.com/jasonkeung/jasonkeung/ticket-news/projects/trading/news.json"
 NYC = ZoneInfo("America/New_York")
@@ -80,6 +81,40 @@ def refresh(db):
         return None
 
 
+def publish(engine, at, failures, usable, directory=Path("/public")):
+    reports = engine.reports()
+    rows = []
+    for key in STRATEGIES:
+        r = reports[key]
+        rows.append(
+            dict(
+                strategy_id="ticket-" + key,
+                final_equity_usd=(STARTING_CASH + r["pnl"]) / 100,
+                net_pnl_usd=r["pnl"] / 100,
+                fees_paid_usd=r["fees"] / 100,
+                return_on_capital_pct=r["pnl"] * 100 / STARTING_CASH,
+                max_drawdown_usd=r["max_drawdown"] / 100,
+                fill_count=r["bought"] + r["sold"],
+                bought=r["bought"],
+                sold=r["sold"],
+                expired=r["expired"],
+                inventory=r["inventory"],
+                realized_usd=r["realized"] / 100,
+            )
+        )
+    snapshot = dict(
+        source="crowdvolt-paper",
+        as_of_ms=int(feed.instant(at).timestamp() * 1000),
+        failures=failures,
+        usable_books=usable,
+        strategies=rows,
+    )
+    tmp = directory / "tickets.tmp"
+    tmp.write_text(json.dumps(snapshot, allow_nan=False))
+    tmp.chmod(0o644)
+    tmp.replace(directory / "tickets.json")
+
+
 def healthy():
     uri = store.location(RUN).as_uri() + "?mode=ro"
     with closing(sqlite3.connect(uri, uri=True)) as db:
@@ -94,7 +129,8 @@ def serve():
 
     costs = Costs(500, 25, 500, 25)
     with store.location(RUN).with_suffix(".lock").open("a") as lock:
-        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        # During a rolling deploy the previous healthy writer owns the lock until cutover.
+        fcntl.flock(lock, fcntl.LOCK_EX)
         with closing(store.open_run(RUN, "live", costs)) as db:
             engine = Engine(costs)
             store.replay(db, engine, write=False)
@@ -105,6 +141,10 @@ def serve():
                 at, failures, discoveries, usable = db.execute(
                     "SELECT * FROM health ORDER BY rowid DESC LIMIT 1"
                 ).fetchone()
+                try:
+                    publish(engine, at, failures, usable)
+                except OSError:
+                    print("Ticket dashboard unavailable. Check the public volume.", file=sys.stderr)
                 print(
                     json.dumps(
                         dict(
