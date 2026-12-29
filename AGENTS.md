@@ -6,6 +6,8 @@ Unless the user asks otherwise, open a PR for completed changes, monitor CI and 
 
 ## Deployment & VPS services
 
+For Coolify access, first check the Boat login shell environment for `JASONKEUNG_ADMIN_URL` and `JASONKEUNG_ADMIN_TOKEN` before asking for credentials. If the current shell lacks them, check a login shell with `bash -lc 'test -n "$JASONKEUNG_ADMIN_URL" && test -n "$JASONKEUNG_ADMIN_TOKEN"'`. Use the URL as the Coolify base URL and the token for Bearer authentication. Never print, log, or commit secret values.
+
 All services running on `jason-vps` must be added to and managed through **Coolify** (auto-deploying from `main` with appropriate watch paths and Dockerfile build pack) — never left as standalone manual Docker Compose stacks or ad-hoc systemd units. See [docs/deployment.md](docs/deployment.md).
 
 ## Design System & UI SDK
