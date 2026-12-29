@@ -2,6 +2,16 @@
 
 Adjust maker width using a two-minute absolute move forecast. Compare against inventory-mm and adaptive-30s.
 
+## 2026-12-29T08:47:09.352000+00:00 — initial observation
+
+Active since session 1798533806961 on build 71706c3. Fresh books 6/12.
+
+```json
+{"completed_episodes": 0, "fees_paid_usd": 0.0, "fill_count": 0, "fill_rate": 0.0, "final_equity_usd": 1000.0, "halted": false, "max_drawdown_pct": 0.0, "net_pnl_usd": 0.0, "rebates_earned_usd": 0.0, "return_on_capital_pct": 0.0, "strategy_id": "adaptive-2m", "total_submitted_orders": 168, "training_samples": 0, "win_rate": null}
+```
+
+Keep collecting. Check feed continuity, warmup and independent fill opportunities before evaluating. This observation predates durable fill logging.
+
 ## 2026-12-29T09:07:17.678Z — scheduled review
 
 Session/as-of: started_ms=1798534600592; as_of_ms=1798535237678; elapsed since prior journal session start was about 23m 14s, but the session identifier changed, so deltas are descriptive only and are not interval-performance estimates. Reviewer instructions were pinned to main commit c6bde9e4851b0f348109ece06bd3516cc0fc63aa.
