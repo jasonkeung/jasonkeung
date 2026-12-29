@@ -143,3 +143,17 @@ Run the container tests from this directory with
 docker build -t jk-paper .
 docker run --rm -v "$PWD/paper/test_daemon.py:/app/test_daemon.py:ro" -e ENGINE=/app/trading-engine jk-paper python -m unittest -v
 ```
+
+### Strategy lifecycle and research memory
+
+The Polymarket US runner compiles [roster.json](engine/src/roster.json) into the image. Keep one to ten active entries including controls. Keep a unique lowercase ID for each version, including retired versions. Set a nonempty `retired_reason` to retire an entry on the next deployment. Never remove its history. Add a replacement in the same PR if appropriate. Invalid rosters fail engine tests and startup. A deployment starts new portfolios and resets model weights. Historical results remain separate by session.
+
+A maker without horizons uses the fixed spread control. One to four distinct increasing `horizons_ms` between 5000 and 900000 train separate forecasts. Multiple horizons combine their target half-widths with equal weights after **every** model has 30 samples for that market. The reported sample count sums the least-trained component's count per market. A composite consumes one slot and one portfolio. For example, this is an optional candidate:
+
+```json
+{"id":"width-blend-v1","kind":"maker","horizons_ms":[30000,120000]}
+```
+
+Before each experiment, read the [per-strategy journals](https://github.com/jasonkeung/jasonkeung/tree/trading-research-journal/projects/trading/journal). Append observations and decisions there after every review, including no-change runs. Keep the journal branch separate from main so note updates do not trigger portfolio resets. Record parent IDs, baselines, sample sizes, data provenance, fees, drawdowns, falsification criteria, ablations, unresolved work and PR links. Distinguish insufficient evidence from evidence of failure. A temporary lack of fills alone does not establish saturation.
+
+The daemon stores simulated executions and results on the persistent volume at `/data/private/paper.sqlite3`. The Python writer commits fills individually outside the Rust matching loop. The sessions table stores the roster and market metadata. The performance table keeps the latest cumulative strategy report in each 15-minute UTC bucket, refreshed on dashboard snapshots. The fills table stores individual executions, including partial fills, micro-unit prices and quantities, fees, rebates and fill timestamps. Join on started and filter by strategy. Do not sum cumulative reports or combine overlapping deployment sessions. History starts with this release. Abrupt termination can lose records still in transit. Back up the volume and monitor disk use. No automatic pruning or position recovery is enabled. Keep the database out of Git and public HTTP responses.

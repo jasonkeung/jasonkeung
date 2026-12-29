@@ -1,0 +1,6 @@
+[
+  {"id":"inventory-mm","kind":"maker"},
+  {"id":"breakout-baseline","kind":"breakout"},
+  {"id":"adaptive-30s","kind":"maker","horizons_ms":[30000]},
+  {"id":"adaptive-2m","kind":"maker","horizons_ms":[120000]}
+]
