@@ -2,6 +2,8 @@ import asyncio
 import base64
 import json
 import os
+import sqlite3
+from contextlib import closing
 import time
 import urllib.request
 from decimal import Decimal, InvalidOperation
@@ -333,12 +335,57 @@ def publish(path, data):
     temp.replace(path)
 
 
+class Archive:
+    def __init__(self, path, started):
+        self.path = path
+        self.started = started
+        directory = path.parent / "private"
+        directory.mkdir(mode=0o700, exist_ok=True)
+        self.db = directory / "paper.sqlite3"
+
+    def record(self, data):
+        with closing(sqlite3.connect(self.db, timeout=10)) as db, db:
+            db.execute("PRAGMA foreign_keys=ON")
+            if "roster" in data:
+                db.executescript("""
+                    CREATE TABLE IF NOT EXISTS sessions(
+                        started INTEGER PRIMARY KEY, configuration TEXT NOT NULL);
+                    CREATE TABLE IF NOT EXISTS fills(
+                        id INTEGER PRIMARY KEY, started INTEGER REFERENCES sessions,
+                        strategy TEXT NOT NULL, ts INTEGER NOT NULL, execution TEXT NOT NULL);
+                    CREATE INDEX IF NOT EXISTS by_strategy ON fills(strategy, started, ts);
+                    CREATE TABLE IF NOT EXISTS performance(
+                        started INTEGER REFERENCES sessions, strategy TEXT, bucket INTEGER,
+                        ts INTEGER NOT NULL, report TEXT NOT NULL,
+                        PRIMARY KEY(started, strategy, bucket));
+                """)
+                db.execute("INSERT INTO sessions VALUES (?,?)", (self.started, json.dumps(data)))
+                return
+            if "fill" in data:
+                fill = data["fill"]
+                db.execute(
+                    "INSERT INTO fills(started,strategy,ts,execution) VALUES (?,?,?,?)",
+                    (self.started, fill["strategy_id"], fill["fill_ts_ms"], json.dumps(fill)),
+                )
+                return
+            ts = data["as_of_ms"]
+            data["started_ms"] = self.started
+            db.executemany(
+                """INSERT INTO performance VALUES (?,?,?,?,?)
+                              ON CONFLICT(started,strategy,bucket) DO UPDATE SET
+                              ts=excluded.ts,report=excluded.report""",
+                [(self.started, r["strategy_id"], ts // 900000, ts, json.dumps(r)) for r in data["strategies"]],
+            )
+            # During a rolling deploy the older writer must not replace a newer public session.
+            if db.execute("SELECT MAX(started) FROM performance").fetchone()[0] == self.started:
+                db.commit()
+                publish(self.path, json.dumps(data).encode())
+
+
 async def output(stream, path):
-    started = now()
+    archive = Archive(path, now())
     while line := await stream.readline():
-        snapshot = json.loads(line)
-        snapshot["started_ms"] = started
-        await asyncio.to_thread(publish, path, json.dumps(snapshot).encode())
+        await asyncio.to_thread(archive.record, json.loads(line))
     raise RuntimeError("paper engine exited")
 
 
@@ -359,9 +406,10 @@ async def main():
     engine = await asyncio.create_subprocess_exec(
         "/app/trading-engine",
         *args,
-        env={},
+        env={"PAPER_ARCHIVE": "1"},
         stdin=asyncio.subprocess.PIPE,
         stdout=asyncio.subprocess.PIPE,
+        limit=1024 * 1024,
     )
     async with asyncio.TaskGroup() as tasks:
         tasks.create_task(pump(engine.stdin, book, key))

@@ -135,8 +135,32 @@ class USFeed(unittest.TestCase):
         )
         data = json.loads(proc.stdout.splitlines()[0])
         self.assertEqual(data["market_count"], 2)
-        self.assertEqual(len(data["strategies"]), 4)
-        self.assertEqual(sum(row["final_equity_usd"] for row in data["strategies"]), 4000)
+        count = len(data["strategies"])
+        self.assertTrue(1 <= count <= 10)
+        self.assertEqual(sum(row["final_equity_usd"] for row in data["strategies"]), 1000 * count)
+
+    def test_archive_stream_captures_actual_simulator_fill(self):
+        from daemon import Book
+
+        book = Book("TEST")
+        events = [book.parse(snapshot), book.parse(delta), book.parse(trade)]
+        events[0]["asks"][0]["size_micros"] = 100_000_000
+        events[1]["size_micros"] = 100_000_000
+        for event, t in zip(events, [1000, 1300, 1500]):
+            event.update(recv_ts_ms=t, exchange_ts_ms=t)
+        binary = os.getenv("ENGINE", str(Path(__file__).resolve().parents[1] / "engine/target/release/trading-engine"))
+        result = subprocess.check_output(
+            [binary, "paper-kalshi", "TEST"],
+            input="".join(json.dumps(e) + "\n" for e in events),
+            text=True,
+            env={"PAPER_ARCHIVE": "1"},
+        )
+        records = [json.loads(line) for line in result.splitlines()]
+        self.assertIn("roster", records[0])
+        fills = [r["fill"] for r in records if "fill" in r]
+        self.assertEqual(len(fills), 1)
+        self.assertEqual(fills[0]["strategy_id"], "inventory-mm")
+        self.assertEqual(fills[0]["qty_micros"], 5000000)
 
     def test_stale_book_cannot_fill(self):
         from daemon import route
@@ -148,3 +172,36 @@ class USFeed(unittest.TestCase):
         events = route(books, self.trade)
         self.assertEqual([e["kind"] for e in events], ["market_status"])
         self.assertEqual(events[0]["status"], "halted")
+
+
+class Persistence(unittest.TestCase):
+    def test_session_retirement_and_private_fills(self):
+        from daemon import Archive
+        import tempfile
+        import sqlite3
+        from contextlib import closing
+
+        with tempfile.TemporaryDirectory() as root:
+            path = Path(root) / "current.json"
+            old = Archive(path, 1000)
+            old.record({"roster": [{"id": "old"}], "markets": ["private-market"]})
+            old.record(
+                {"fill": {"strategy_id": "old", "fill_ts_ms": 1100, "market_id": "private-market", "qty_micros": 100}}
+            )
+            self.assertFalse(path.exists())
+
+            def report(name, ts):
+                return {"as_of_ms": ts, "source": "paper", "strategies": [{"strategy_id": name, "net_pnl_usd": -1}]}
+
+            old.record(report("old", 1200))
+            old.record(report("old", 1500))
+            new = Archive(path, 2000)
+            new.record({"roster": [{"id": "old", "retired_reason": "redundant"}, {"id": "new"}]})
+            new.record(report("new", 2100))
+            old.record(report("old", 2300))
+            self.assertEqual(json.loads(path.read_text())["started_ms"], 2000)
+            self.assertNotIn("private-market", path.read_text())
+            with closing(sqlite3.connect(new.db)) as db:
+                self.assertEqual(db.execute("SELECT COUNT(*) FROM sessions").fetchone()[0], 2)
+                self.assertEqual(db.execute("SELECT COUNT(*) FROM performance").fetchone()[0], 2)
+                self.assertEqual(db.execute("SELECT strategy,ts FROM fills").fetchall(), [("old", 1100)])

@@ -5,7 +5,7 @@ use trading_engine::simulator::SimulatorConfig;
 use trading_engine::strategies::{InventoryAwareMarketMaker, VolumeBreakoutBaseline};
 use trading_engine::types::{Exchange, MarketEvent, MarketMetadata, PolymarketIntlCategory};
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use trading_engine::engine::{Strategy, StrategyContext};
 use trading_engine::types::{ExecutionEvent, OrderCommand};
 
@@ -45,24 +45,101 @@ impl Forecaster {
     }
 }
 
+const ROSTER: &str = include_str!("roster.json");
+const MAX_ACTIVE: usize = 10;
+
+#[derive(serde::Deserialize, Clone, Copy, PartialEq)]
+#[serde(rename_all = "snake_case")]
+enum Kind {
+    Maker,
+    Breakout,
+}
+
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Entry {
+    id: String,
+    kind: Kind,
+    #[serde(default)]
+    horizons_ms: Vec<i64>,
+    retired_reason: Option<String>,
+}
+
+fn active_entries(raw: &str) -> io::Result<Vec<Entry>> {
+    let entries: Vec<Entry> = serde_json::from_str(raw)?;
+    let mut ids = HashSet::new();
+    let mut active = Vec::new();
+    for entry in entries {
+        if entry.id.is_empty()
+            || entry.id.len() > 64
+            || !entry
+                .id
+                .bytes()
+                .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == b'-')
+            || !ids.insert(entry.id.clone())
+            || entry
+                .retired_reason
+                .as_ref()
+                .is_some_and(|s| s.trim().is_empty())
+        {
+            return Err(io::Error::other("invalid or duplicate strategy identity"));
+        }
+        if entry.retired_reason.is_some() {
+            continue;
+        }
+        let horizons = &entry.horizons_ms;
+        if horizons.len() > 4
+            || (entry.kind == Kind::Breakout && !horizons.is_empty())
+            || horizons.iter().any(|h| !(5000..=900000).contains(h))
+            || horizons.windows(2).any(|w| w[0] >= w[1])
+        {
+            return Err(io::Error::other("invalid strategy horizons"));
+        }
+        active.push(entry);
+    }
+    if !(1..=MAX_ACTIVE).contains(&active.len()) {
+        return Err(io::Error::other("expected 1 to 10 active paper strategies"));
+    }
+    Ok(active)
+}
+
+#[derive(Default)]
+struct Signals(Vec<(i64, Forecaster)>);
+
+impl Signals {
+    fn width(&mut self, now: i64, mid: i64, x: [f64; 3]) -> i64 {
+        let sum: i64 = self
+            .0
+            .iter_mut()
+            .map(|(h, m)| m.observe(now, *h, mid, x))
+            .sum();
+        if self.0.is_empty() || self.0.iter().any(|(_, m)| m.samples < 30) {
+            10_000
+        } else {
+            sum / self.0.len() as i64
+        }
+    }
+}
+
 struct Universe {
     id: String,
-    horizon: i64,
-    makers: HashMap<String, (InventoryAwareMarketMaker, Forecaster)>,
+    archive: bool,
+    makers: HashMap<String, (InventoryAwareMarketMaker, Signals)>,
     breakouts: HashMap<String, VolumeBreakoutBaseline>,
 }
 
 impl Universe {
-    fn slot(id: &str, horizon: i64, markets: &[MarketMetadata]) -> StrategySlot {
+    fn slot(entry: &Entry, markets: &[MarketMetadata], archive: bool) -> StrategySlot {
+        let id = entry.id.as_str();
         let mut strategy = Self {
             id: id.into(),
-            horizon,
+            archive,
             makers: HashMap::new(),
             breakouts: HashMap::new(),
         };
         for market in markets {
             let ticker = market.market_id.clone();
-            if id == "breakout-baseline" {
+            if entry.kind == Kind::Breakout {
                 strategy.breakouts.insert(
                     ticker.clone(),
                     VolumeBreakoutBaseline::new(
@@ -88,7 +165,13 @@ impl Universe {
                             30.0,
                             10_000,
                         ),
-                        Forecaster::default(),
+                        Signals(
+                            entry
+                                .horizons_ms
+                                .iter()
+                                .map(|h| (*h, Forecaster::default()))
+                                .collect(),
+                        ),
                     ),
                 );
             }
@@ -112,10 +195,12 @@ impl Strategy for Universe {
             return strategy.on_market_event(event, ctx);
         }
         let (maker, model) = self.makers.get_mut(id).unwrap();
-        if self.horizon > 0 {
+        if !model.0.is_empty() {
             let book = &ctx.books[id];
             if matches!(event, MarketEvent::MarketStatus { .. }) {
-                model.pending = None;
+                for (_, m) in &mut model.0 {
+                    m.pending = None;
+                }
             } else if matches!(
                 event,
                 MarketEvent::BookSnapshot { .. } | MarketEvent::BookDelta { .. }
@@ -126,13 +211,18 @@ impl Strategy for Universe {
                     book.top_imbalance(3).unwrap_or_default().abs(),
                     (book.spread_micros().unwrap_or_default() as f64 / 50_000.0).min(1.0),
                 ];
-                maker.set_paper_width(model.observe(ctx.now_ms, self.horizon, mid, x));
+                maker.set_paper_width(model.width(ctx.now_ms, mid, x));
             }
         }
         maker.on_market_event(event, ctx)
     }
 
     fn on_execution_event(&mut self, event: &ExecutionEvent, ctx: &StrategyContext<'_>) {
+        if self.archive
+            && let ExecutionEvent::Fill(fill) = event
+        {
+            println!("{}", serde_json::json!({"fill":fill}));
+        }
         if let ExecutionEvent::Fill(fill) = event
             && let Some(strategy) = self.breakouts.get_mut(&fill.market_id)
         {
@@ -141,7 +231,17 @@ impl Strategy for Universe {
     }
 
     fn training_samples(&self) -> u64 {
-        self.makers.values().map(|(_, model)| model.samples).sum()
+        self.makers
+            .values()
+            .map(|(_, model)| {
+                model
+                    .0
+                    .iter()
+                    .map(|(_, m)| m.samples)
+                    .min()
+                    .unwrap_or_default()
+            })
+            .sum()
     }
 }
 
@@ -181,14 +281,21 @@ pub fn run_markets(
         )
         .collect();
 
-    let mut strategies = vec![
-        Universe::slot("inventory-mm", 0, &markets),
-        Universe::slot("breakout-baseline", 0, &markets),
-    ];
-    if learn {
-        for (id, horizon) in [("adaptive-30s", 30_000), ("adaptive-2m", 120_000)] {
-            strategies.push(Universe::slot(id, horizon, &markets));
-        }
+    let archive = std::env::var_os("PAPER_ARCHIVE").is_some();
+    let raw = if learn {
+        ROSTER
+    } else {
+        r#"[{"id":"inventory-mm","kind":"maker"},{"id":"breakout-baseline","kind":"breakout"}]"#
+    };
+    let strategies = active_entries(raw)?
+        .iter()
+        .map(|entry| Universe::slot(entry, &markets, archive))
+        .collect();
+    if archive {
+        println!(
+            "{}",
+            serde_json::json!({"roster":serde_json::from_str::<serde_json::Value>(raw)?, "markets":markets})
+        );
     }
     let count = markets.len();
     let mut last = HashMap::new();
@@ -235,6 +342,42 @@ pub fn run_markets(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn roster_enforces_capacity_retirement_and_unique_ids() {
+        assert!(active_entries(ROSTER).is_ok());
+        let mut rows: Vec<_> = (0..11)
+            .map(|i| serde_json::json!({"id":format!("test-{i}"),"kind":"maker"}))
+            .collect();
+        assert!(active_entries(&serde_json::to_string(&rows).unwrap()).is_err());
+        rows[0]["retired_reason"] = "redundant signal".into();
+        assert_eq!(
+            active_entries(&serde_json::to_string(&rows).unwrap())
+                .unwrap()
+                .len(),
+            10
+        );
+        rows[1]["id"] = "test-0".into();
+        assert!(active_entries(&serde_json::to_string(&rows).unwrap()).is_err());
+    }
+
+    #[test]
+    fn composite_uses_one_width_after_all_signals_are_ready() {
+        let mut model = Signals(vec![
+            (
+                30000,
+                Forecaster {
+                    weights: [2., 0., 0.],
+                    samples: 30,
+                    ..Default::default()
+                },
+            ),
+            (120000, Forecaster::default()),
+        ]);
+        assert_eq!(model.width(0, 500000, [1., 0., 0.]), 10000);
+        model.0[1].1.samples = 30;
+        assert_eq!(model.width(1, 500000, [1., 0., 0.]), 15000);
+    }
 
     #[test]
     fn forecasts_only_learn_mature_labels_and_skip_gaps() {
