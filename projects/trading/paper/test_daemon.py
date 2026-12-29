@@ -144,6 +144,8 @@ class USFeed(unittest.TestCase):
             for report in replay["scenarios"].values():
                 self.assertEqual(report["source"], "historical")
                 self.assertEqual(report["as_of_ms"], 7000)
+                for row in report["strategies"]:
+                    self.assertLessEqual(row["extra_cost_pnl_usd"], row["net_pnl_usd"])
         data = json.loads(proc.stdout.splitlines()[0])
         self.assertEqual(data["market_count"], 2)
         count = len(data["strategies"])
@@ -258,3 +260,17 @@ class HistoricalCapture(unittest.TestCase):
             report, = summaries(directory, {"maker"})
             self.assertEqual(report["scenarios"]["base"], {"maker": {"fill_count": 4}})
             self.assertNotIn("private", json.dumps(report))
+
+    def test_audit_marks_reversals_and_missing_evidence(self):
+        from experiments import audit
+
+        base = dict(net_pnl_usd=105, completed_episodes=40, extra_cost_pnl_usd=-1)
+        result = audit({
+            "base": {"maker": base},
+            "param_minus": {"maker": dict(base, net_pnl_usd=-2)},
+            "param_plus": {"maker": dict(base, completed_episodes=0)},
+        }, 10, 3600010)
+        self.assertEqual(result["maker"], [
+            "inspect_profit", "cost_sensitive", "param_minus_reversal",
+            "param_plus_inconclusive", "slow_inconclusive",
+        ])

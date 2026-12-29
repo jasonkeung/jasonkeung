@@ -17,6 +17,10 @@ from .strategies import ACTIVE
 def evaluate(frames, costs, rules=Rules()):
     scenarios = {
         "base": (costs, rules),
+        "param_minus": (costs, replace(rules, coverage_pct=max(1, (rules.coverage_pct * 9 + 5) // 10))),
+        "param_plus": (costs, replace(rules, coverage_pct=min(100, (rules.coverage_pct * 11 + 5) // 10))),
+        "higher_cost": (replace(costs, buy_bps=min(10000, costs.buy_bps + 100),
+                                sell_bps=min(10000, costs.sell_bps + 100)), rules),
         "zero_residual": (Costs(0, 0, 0, 0), rules),
         "slower_transfer": (costs, replace(rules, transfer_hours=min(rules.transfer_hours + 12, rules.entry_min_hours - rules.deadline_hours - 1))),
         "earlier_entry": (costs, replace(rules, clock_hours=rules.entry_max_hours)),
@@ -29,6 +33,8 @@ def evaluate(frames, costs, rules=Rules()):
     events = set()
     for raw in frames:
         frame = replace(store.unpack(raw), clock_retired=False, active=ACTIVE)  # Keep timing as an offline control.
+        if any(book.observed > frame.at for book in frame.books):
+            raise ValueError("future observation in replay")
         digest.update(raw.encode() + b"\n")
         count += 1
         first = first or frame.at
@@ -133,7 +139,10 @@ def summaries(name):
         try:
             data = json.loads(path.read_bytes())
             scenarios = {}
-            for key in ("base", "zero_residual", "slower_transfer", "earlier_entry", "later_entry"):
+            for key in ("base", "zero_residual", "slower_transfer", "earlier_entry", "later_entry",
+                        "higher_cost", "param_minus", "param_plus"):
+                if key not in data["scenarios"]:
+                    continue
                 rows = data["scenarios"][key]["reports"]
                 scenarios[key] = {
                     "ticket-" + strategy: {
@@ -149,6 +158,7 @@ def summaries(name):
                 start_ms=int(instant(data["first"]).timestamp() * 1000),
                 end_ms=int(instant(data["last"]).timestamp() * 1000),
                 scenarios=scenarios,
+                audit=audit(scenarios),
                 **{k: data[k] for k in ("events", "frames", "confirmed_frames") if type(data.get(k)) is int},
             )
             json.dumps(result, allow_nan=False)
@@ -156,3 +166,29 @@ def summaries(name):
         except (OSError, ValueError, KeyError, TypeError, AttributeError, OverflowError):
             continue
     return []
+
+
+def audit(scenarios):
+    result = {}
+    for key, base in scenarios["base"].items():
+        if key == "ticket-cash":
+            continue
+        pnl = base.get("pnl_usd", 0)
+        closed = base.get("sold", 0) + base.get("expired", 0)
+        flags = []
+        if closed < 30:
+            flags.append("sparse_closes")
+        if base.get("inventory"):
+            flags.append("open_inventory")
+        if pnl <= 0:
+            flags.append("nonpositive")
+        elif pnl >= 100 or not closed or base.get("max_drawdown_usd") == 0:
+            flags.append("inspect_profit")
+        for variant in ("param_minus", "param_plus", "higher_cost", "slower_transfer"):
+            row = scenarios.get(variant, {}).get(key, {})
+            if "pnl_usd" not in row or not (row.get("sold") or row.get("expired")):
+                flags.append(variant + "_inconclusive")
+            elif pnl > 0 and row["pnl_usd"] <= 0:
+                flags.append(variant + "_reversal")
+        result[key] = flags
+    return result

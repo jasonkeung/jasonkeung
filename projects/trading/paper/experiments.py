@@ -8,7 +8,7 @@ import subprocess
 import threading
 import time
 
-SCENARIOS = ("base", "slow", "probabilistic", "optimistic")
+SCENARIOS = ("base", "slow", "probabilistic", "optimistic", "param_minus", "param_plus")
 ENGINE = "/app/trading-engine"
 MAX_BYTES = 64 * 1024 * 1024
 WINDOW_MS = 2 * 3600_000
@@ -124,18 +124,49 @@ def summaries(root, ids):
                 continue
             scenarios = {}
             for key in SCENARIOS:
+                if key not in report["scenarios"]:
+                    continue
                 rows = report["scenarios"][key]["strategies"]
                 scenarios[key] = {
                     row["strategy_id"]: {
                         field: row[field] for field in (
-                            "net_pnl_usd", "fill_count", "completed_episodes",
+                            "net_pnl_usd", "extra_cost_pnl_usd", "fill_count", "completed_episodes",
                             "max_drawdown_pct", "total_submitted_orders", "fees_paid_usd",
                         ) if type(row.get(field)) in (int, float)
                     } for row in rows if row["strategy_id"] in ids
                 }
-            item = dict(start_ms=start, end_ms=end, scenarios=scenarios)
+            item = dict(start_ms=start, end_ms=end, scenarios=scenarios, audit=audit(scenarios, start, end))
             json.dumps(item, allow_nan=False)
             output.append(item)
         except (OSError, ValueError, KeyError, TypeError, AttributeError):
             continue
     return output
+
+
+def audit(scenarios, start, end):
+    """Exploratory vetoes only. Episodes may be highly correlated."""
+    result = {}
+    for key, base in scenarios["base"].items():
+        flags = []
+        pnl = base.get("net_pnl_usd", 0)
+        closed = base.get("completed_episodes", 0)
+        if start is None or end - start < 3600000:
+            flags.append("short_or_unknown_window")
+        if closed < 30:
+            flags.append("sparse_closes")
+        if pnl <= 0:
+            flags.append("nonpositive")
+        elif pnl >= 100 or not closed or base.get("max_drawdown_pct") == 0:
+            flags.append("inspect_profit")
+        if "extra_cost_pnl_usd" not in base:
+            flags.append("cost_untested")
+        elif pnl > 0 and base["extra_cost_pnl_usd"] <= 0:
+            flags.append("cost_sensitive")
+        for variant in ("param_minus", "param_plus", "slow"):
+            row = scenarios.get(variant, {}).get(key, {})
+            if "net_pnl_usd" not in row or not row.get("completed_episodes"):
+                flags.append(variant + "_inconclusive")
+            elif pnl > 0 and row["net_pnl_usd"] <= 0:
+                flags.append(variant + "_reversal")
+        result[key] = flags
+    return result

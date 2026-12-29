@@ -112,6 +112,18 @@ class ExperimentStore:
     def record_holdout_access(self, trial_id: int, dataset_slice: str) -> int:
         """Commit before opening the holdout. Reuse the ID for scenarios on that read."""
         with self._conn:
+            self._conn.execute("BEGIN IMMEDIATE")
+            if not self._conn.execute(
+                """SELECT 1 FROM execution_runs JOIN candidate_trials USING(trial_id)
+                   WHERE trial_id=? AND split_kind='validation' AND status='running'""", (trial_id,)
+            ).fetchone():
+                raise ValueError("validate before opening a holdout")
+            if self._conn.execute(
+                """SELECT 1 FROM holdout_access WHERE dataset_slice=? OR trial_id=?
+                   UNION ALL SELECT 1 FROM execution_runs WHERE dataset_slice=?""",
+                (dataset_slice, trial_id, dataset_slice),
+            ).fetchone():
+                raise ValueError("slice already seen or trial already unsealed")
             return self._conn.execute(
                 """INSERT INTO holdout_access
                 (trial_id,dataset_slice,accessed_at_iso) VALUES (?,?,?)""",
@@ -134,6 +146,18 @@ class ExperimentStore:
             )
             if not changed.rowcount:
                 raise ValueError("unknown or closed trial")
+            if run.split_kind != "holdout" and self._conn.execute(
+                "SELECT 1 FROM holdout_access WHERE trial_id=? OR dataset_slice=?",
+                (run.trial_id, run.dataset_slice),
+            ).fetchone():
+                raise ValueError("cannot tune after holdout access or reuse a holdout")
+            if self._conn.execute(
+                """SELECT 1 FROM execution_runs WHERE
+                   (data_fingerprint=? AND (split_kind='holdout' OR ?='holdout') AND access_id IS NOT ?)
+                   OR (access_id=? AND data_fingerprint<>?)""",
+                (run.data_fingerprint, run.split_kind, run.access_id, run.access_id, run.data_fingerprint),
+            ).fetchone():
+                raise ValueError("holdout fingerprint conflict")
             return self._conn.execute(
                 """INSERT INTO execution_runs
                 (trial_id,dataset_slice,data_fingerprint,split_kind,queue_model,latency_ms,

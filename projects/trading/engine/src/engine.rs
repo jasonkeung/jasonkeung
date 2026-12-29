@@ -382,7 +382,7 @@ impl ResearchEngine {
             .iter()
             .zip(&self.runtimes)
             .map(|(r, runtime)| {
-                serde_json::json!({
+                let mut row = serde_json::json!({
                     "strategy_id": r.strategy_id,
                     "halted": runtime.halted,
                     "training_samples": runtime.strategy.training_samples(),
@@ -397,7 +397,15 @@ impl ResearchEngine {
                     "total_submitted_orders": r.total_submitted_orders,
                     "win_rate": r.win_rate,
                     "completed_episodes": r.completed_episodes,
-                })
+                });
+                if matches!(source, DashboardSource::Historical) {
+                    row["extra_cost_pnl_usd"] = serde_json::json!(
+                        r.net_pnl_usd
+                            - r.rebates_earned_usd
+                            - 0.01 * (r.maker_volume_usd + r.taker_volume_usd)
+                    );
+                }
+                row
             })
             .collect();
         serde_json::json!({"source": source, "as_of_ms": self.last_ts_ms, "strategies": strategies})
