@@ -12,6 +12,7 @@ A small monorepo for a private media library, six games, and the Design Field Gu
 | [`projects/boat-t3`](projects/boat-t3) | Create and reconnect Boat sandboxes with T3 Connect or SSH |
 | `projects/usage-bar` | Native macOS menu bar app for ChatGPT and Antigravity usage limits |
 | `projects/content` | Short-form video factory (Remotion, Three.js/Canvas, procedural audio, and optional OpenRouter polish) |
+| [`projects/trading`](projects/trading) | Prediction market trading research, queue-aware order-book replay, and paper-trading engine |
 | `packages/design-system` | Shared theme tokens and React UI primitives |
 
 ## Run locally

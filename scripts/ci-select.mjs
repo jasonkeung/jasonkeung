@@ -3,7 +3,7 @@ import { appendFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
 
-const linuxJobs = ['lint', 'web', 'media', 'content', 'mcp', 'inference'];
+const linuxJobs = ['lint', 'web', 'media', 'content', 'mcp', 'inference', 'trading'];
 const images = {
   image_web: { service: 'web', dockerfile: 'projects/site/web/Dockerfile', context: '.' },
   image_api: { service: 'api', dockerfile: 'projects/media/backend/Dockerfile', context: 'projects/media/backend' },
@@ -54,6 +54,8 @@ export function selectJobs(changedFiles, { eventName, forceAll = false } = {}) {
       add(['lint', 'inference', 'image_inference']);
     } else if (file.startsWith('projects/content/')) {
       add(['lint', 'content']);
+    } else if (file.startsWith('projects/trading/')) {
+      add(['lint', 'trading']);
     } else {
       add(allLinux);
     }

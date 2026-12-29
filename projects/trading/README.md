@@ -1,0 +1,124 @@
+# Prediction Market Trading Research Engine
+
+A quantitative research, order-book replay, and paper-trading experimentation engine for US-accessible prediction markets (**Polymarket US**, **Kalshi**) with **Polymarket International** as a read-only pricing signal.
+
+Built with a **Rust execution & replay core (`engine/`)** and a **Python research, DuckDB Parquet, & statistics layer (`research/`)**.
+
+> **Paper trading & research only.** This repository contains **zero live order-submission code**. Polymarket US has **no retail sandbox** and **no documented read-only API keys**—every authenticated Polymarket US key can place real-money orders. Keep real-money execution physically separated from research infrastructure until a strategy clears all out-of-sample and forward paper-trading gates.
+
+## Architecture
+
+Unified Rust core consuming interchangeable data sources (`trait MarketEventSource`):
+
+```text
+Historical Parquet (DuckDB stream) ──┐
+                                     ├──▶ MarketEvent Interface
+Live WebSocket Feeds (Phase 1) ──────┘              │
+                                                    ▼
+                                         In-Memory L2 OrderBook
+                                                    │
+                                                    ▼
+                                      Strategy Engine (20+ isolated)
+                                        ▲           │
+                                        │           ▼ (risk + collateral check)
+                                        └── Execution Simulator
+                                            (latency PQ + 3 queue models + fees)
+                                                    │
+                                                    ▼
+                                    Virtual Portfolios & Performance Analytics
+                                          (markouts, DSR, SQLite registry)
+```
+
+- **Why Rust for `engine/`:** Multi-million events/sec tick replay, zero GC pauses, `BTreeMap` order books, `BinaryHeap` event-time latency queue, exact `i64` fixed-point arithmetic, and ~50 MB RAM footprint for Coolify deployment on `jason-vps` (4 vCPU / 8 GB RAM).
+- **Why Python for `research/`:** Native DuckDB remote/local Parquet querying (without importing terabytes into a database), SQLite experiment tracking (recording every trial for Deflated Sharpe), statistical promotion gates, and seamless interop with `pmdata.dev`, `Synpath`, `Jon-Becker`, and `pm-hftbacktest`.
+
+## Executive Verdict (Skeptical Assessment)
+
+Can a solo software engineer discover repeatable alpha here? **Possibly in narrow, capacity-constrained niches—very unlikely via high-frequency market making or viral breakout bots.**
+
+1. **The viral 111x tweet ($133.70 → $14,880 in 8h) should be treated as noise/marketing**, not a prior. Buying 1-hour breakouts as a taker on Polymarket US after December 31, 2026 costs **$3.48 per 100 contracts round-trip at 50¢** (`Θ = 0.0695`)—meaning you need >3.5¢ of pure directional edge *plus* spread and slippage just to break even.
+2. **Where a solo engineer has a realistic shot:**
+   - **Cross-exchange lead-lag using passive maker quotes** (highest expected research value).
+   - **Related-market & structural mispricing** (second highest).
+   - **Passive market making in mid-tier/niche markets** (conditional—on liquid top markets you compete against Tier 4 institutional makers earning up to 15% rebates while you earn 0%).
+3. **Critical NYC regulatory risk (verified Dec 29, 2026):** NY AG Letitia James and Gov. Kathy Hochul sued Polymarket US (QCX LLC) in September 2026 seeking an injunction under NY gambling law; Polymarket countersued in federal court. Kalshi is under a NY court TRO restricting sports contracts to users 21+. Both platforms remain accessible for now after initial TRO denials, but **New York geo-blocking is a live tail risk**. Verify live KYC/state eligibility before ever funding capital.
+
+## Repository Structure
+
+```text
+projects/trading/
+├── README.md
+├── docs/
+│   ├── research-verification.md         # Verified APIs, fees, volumes, NY law, OSS ecosystem
+│   ├── strategy-and-alpha-evaluation.md # Skeptical alpha assessment, ranked strategies, promotion gates
+│   ├── architecture-and-simulator.md    # Unified MarketEventSource architecture & L2 queue math
+│   └── datasets-and-roadmap.md          # Verified datasets, DuckDB streaming, Phases 0–5 roadmap
+├── engine/                              # Rust core crate (`trading-engine`)
+│   ├── Cargo.toml
+│   ├── Cargo.lock
+│   └── src/
+│       ├── types.rs                     # Fixed-point i64 PriceMicros/QtyMicros/UsdMicros, MarketEventSource
+│       ├── fees.rs                      # Exact Polymarket US (straight+combo), Kalshi (accumulator), Poly Int'l
+│       ├── orderbook.rs                 # BTreeMap L2 orderbook, snapshot+delta, gap/cross guard, YES/NO mirror
+│       ├── simulator.rs                 # BinaryHeap latency queue + 3 queue models (conservative/prob/optimistic)
+│       ├── portfolio.rs                 # Binary collateral accounting, realized/unrealized P&L, settlement
+│       ├── analytics.rs                 # P&L, drawdown, Sharpe/Sortino, 1s–15m markouts, adverse selection
+│       ├── engine.rs                    # Multi-strategy deterministic replay runner + pre-trade risk manager
+│       ├── strategies.rs                # Cross-exchange lead-lag, inventory-aware MM, breakout baseline
+│       ├── sources.rs                   # VecEventSource, NdjsonReplaySource (DuckDB stream), synthetic demo
+│       └── main.rs                      # CLI: `replay-demo`, `replay-ndjson <path>`, `bench`
+└── research/                            # Python 3.12+ quant & data pipeline (`uv`)
+    ├── pyproject.toml
+    ├── uv.lock
+    ├── src/trading_research/
+    │   ├── snapshots.py                 # Keyless read-only REST snapshotters (Poly US, Kalshi, Poly Int'l)
+    │   ├── parquet_bridge.py            # DuckDB Parquet -> normalized MarketEvent NDJSON stream
+    │   ├── experiment_store.py          # SQLite experiment registry (tracks all trials for DSR)
+    │   ├── stats.py                     # Clustered t-stat, Deflated Sharpe Ratio, Gate A/B evaluator
+    │   └── cli.py                       # CLI: `snapshot-live`, `export-parquet`, `evaluate-gate`
+    └── tests/
+        └── test_research.py             # DuckDB Parquet bridge, SQLite registry, stats, snapshot tests
+```
+
+## Quick Start
+
+### Rust Core Engine
+```sh
+# Run unit & invariant tests
+cargo test --manifest-path projects/trading/engine/Cargo.toml
+
+# Run deterministic multi-strategy replay across conservative / probabilistic / optimistic queue models
+cargo run --release --manifest-path projects/trading/engine/Cargo.toml -- replay-demo
+
+# Benchmark single-core replay throughput (events/sec)
+cargo run --release --manifest-path projects/trading/engine/Cargo.toml -- bench
+```
+
+### Python Research Layer (`uv`)
+```sh
+# Install dependencies from lockfile and run tests
+uv sync --locked --project projects/trading/research
+uv run --locked --directory projects/trading/research python -m pytest
+
+# Fetch live, keyless, read-only public market snapshots (Kalshi, Polymarket US, Polymarket Int'l)
+uv run --locked --project projects/trading/research trading-research snapshot-live
+```
+
+## Documentation Index
+
+- **[Independent Verification Report](docs/research-verification.md)** — Verified fee formulas, API endpoints, December 31, 2026 promo expiration, sub-cent ticks, NY legal risk, volume methodology distortions, and open-source ecosystem audit.
+- **[Alpha Evaluation & Objective Promotion Criteria](docs/strategy-and-alpha-evaluation.md)** — Honest assessment of alpha odds, ranked research priorities, failure modes, and strict quantitative go/no-go gates.
+- **[Technical Architecture & Queue-Aware Simulator Spec](docs/architecture-and-simulator.md)** — Unified Rust + Python design, `jason-vps` Coolify & storage plan, and full L2 queue modeling specification.
+- **[Datasets & Phased Implementation Plan](docs/datasets-and-roadmap.md)** — Verified free/low-cost datasets (`pmdata.dev`, `Synpath`, `KalshiEye`, `Joseph3222/polymarket-orderbook`, `Jon-Becker`), DuckDB remote streaming, and Phases 0–5 roadmap.
+
+## Public dashboard
+
+[Paper trading](https://jasonkeung.com/trading) compares independent simulated portfolios. Each row shows cumulative results since that strategy started. Select a strategy to see execution costs and round trips. The page polls `/trading/current.json` every 30 seconds. The timestamp tracks the latest exchange event. Results older than two minutes or retained through a refresh failure are marked as last known.
+
+Until a paper runner publishes data, nginx returns HTTP 204 and the site shows the labeled conservative synthetic replay. Regenerate the example from the repository root with
+
+```sh
+cargo run -q --manifest-path projects/trading/engine/Cargo.toml -- dashboard-demo > projects/site/web/src/trading/demo.json
+```
+
+For a future live paper runner, capture `engine.dashboard(DashboardSource::Paper)` after receiving events, without calling `finish()`. Send the snapshot to a background writer and atomically rename its temporary file to `current.json` on the same volume. Mount the directory read-only at `/var/lib/trading` in the Coolify web container. Only this exact file is served. Its contents are public, so use public strategy aliases and never publish raw replay summaries, positions, or credentials. The runner and volume are not provisioned by this change.

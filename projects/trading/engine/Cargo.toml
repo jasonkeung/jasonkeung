@@ -1,0 +1,9 @@
+[package]
+name = "trading-engine"
+version = "0.1.0"
+edition = "2024"
+description = "Prediction market order-book replay, queue-aware execution simulator, and multi-strategy paper-trading engine"
+
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"

@@ -27,3 +27,7 @@ projects/content/studio/public/audio/vo/
 projects/content/studio/public/audio/career-vo/
 projects/content/studio/public/audio/pigeonhole/
 projects/content/studio/public/experiment/
+
+# Trading research engine build artifacts & local data
+projects/trading/engine/target/
+projects/trading/data/
