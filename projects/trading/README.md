@@ -6,6 +6,10 @@ Built with a **Rust execution & replay core (`engine/`)** and a **Python researc
 
 > **Paper trading & research only.** This repository contains **zero live order-submission code**. Polymarket US has **no retail sandbox** and **no documented read-only API keys**—every authenticated Polymarket US key can place real-money orders. Keep real-money execution physically separated from research infrastructure until a strategy clears all out-of-sample and forward paper-trading gates.
 
+## Ticket resale research
+
+The [NYC ticket paper runner](docs/ticket-paper.md) uses the Python research environment and a separate whole-ticket simulator. It can discover events, capture read-only Tickr quotes, journal simulated portfolios and replay local archives. Try the offline synthetic example with `uv run --locked --project projects/trading/research trading-research tickets demo`. Live capture defaults to observation only.
+
 ## Architecture
 
 Unified Rust core consuming interchangeable data sources (`trait MarketEventSource`):
