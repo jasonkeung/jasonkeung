@@ -95,3 +95,9 @@ SQL
 ```
 
 Before tuning, reserve later events for validation and an untouched forward period. Split by event and exclude overlapping windows. Compare cash, clock, pressure and confirmed on the same captured frames. Track independent events, coverage, cancellations, fill count, unsold fraction, realized and marked P&L, maximum drawdown and fee sensitivity. Repeat with higher fees, longer delays and longer transfer locks. Record hypotheses, source availability, failures and decisions privately. Sparse fills or a profitable synthetic demo provide no evidence of an edge.
+
+## Coolify pilot
+
+Build the research directory with its Dockerfile. Mount a dedicated named volume at /data, with no domain or published host port. Use one replica and stop the old writer before starting a replacement. The NYC stress pilot assumes individually transferable tickets and the synthetic demo costs. It uses a separate run name, nyc-stress-v1. Changing costs or rules requires a new run name. The service polls up to 75 events every ten minutes after the previous poll finishes. Health indicates a recent successful or partially usable poll. Check usable book counts separately. Stop the Coolify application to pause. Keep the volume for restart.
+
+The optional ticket-news branch holds only an independent public news bibliography in projects/trading/news.json. No Tickr exports, event identifiers, research scores, positions or private settings belong there. Each item has artist, venue, date (NYC local start date), tag (sellout, artist-sellout, extra-release or disruption), published (ISO with offset), and source (public HTTPS citation). The service reads only this fixed JSON endpoint after a poll. It never follows citations. Unique artist, exact venue and date matches from the last 24 hours can affect the next poll. Missing or ambiguous evidence cannot confirm a buy. Replays use recorded flags. Treat a source correction as new evidence and never backdate it.
