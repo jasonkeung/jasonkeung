@@ -37,6 +37,7 @@ Before using or extending UI SDK primitives:
 - [jason-keung-design](.agents/skills/jason-keung-design/SKILL.md) applies when designing, implementing, or reviewing shared UI.
 - [no-comments](.agents/skills/no-comments/SKILL.md) audits a scoped diff for redundant comments, unsafe suppressions, and constraints the code could enforce.
 - [correct](.agents/skills/correct/SKILL.md) addresses recurring mistakes with architecture, types, actionable lint checks, or behavioral tests.
+- [test-hygiene](.agents/skills/test-hygiene/SKILL.md) applies when writing, reviewing, pruning, or speeding up tests.
 - [blast-radius](.agents/skills/blast-radius/SKILL.md) traces what a change could break across boundaries and tests the claim its safety depends on.
 - [typescript-best-practices](.agents/skills/typescript-best-practices/SKILL.md) applies whenever you read or edit `.ts` or `.tsx` files.
 - [boat-t3](.agents/skills/boat-t3/SKILL.md) creates, resumes, connects, stops, and troubleshoots Boat sandboxes for T3 Code.
