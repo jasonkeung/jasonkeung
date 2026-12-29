@@ -24,6 +24,10 @@ export function selectJobs(changedFiles, { eventName, forceAll = false } = {}) {
   if (forceAll || eventName === 'push' || eventName === 'merge_group') add(allLinux);
 
   for (const file of changedFiles) {
+    if (file === 'projects/trading/REVIEWER.md') {
+      add(['lint', 'trading']);
+      continue;
+    }
     if (file.startsWith('.github/workflows/') || file.startsWith('scripts/ci-select')) {
       add(allLinux);
     } else if (file.startsWith('.github/') || rootConfig.has(file)) {

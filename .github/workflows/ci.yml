@@ -43,6 +43,14 @@ jobs:
         with:
           node-version: '24'
           package-manager-cache: false
+      - name: Enforce trading reviewer boundaries from the base commit
+        if: github.event_name == 'pull_request' && startsWith(github.head_ref, 'trading-research/')
+        env:
+          CI_BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          CI_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          git show "$CI_BASE_SHA:scripts/trading-reviewer.mjs" > "$RUNNER_TEMP/reviewer.mjs"
+          node "$RUNNER_TEMP/reviewer.mjs"
       - run: node --test scripts/ci-select.test.mjs
       - id: select
         env:

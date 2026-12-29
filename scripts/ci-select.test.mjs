@@ -151,3 +151,25 @@ test('path order and duplicate paths do not affect outputs or matrix order', () 
   check(files, ['lint', 'media', 'web', 'image_web', 'image_worker', 'images'], ['web', 'worker']);
   assert.deepEqual(selectJobs(files), selectJobs([files[1], files[0], files[0]]));
 });
+
+test('reviewer can edit methods alone and cannot change the rules or escape trading', async () => {
+  const { checkReviewer } = await import('./trading-reviewer.mjs');
+  const path = 'projects/trading/REVIEWER.md';
+  const prompt = { path, mode: '100644' };
+  const file = { ...prompt, path: 'projects/trading/engine/src/roster.json' };
+  const base = readFileSync(path, 'utf8');
+  const [prefix, rest] = base.split('<!-- BEGIN REVIEW METHODS -->');
+  const edited = prefix + '<!-- BEGIN REVIEW METHODS -->\nRevised research procedure.\n<!-- END REVIEW METHODS -->\n';
+  assert.ok(rest);
+  checkReviewer([prompt], base, edited);
+  checkReviewer([file]);
+  for (const invalid of ['edit' + edited, edited + 'edit', edited + rest, prefix, edited.replace('Revised research procedure.', '')]) {
+    assert.throws(() => checkReviewer([prompt], base, invalid));
+  }
+  assert.throws(() => checkReviewer([file, prompt], base, edited));
+  for (const mode of ['120000', '100755', '000000']) assert.throws(() => checkReviewer([{ ...file, mode }]));
+  for (const bad of ['projects/trading/paper/daemon.py', '.github/workflows/ci.yml', 'projects/trading/engine/src/fees.rs']) {
+    assert.throws(() => checkReviewer([{ ...file, path: bad }]));
+  }
+  check([path], ['lint', 'trading']);
+});
