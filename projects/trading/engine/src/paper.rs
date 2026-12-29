@@ -124,16 +124,23 @@ impl Signals {
 struct Universe {
     id: String,
     archive: bool,
+    scale_pct: i64,
     makers: HashMap<String, (InventoryAwareMarketMaker, Signals)>,
     breakouts: HashMap<String, VolumeBreakoutBaseline>,
 }
 
 impl Universe {
-    fn slot(entry: &Entry, markets: &[MarketMetadata], archive: bool) -> StrategySlot {
+    fn slot(
+        entry: &Entry,
+        markets: &[MarketMetadata],
+        archive: bool,
+        scale_pct: i64,
+    ) -> StrategySlot {
         let id = entry.id.as_str();
         let mut strategy = Self {
             id: id.into(),
             archive,
+            scale_pct,
             makers: HashMap::new(),
             breakouts: HashMap::new(),
         };
@@ -146,7 +153,7 @@ impl Universe {
                         id.into(),
                         ticker,
                         3_600_000,
-                        1.5,
+                        1.5 * scale_pct as f64 / 100.0,
                         5.0,
                         20_000,
                         30_000,
@@ -159,7 +166,7 @@ impl Universe {
                         InventoryAwareMarketMaker::new(
                             id.into(),
                             ticker,
-                            10_000,
+                            100 * scale_pct,
                             200.0,
                             5.0,
                             30.0,
@@ -211,7 +218,7 @@ impl Strategy for Universe {
                     book.top_imbalance(3).unwrap_or_default().abs(),
                     (book.spread_micros().unwrap_or_default() as f64 / 50_000.0).min(1.0),
                 ];
-                maker.set_paper_width(model.width(ctx.now_ms, mid, x));
+                maker.set_paper_width(model.width(ctx.now_ms, mid, x) * self.scale_pct / 100);
             }
         }
         maker.on_market_event(event, ctx)
@@ -266,13 +273,13 @@ pub fn run_markets(
     exchange: Exchange,
     learn: bool,
 ) -> io::Result<()> {
-    run_config(specs, exchange, learn, None)
+    run_config(specs, exchange, learn, None, 100)
 }
 
 pub fn replay(specs: Vec<(String, i64, i64)>, scenario: &str) -> io::Result<()> {
     use trading_engine::types::QueueModel;
     let (queue_model, latency) = match scenario {
-        "base" => (QueueModel::Conservative, 120),
+        "base" | "param_minus" | "param_plus" => (QueueModel::Conservative, 120),
         "slow" => (QueueModel::Conservative, 500),
         "probabilistic" => (QueueModel::Probabilistic, 120),
         "optimistic" => (QueueModel::Optimistic, 120),
@@ -288,6 +295,11 @@ pub fn replay(specs: Vec<(String, i64, i64)>, scenario: &str) -> io::Result<()> 
             cancel_latency_ms: latency,
             ..Default::default()
         }),
+        match scenario {
+            "param_minus" => 90,
+            "param_plus" => 110,
+            _ => 100,
+        },
     )
 }
 
@@ -296,6 +308,7 @@ fn run_config(
     exchange: Exchange,
     learn: bool,
     replay: Option<SimulatorConfig>,
+    scale_pct: i64,
 ) -> io::Result<()> {
     let markets: Vec<_> = specs
         .into_iter()
@@ -323,7 +336,7 @@ fn run_config(
     };
     let strategies = active_entries(raw)?
         .iter()
-        .map(|entry| Universe::slot(entry, &markets, archive))
+        .map(|entry| Universe::slot(entry, &markets, archive, scale_pct))
         .collect();
     if archive {
         println!(

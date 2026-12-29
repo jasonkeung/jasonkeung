@@ -288,13 +288,22 @@ def test_registry(tmp_path):
         assert store.comparable_trial_sharpes("a_%", "train") == []
         with pytest.raises(ValueError):
             store.record_run(replace(run, split_kind="holdout"))
-        access = store.record_holdout_access(a, "d")
+        with pytest.raises(ValueError):
+            store.record_holdout_access(a, "d")
+        access = store.record_holdout_access(a, "final")
+        with pytest.raises(ValueError):
+            store.record_run(replace(run, dataset_slice="final", split_kind="holdout", access_id=access))
+        run = replace(run, dataset_slice="final", data_fingerprint="unseen")
         store.record_run(replace(run, split_kind="holdout", access_id=access))
         with pytest.raises(sqlite3.IntegrityError):
             store.record_run(replace(run, split_kind="holdout", trial_id=b, access_id=access))
         assert store.holdout_access_count(a) == 1
-        store.record_holdout_access(a, "d")
-        assert store.holdout_access_count(a) == 2 and store.holdout_access_count(b) == 0
+        for trial, label in ((a, "another"), (b, "final")):
+            with pytest.raises(ValueError):
+                store.record_holdout_access(trial, label)
+        with pytest.raises(ValueError):
+            store.record_run(replace(run, trial_id=b, dataset_slice="alias"))
+        assert store.holdout_access_count(a) == 1 and store.holdout_access_count(b) == 0
         store.set_trial_status(a, "completed")
         with pytest.raises(ValueError):
             store.record_run(replace(run, trial_id=c))

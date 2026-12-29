@@ -452,3 +452,21 @@ def test_private_metrics_are_filtered_and_converted_to_dollars():
     assert summary["scenarios"]["base"]["ticket-clock"]["fees_usd"] == 5.25
     assert not any(key in json.dumps(summary) for key in ("private", "rules", "costs", "sha256"))
     assert "cash" not in summary["scenarios"]["base"]["ticket-clock"]
+
+
+def test_audit_separates_unfilled_stress_from_losses_and_rejects_future_books():
+    from dataclasses import asdict
+    from trading_research.tickets.experiments import evaluate, audit
+
+    base = dict(pnl_usd=10, sold=2, inventory=1)
+    results = audit({
+        "base": {"ticket-pressure": base},
+        "higher_cost": {"ticket-pressure": dict(base, pnl_usd=-4)},
+        "param_plus": {"ticket-pressure": dict(base, sold=0)},
+    })
+    assert results["ticket-pressure"] == [
+        "sparse_closes", "open_inventory", "param_minus_inconclusive",
+        "param_plus_inconclusive", "higher_cost_reversal", "slower_transfer_inconclusive",
+    ]
+    with pytest.raises(ValueError, match="future observation"):
+        evaluate([json.dumps(asdict(frame(observed=BASE + HOUR)), default=datetime.isoformat)], FEES)

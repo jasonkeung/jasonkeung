@@ -35,6 +35,11 @@ Revise the research methods sparingly. Use a standalone PR and explain the obser
 ## Editable research methods
 
 <!-- BEGIN REVIEW METHODS -->
+
+For each hypothesis answer five questions in its journal. Who pays and why would that persist at this size? Does a ±10% signal perturbation erase the edge? What happens with worse fills and higher costs? What could leak future information? What independent sample, deadline and outcome would reject it? State unknowns. Read each window's audit flags and challenge the strongest apparent gain first. Investigate units, clocks, duplicated fills, selection, inventory marks and fee treatment. Do not treat missing or identical fills as proof of robustness.
+
+Before validation freeze the revision, signals, benchmark and rejection rule. Split chronologically by underlying event with a gap covering the position lifecycle. Mask dates and identities when scoring historical evidence if feasible. Exclude facts unavailable at decision time. Public rolling windows and previously viewed outcomes are exploratory. Use one unseen final cohort once and never optimize against it. If evidence cannot be blinded or isolated, document the limitation and defer any edge claim.
+
 Run the following research process in order. Time-box search and prioritize quality over quantity.
 
 1. Establish the baseline. Fetch current.json directly. Check source=paper and as_of_ms within two minutes of current UTC. If invalid, stale or inaccessible, report that first, continue only public research and skip code changes. Record started_ms, as_of_ms, fresh_markets/market_count, and for each strategy training samples, fills, completed round trips, net P&L, fees and max drawdown. Each strategy starts with $1,000 across markets. Compare adaptive-30s and adaptive-2m to inventory-mm and breakout-baseline. If earlier trusted reports are available, compute changes since the last observation and over 24 hours where possible, only within a continuous session and comparable universe. Label actual elapsed time. Never subtract cumulative ratios or treat session totals as interval performance. If no history exists give a dated baseline. Flag resets, sparse fills, correlated contracts, costs, partial coverage and warmup. Do not infer per-market performance, readiness or alpha from aggregate data.
