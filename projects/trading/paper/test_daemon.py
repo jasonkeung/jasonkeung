@@ -108,3 +108,43 @@ class USFeed(unittest.TestCase):
             text=True,
         )
         self.assertEqual(len(json.loads(result)["strategies"]), 2)
+
+    def test_multi_market(self):
+        from daemon import PolymarketUS, route
+
+        books = {"TEST": self.book, "OTHER": PolymarketUS("OTHER", 1000)}
+        events = route(books, self.snapshot)
+        self.snapshot["marketData"]["marketSlug"] = "OTHER"
+        events.extend(route(books, self.snapshot))
+        self.snapshot["marketData"]["state"] = "MARKET_STATE_HALTED"
+        self.assertEqual(route(books, self.snapshot)[0]["status"], "halted")
+        self.assertIsNotNone(self.book.remote)
+        self.assertIsNone(books["OTHER"].remote)
+        for i, event in enumerate(events):
+            event["exchange_ts_ms"] = event["recv_ts_ms"] = 1000 + i * 100
+        event = dict(events[1], exchange_ts_ms=7000, recv_ts_ms=7000)
+        events.append(event)
+        binary = os.getenv("ENGINE", str(Path(__file__).resolve().parents[1] / "engine/target/release/trading-engine"))
+        args = json.dumps([[slug, 1000, 1000000] for slug in books])
+        proc = subprocess.run(
+            [binary, "paper-universe", args],
+            input="".join(json.dumps(e) + "\n" for e in events),
+            text=True,
+            capture_output=True,
+            check=True,
+        )
+        data = json.loads(proc.stdout.splitlines()[0])
+        self.assertEqual(data["market_count"], 2)
+        self.assertEqual(len(data["strategies"]), 4)
+        self.assertEqual(sum(row["final_equity_usd"] for row in data["strategies"]), 4000)
+
+    def test_stale_book_cannot_fill(self):
+        from daemon import route
+        from datetime import timedelta
+
+        books = {"TEST": self.book}
+        route(books, self.snapshot)
+        self.book.remote -= timedelta(seconds=12)
+        events = route(books, self.trade)
+        self.assertEqual([e["kind"] for e in events], ["market_status"])
+        self.assertEqual(events[0]["status"], "halted")

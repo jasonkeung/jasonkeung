@@ -214,6 +214,10 @@ pub struct InventoryAwareMarketMaker {
 }
 
 impl InventoryAwareMarketMaker {
+    pub fn set_paper_width(&mut self, half_width: i64) {
+        self.half_spread_micros = half_width.clamp(5000, 30000);
+    }
+
     pub fn new(
         id: String,
         market_id: String,
@@ -295,7 +299,10 @@ impl Strategy for InventoryAwareMarketMaker {
                 None => {
                     self.order_counter += 1;
                     commands.push(OrderCommand::Submit {
-                        order_id: format!("{}-mm-{}", self.id, self.order_counter),
+                        order_id: format!(
+                            "{}-{}-mm-{}",
+                            self.id, self.market_id, self.order_counter
+                        ),
                         strategy_id: self.id.clone(),
                         market_id: self.market_id.clone(),
                         side: OrderSide::Buy,
@@ -334,7 +341,10 @@ impl Strategy for InventoryAwareMarketMaker {
                 None => {
                     self.order_counter += 1;
                     commands.push(OrderCommand::Submit {
-                        order_id: format!("{}-mm-{}", self.id, self.order_counter),
+                        order_id: format!(
+                            "{}-{}-mm-{}",
+                            self.id, self.market_id, self.order_counter
+                        ),
                         strategy_id: self.id.clone(),
                         market_id: self.market_id.clone(),
                         side: OrderSide::Sell,
@@ -497,7 +507,7 @@ impl Strategy for VolumeBreakoutBaseline {
         {
             self.order_counter += 1;
             return vec![OrderCommand::Submit {
-                order_id: format!("{}-brk-{}", self.id, self.order_counter),
+                order_id: format!("{}-{}-brk-{}", self.id, self.market_id, self.order_counter),
                 strategy_id: self.id.clone(),
                 market_id: self.market_id.clone(),
                 side: OrderSide::Sell,
@@ -522,7 +532,7 @@ impl Strategy for VolumeBreakoutBaseline {
             self.order_counter += 1;
 
             return vec![OrderCommand::Submit {
-                order_id: format!("{}-brk-{}", self.id, self.order_counter),
+                order_id: format!("{}-{}-brk-{}", self.id, self.market_id, self.order_counter),
                 strategy_id: self.id.clone(),
                 market_id: self.market_id.clone(),
                 side: OrderSide::Buy,

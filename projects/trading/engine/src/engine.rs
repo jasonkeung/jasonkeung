@@ -59,6 +59,9 @@ impl<'a> StrategyContext<'a> {
 }
 
 pub trait Strategy {
+    fn training_samples(&self) -> u64 {
+        0
+    }
     fn id(&self) -> &str;
     fn on_market_event(
         &mut self,
@@ -381,6 +384,7 @@ impl ResearchEngine {
                 serde_json::json!({
                     "strategy_id": r.strategy_id,
                     "halted": runtime.halted,
+                    "training_samples": runtime.strategy.training_samples(),
                     "final_equity_usd": r.final_equity_usd,
                     "net_pnl_usd": r.net_pnl_usd,
                     "return_on_capital_pct": r.return_on_capital_pct,
