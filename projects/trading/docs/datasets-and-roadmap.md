@@ -32,31 +32,29 @@ Never download 1.4 TB onto an 8 GB RAM / modest-disk OVH VPS:
 
 ### Phase 0 — Verification & Core Foundation (**Completed in this PR**)
 - Independently verify exchange APIs, fee schedules (including Dec 31, 2026 Polymarket US promo expiry and Kalshi rounding accumulator), NYC legal risks, datasets, and OSS tools.
-- Ship strict TypeScript core engine in `projects/trading`:
-  - Fixed-point normalized event/order-book model (`0.001` & `0.01` ticks).
+- Ship **Rust core engine (`projects/trading/engine`)** + **Python research layer (`projects/trading/research`)**:
+  - Fixed-point `i64` normalized event/order-book model (`0.001` & `0.01` ticks) and interchangeable `MarketEventSource` trait.
   - Exact exchange fee models (`Polymarket US` straight+combo, `Kalshi` + accumulator, `Polymarket Int'l`).
-  - Event-time latency + 3-model queue-aware execution simulator (`conservative`, `probabilistic`, `optimistic`).
+  - `BinaryHeap` event-time latency + 3-model queue-aware execution simulator (`conservative`, `probabilistic`, `optimistic`).
   - Independent multi-strategy virtual portfolios (`$1k` each), risk manager, and 1s–15m markout analytics.
-  - Keyless read-only public snapshotter (`gateway.polymarket.us`, `api.elections.kalshi.com`, `gamma-api.polymarket.com`).
-  - Full unit & invariant test suite wired into monorepo CI.
+  - Python DuckDB Parquet-to-NDJSON bridge (querying Parquet directly without DB import), SQLite experiment registry, Gate A/B statistical evaluator, and keyless read-only public REST snapshotter.
+  - Full Rust (`cargo test` + `clippy`) & Python (`pytest` + `ruff`) suite wired into monorepo CI.
 
-### Phase 1 — Real Historical Ingestion & Synchronized Live Recorder (Weeks 1–2)
-- Build Parquet → `MarketEvent` DuckDB streaming adapters for:
-  1. `pmdata.dev` Polymarket US & Polymarket Int'l L2 + trade files (use first ~100 of 600 free downloads on overlapping Sep–Dec 2026 markets).
-  2. `KalshiEye/kalshi-order-book-sample` & `Synpath` Kalshi tick L2 history.
-- Deploy a **read-only live WebSocket recorder** on `jason-vps` (via Coolify) capturing synchronized `exchangeTsMs` + `recvTsMs` across Kalshi, Polymarket US (dedicated $0-balance API key), and Polymarket International for 30–100 manually verified matched market pairs.
-- **Exit Gate:** Deterministic replay reproduces 100% of a real `KalshiEye` / `PMData` day with zero accounting drift and verified cross-venue clock offset (<50ms NTP drift).
+### Phase 1 — Live WebSocket `MarketEventSource` & Synchronized Recorder (Weeks 1–2)
+- Validate DuckDB Parquet bridge against real `pmdata.dev` (Polymarket US + Int'l, first ~100 of 600 free downloads), `KalshiEye/kalshi-order-book-sample`, and `Synpath` Kalshi tick L2 history.
+- Add `tokio-tungstenite` WebSocket `MarketEventSource` to the Rust binary and deploy a **read-only live recorder** on `jason-vps` (via Coolify) capturing synchronized `exchange_ts_ms` + `recv_ts_ms` across Kalshi, Polymarket US (dedicated $0-balance API key), and Polymarket International for 30–100 manually verified matched market pairs.
+- **Exit Gate:** Deterministic Rust replay reproduces 100% of a real `KalshiEye` / `PMData` day with zero accounting drift and verified cross-venue clock offset (<50ms NTP drift).
 
 ### Phase 2 — Cross-Exchange Lead-Lag Empirical Study (Weeks 3–4)
-- Measure empirical price discovery before writing complex execution code:
+- Measure empirical price discovery in Python/DuckDB before writing complex execution code:
   - Cross-correlation & information share (Hasbrouck / Granger) across `{Kalshi, Poly US, Poly Int'l}` by category and liquidity tier.
   - Distribution of cross-venue divergence magnitude, persistence half-life, and convergence direction.
   - Check whether convergence survives **2027 unrebated fees** as taker vs **conservative-queue maker**.
-- Cross-validate our TypeScript simulator's fill rates against `mileswangs/pm-hftbacktest` on identical PMData files.
+- Cross-validate our Rust simulator's fill rates against `mileswangs/pm-hftbacktest` on identical PMData files.
 - **Exit Gate:** Documented empirical report showing whether measurable lead-lag survives conservative maker execution. If no edge exists, pivot effort immediately to Strategy #2 (structural/related-market mispricing).
 
 ### Phase 3 — Multi-Strategy Paper Trading Engine on `jason-vps` (Weeks 5–8)
-- Run 20+ independent `$1,000` virtual portfolios simultaneously on live WebSocket feeds (varying strategy family, queue model, latency assumption, and inventory skew):
+- Run 20+ independent `$1,000` virtual portfolios simultaneously in the Rust daemon on live WebSocket feeds (varying strategy family, queue model, latency assumption, and inventory skew):
   - Lead-lag maker & hybrid strategies
   - Mid-tier inventory-aware market makers
   - Related-market / mutually-exclusive basket mispricing detectors

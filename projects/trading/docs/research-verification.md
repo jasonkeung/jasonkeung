@@ -77,6 +77,6 @@ Every repository below was checked via the GitHub API on December 29, 2026:
 
 ### Build vs. Reuse Conclusion
 Do **not** adopt `NautilusTrader` for v1—its complexity slows hypothesis iteration and its `evan-kolberg` extension lacks a clear license. Instead:
-1. **Own the core TypeScript engine** (this project: `projects/trading`) so historical replay and live paper trading execute the **exact same code** with zero Python/Rust glue overhead on `jason-vps`.
-2. **Adopt `hftbacktest`'s proven L2 queue reconciliation math** (and later cross-check key strategies against `pm-hftbacktest` in Python/Rust to catch simulator bugs).
-3. **Reuse data pipelines** (`Jon-Becker`, `pmdata.dev`, `Synpath`, `KalshiEye`, DuckDB remote Parquet queries) rather than waiting months to scrape your own history.
+1. **Own a lean Rust core engine (`projects/trading/engine`)** so historical replay and live paper trading execute the **exact same compiled Rust code** with multi-million-events/sec replay speed, zero GC pauses, and ~50 MB RAM footprint on `jason-vps`.
+2. **Adopt `hftbacktest`'s proven L2 queue reconciliation math** directly in Rust (and cross-check key strategies against `mileswangs/pm-hftbacktest` to catch simulator bugs).
+3. **Use Python (`projects/trading/research`) with DuckDB** to query remote/local Parquet datasets (`Jon-Becker`, `pmdata.dev`, `Synpath`, `KalshiEye`) directly without importing terabytes into a database, and run statistical validation & SQLite experiment tracking.

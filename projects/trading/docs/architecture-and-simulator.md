@@ -2,42 +2,41 @@
 
 ## 1. System Architecture
 
-The core design invariant is **single-codebase parity**: historical Parquet replay and live WebSocket paper trading feed the exact same `MarketEvent` stream into the exact same `OrderBook`, `Strategy`, `RiskManager`, `ExecutionSimulator`, `Portfolio`, and `Analytics` pipeline.
+The core design invariant is **single-codebase parity**: historical Parquet replay (streamed via DuckDB) and live WebSocket feeds implement the exact same Rust `MarketEventSource` trait, feeding normalized `MarketEvent` records into the exact same `L2OrderBook`, `Strategy`, `RiskManager`, `ExecutionSimulator`, `VirtualPortfolio`, and `Analytics` pipeline.
 
 ```text
-Historical Parquet (DuckDB / Local) ──┐
-                                      ├──▶ Normalized MarketEvent Stream
-Live Feeds (Kalshi / Poly US / Int'l) ┘       (exchangeTsMs, recvTsMs, seq)
+Historical Parquet (DuckDB stream) ──┐
+                                     ├──▶ MarketEvent Interface (`trait MarketEventSource`)
+Live WebSocket Feeds (Phase 1) ──────┘       (exchange_ts_ms, recv_ts_ms, seq)
                                                      │
                                                      ▼
                                            In-Memory L2 OrderBooks
-                                      (snapshot + delta, gap/cross guard)
+                                      (BTreeMap, snapshot+delta, gap/cross guard)
                                                      │
                                                      ▼
-                                       Strategy Fan-Out (20+ isolated)
-                                                     │
-                                                     ▼
-                                         Pre-Trade Risk Manager
-                                   (inventory, notional, drawdown, stale)
-                                                     │
-                                                     ▼
-                                    Event-Time Execution Simulator
-                               (latency PQ + 3 queue models + venue fees)
+                                       Strategy Engine (20+ isolated)
+                                         ▲           │
+                                         │           ▼ (pre-trade risk + collateral lock)
+                                         └── Event-Time Execution Simulator
+                                       (BinaryHeap latency PQ + 3 queue models + fees)
                                                      │
                                                      ▼
                                     Independent Virtual Portfolios ($1k ea)
                                                      │
                                                      ▼
-                              Async Analytics Sink (SQLite + Parquet + Markouts)
+                              Performance Analytics & SQLite Experiment Registry
+                                    (1s–15m markouts, DSR, DuckDB/Python stats)
 ```
 
-### Hot-Path & Infrastructure Rules
-- **Zero database writes, zero disk I/O, zero LLM calls on the hot path.** All order-book updates, strategy callbacks, and simulated executions run purely in memory; telemetry and fills flush asynchronously in batches to SQLite/Parquet.
-- **Deterministic fixed-point arithmetic.** All prices are integers in **micro-dollars (`PriceMicros`, `$1.00 = 1_000_000`)** and quantities are **micro-contracts (`QtyMicros`, `1 contract = 1_000_000`)**. This cleanly supports Kalshi `$0.01` ticks (`10_000`), Polymarket US `$0.001` sub-cent ticks (`1_000`), fractional shares, and exact banker's rounding / Kalshi 6-decimal fee accumulators with zero IEEE-754 float drift.
+### Language Split & Hot-Path Rules
+- **Rust core (`engine/`):** Owns the hot path—`BTreeMap` order books, `BinaryHeap` event-time latency scheduler, 3-model L2 queue simulator, exact fee calculators, virtual portfolios, strategies, and deterministic replay/live event loop. Zero GC pauses, millions of events/sec, single static binary (~50 MB RAM on `jason-vps`).
+- **Python research layer (`research/`):** Owns DuckDB Parquet querying (streaming remote/local Parquet straight to `engine/` without loading into a database), SQLite experiment tracking, statistical significance testing (clustered `t`-stat, Deflated Sharpe), and read-only public REST snapshots.
+- **Zero database writes, zero disk I/O, zero LLM calls on the hot path.** All order-book updates, strategy callbacks, and simulated executions run purely in memory; telemetry and fills flush asynchronously in batches.
+- **Deterministic fixed-point arithmetic (`i64`).** All prices are signed 64-bit integers in **micro-dollars (`PriceMicros`, `$1.00 = 1_000_000`)** and quantities are **micro-contracts (`QtyMicros`, `1 contract = 1_000_000`)**. This cleanly supports Kalshi `$0.01` ticks (`10_000`), Polymarket US `$0.001` sub-cent ticks (`1_000`), fractional shares, and exact banker's rounding / Kalshi 6-decimal fee accumulators with zero IEEE-754 float drift.
 - **Monorepo & Coolify Deployment (`jason-vps`: 4 vCPU, 8 GB RAM):**
   - Per `AGENTS.md` and `docs/deployment.md`, any long-running paper-trading or market-recorder process on `jason-vps` must run as a **Coolify application** built from `main` via Dockerfile—never as an ad-hoc systemd unit or standalone Docker Compose stack.
-  - Resource budget on `jason-vps`: keep the live paper engine under **~512 MB–1 GB RAM** and **< 1 vCPU** by subscribing only to a curated universe (e.g., 50–200 matched/active markets rather than all 250,000 Kalshi markets!).
-  - **Heavy historical backtesting runs locally or via DuckDB streaming (`httpfs`)**, never by downloading terabytes onto the VPS disk. Retain only compressed Parquet extracts of target market universes (typically 100 MB–5 GB) and SQLite experiment results (< 100 MB).
+  - Resource budget on `jason-vps`: the Rust live paper engine targets **< 128 MB RAM** and **< 0.5 vCPU** across 50–200 matched active markets.
+  - **Heavy historical backtesting runs via DuckDB streaming (`httpfs`) into the Rust engine**, never by downloading terabytes onto the VPS disk. Retain only compressed Parquet extracts of target market universes (typically 100 MB–5 GB) and SQLite experiment results (< 100 MB).
 
 ---
 

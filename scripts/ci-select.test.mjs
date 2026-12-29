@@ -73,7 +73,7 @@ test('Content changes select its tests and lint', () => {
 });
 
 test('Trading changes select its tests and lint', () => {
-  check(['projects/trading/src/simulator.ts', 'projects/trading/test/fees.test.ts'], ['lint', 'trading']);
+  check(['projects/trading/engine/src/simulator.rs', 'projects/trading/research/tests/test_research.py'], ['lint', 'trading']);
 });
 
 test('MCP changes select its tests, lint, and image', () => {
