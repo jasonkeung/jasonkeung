@@ -218,10 +218,13 @@ impl Strategy for Universe {
     }
 
     fn on_execution_event(&mut self, event: &ExecutionEvent, ctx: &StrategyContext<'_>) {
-        if self.archive
-            && let ExecutionEvent::Fill(fill) = event
-        {
-            println!("{}", serde_json::json!({"fill":fill}));
+        if self.archive {
+            let pnl = ctx.portfolio.equity_micros - ctx.portfolio.initial_capital_micros;
+            let record = match event {
+                ExecutionEvent::Fill(fill) => serde_json::json!({"fill":fill, "pnl_micros":pnl}),
+                _ => serde_json::json!({"action":event, "pnl_micros":pnl}),
+            };
+            println!("{record}");
         }
         if let ExecutionEvent::Fill(fill) = event
             && let Some(strategy) = self.breakouts.get_mut(&fill.market_id)

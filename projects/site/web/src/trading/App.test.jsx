@@ -82,3 +82,22 @@ it('renders a public journal excerpt as text and links the full history', async 
   expect(await screen.findByText('Keep collecting.')).toBeVisible();
   expect(screen.getByRole('link', { name: 'Full research journal' }).href).toMatch(/journal\/inventory-mm.md$/);
 });
+
+it('shows per-action net P&L, filters fills and resets on strategy change', async () => {
+  const at = Date.now();
+  const first = { ...paper.strategies[0], history: [[at - 30000, 0], [at, 1.25]], activity: [
+    { at, action: 'buy', role: 'maker', quantity: 3, price: 0.45, fee: 0.01, pnl: -0.02 },
+    { at: at - 1000, action: 'accepted', pnl: 0 },
+  ] };
+  open(vi.fn().mockResolvedValue({ ok: true, json: async () => ({
+    ...paper, strategies: [first, { ...paper.strategies[1], activity: [] }],
+  }) }));
+  expect(await screen.findByText('Bought')).toBeVisible();
+  expect(screen.getByText('-$0.02')).toBeVisible();
+  expect(screen.getByRole('img', { name: /Net P&L from/ })).toBeVisible();
+  fireEvent.click(screen.getByRole('button', { name: 'Fills only' }));
+  expect(screen.queryByText('Order accepted')).toBeNull();
+  expect(screen.getByText(/3 contracts at 45¢/)).toBeVisible();
+  fireEvent.click(screen.getByRole('link', { name: 'Lead–lag taker' }));
+  expect(screen.getByText('No orders recorded yet.')).toBeVisible();
+});

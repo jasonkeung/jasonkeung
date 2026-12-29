@@ -138,3 +138,36 @@ def test_deployment_waits_for_exclusive_writer(monkeypatch, tmp_path):
     with pytest.raises(Waiting):
         service.serve()
     assert not store.location(service.RUN).exists()
+
+
+def test_activity_uses_strategy_frame_pnl_and_redacts_ticket(tmp_path, monkeypatch):
+    monkeypatch.setattr(store, "ROOT", tmp_path / "private")
+    at = "2030-01-01T00:00:00+00:00"
+    with closing(store.open_run("pilot", "live", None)) as db:
+        db.execute(
+            "INSERT INTO journal VALUES (?,?,?,?,?,?,?,?)",
+            (at, "clock", "private-event", "private-tier", "buy", 10200, 521, "clock"),
+        )
+        for strategy, pnl in [("clock", -123), ("cash", 0)]:
+            db.execute("INSERT INTO performance VALUES (?,?,?,?)", (at, "", strategy, '{"pnl":%d}' % pnl))
+        result = service.activity(db, "clock")
+        assert result["activity"] == [dict(at=1893456000000, action="buy", reason="clock", fee=5.21, pnl=-1.23)]
+        assert result["history"] == [[1893456000000, -1.23]]
+        assert service.activity(db, "cash")["activity"] == []
+
+
+def test_closed_ticket_pnl_includes_entry_and_exit_costs(tmp_path, monkeypatch):
+    monkeypatch.setattr(store, "ROOT", tmp_path / "private")
+    with closing(store.open_run("pilot", "live", None)) as db:
+        for i, (event, action, price, fee) in enumerate(
+            [("a", "buy", 10000, 525), ("b", "buy", 5000, 275), ("a", "sell", 12000, 625), ("b", "expire", 0, 0)]
+        ):
+            at = f"2030-01-0{i + 1}T00:00:00+00:00"
+            db.execute(
+                "INSERT INTO journal VALUES (?,?,?,?,?,?,?,?)",
+                (at, "clock", event, "tier", action, price, fee, "clock"),
+            )
+            db.execute("INSERT INTO performance VALUES (?,?,?,?)", (at, event, "clock", '{"pnl":0}'))
+        rows = service.activity(db, "clock")["activity"]
+        assert rows[0]["trade_pnl"] == -52.75
+        assert rows[1]["trade_pnl"] == 8.50

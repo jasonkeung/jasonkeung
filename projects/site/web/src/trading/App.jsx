@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from 'react';
 import { Link, useSearchParams } from 'react-router-dom';
 import { ArrowLeft } from 'lucide-react';
+import Activity from './Activity';
 import Research, { ticketNames } from './Research';
 import demo from './demo.json';
 
@@ -106,6 +107,7 @@ function Detail({ row, ticket, synthetic }) {
         <dd className="text-xl font-bold">{value}</dd>
       </div>)}
     </dl>
+    {!synthetic && <Activity key={row.strategy_id} row={row} ticket={ticket} />}
     <Research row={row} demo={synthetic} />
   </section>;
 }

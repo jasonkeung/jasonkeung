@@ -4,6 +4,7 @@ import json
 import os
 import sqlite3
 from contextlib import closing
+from collections import defaultdict, deque
 import time
 import urllib.request
 from decimal import Decimal, InvalidOperation
@@ -339,11 +340,41 @@ class Archive:
     def __init__(self, path, started):
         self.path = path
         self.started = started
+        self.pending = defaultdict(lambda: deque(maxlen=100))
         directory = path.parent / "private"
         directory.mkdir(mode=0o700, exist_ok=True)
         self.db = directory / "paper.sqlite3"
 
+    def activity(self, db, row):
+        strategy = row["strategy_id"]
+        key = (self.started, strategy)
+        events = []
+        for ts, raw in db.execute(
+            "SELECT ts,execution FROM fills WHERE started=? AND strategy=? ORDER BY ts DESC,id DESC LIMIT 25", key
+        ):
+            fill = json.loads(raw)
+            if fill.get("side") not in ("buy", "sell"):
+                continue
+            events.append(dict(at=ts, action=fill["side"], role=fill["role"],
+                               price=fill["price_micros"]/1e6, quantity=fill["qty_micros"]/1e6,
+                               fee=(fill["fee_micros"]-fill["rebate_micros"])/1e6,
+                               pnl=fill["pnl_micros"]/1e6 if "pnl_micros" in fill else None))
+        events.extend(json.loads(r[0]) for r in db.execute(
+            "SELECT summary FROM actions WHERE started=? AND strategy=? ORDER BY id DESC LIMIT 25", key
+        ))
+        row["activity"] = sorted(events, key=lambda x: x["at"], reverse=True)
+        row["history"] = [[ts, json.loads(raw)["net_pnl_usd"]] for ts, raw in db.execute(
+            "SELECT ts,report FROM performance WHERE started=? AND strategy=? ORDER BY bucket DESC LIMIT 96", key
+        )][::-1]
+
     def record(self, data):
+        if "action" in data:
+            event = data["action"]
+            self.pending[event["strategy_id"]].append(json.dumps(dict(
+                at=event["ts_ms"], action=event["kind"], reason=event.get("reason"),
+                pnl=data["pnl_micros"]/1e6,
+            )))
+            return
         with closing(sqlite3.connect(self.db, timeout=10)) as db, db:
             db.execute("PRAGMA foreign_keys=ON")
             if "roster" in data:
@@ -354,6 +385,10 @@ class Archive:
                         id INTEGER PRIMARY KEY, started INTEGER REFERENCES sessions,
                         strategy TEXT NOT NULL, ts INTEGER NOT NULL, execution TEXT NOT NULL);
                     CREATE INDEX IF NOT EXISTS by_strategy ON fills(strategy, started, ts);
+                    CREATE TABLE IF NOT EXISTS actions(
+                        id INTEGER PRIMARY KEY, started INTEGER REFERENCES sessions,
+                        strategy TEXT NOT NULL, summary TEXT NOT NULL);
+                    CREATE INDEX IF NOT EXISTS recent_actions ON actions(started,strategy,id);
                     CREATE TABLE IF NOT EXISTS performance(
                         started INTEGER REFERENCES sessions, strategy TEXT, bucket INTEGER,
                         ts INTEGER NOT NULL, report TEXT NOT NULL,
@@ -363,6 +398,8 @@ class Archive:
                 return
             if "fill" in data:
                 fill = data["fill"]
+                if "pnl_micros" in data:
+                    fill["pnl_micros"] = data["pnl_micros"]
                 db.execute(
                     "INSERT INTO fills(started,strategy,ts,execution) VALUES (?,?,?,?)",
                     (self.started, fill["strategy_id"], fill["fill_ts_ms"], json.dumps(fill)),
@@ -378,6 +415,15 @@ class Archive:
             )
             # During a rolling deploy the older writer must not replace a newer public session.
             if db.execute("SELECT MAX(started) FROM performance").fetchone()[0] == self.started:
+                for row in data["strategies"]:
+                    key = (self.started, row["strategy_id"])
+                    batch = self.pending.pop(row["strategy_id"], ())
+                    if batch:
+                        db.executemany("INSERT INTO actions(started,strategy,summary) VALUES (?,?,?)",
+                                       [(*key, item) for item in batch])
+                        db.execute("""DELETE FROM actions WHERE id IN (SELECT id FROM actions
+                                      WHERE started=? AND strategy=? ORDER BY id DESC LIMIT -1 OFFSET 100)""", key)
+                    self.activity(db, row)
                 db.commit()
                 publish(self.path, json.dumps(data).encode())
 

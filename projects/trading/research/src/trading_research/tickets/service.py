@@ -81,7 +81,66 @@ def refresh(db):
         return None
 
 
-def publish(engine, at, failures, usable, directory=Path("/public")):
+def activity(db, strategy):
+    # A single book update can cause several actions. They share the closing mark of that frame.
+    events = []
+    for at, action, reason, fee, report, closed in db.execute(
+        """
+        SELECT j.at, j.action, j.reason, j.fee, p.report,
+               CASE WHEN j.action IN ('sell','expire') THEN
+                   j.price - j.fee - (
+                       SELECT b.price + b.fee FROM journal b
+                       WHERE b.strategy=j.strategy AND b.event=j.event AND b.tier=j.tier
+                         AND b.action='buy' AND b.rowid<j.rowid ORDER BY b.rowid DESC LIMIT 1
+                   )
+               END
+        FROM journal j JOIN performance p ON p.at=j.at AND p.strategy=j.strategy
+        WHERE j.strategy=? ORDER BY j.rowid DESC LIMIT 50
+    """,
+        (strategy,),
+    ):
+        if action not in {"submit_buy", "submit_sell", "cancel_buy", "cancel_sell", "buy", "sell", "release", "expire"}:
+            continue
+        if reason not in {
+            "deadline",
+            "target",
+            "stop",
+            "clock",
+            "pressure",
+            "confirmed",
+            "payout",
+            "expired",
+            "timeout",
+            "unsold",
+            "schedule_change",
+            "missing_or_invalid",
+            "entry_withdrawn",
+            "exit_withdrawn",
+        }:
+            reason = None
+        events.append(
+            dict(
+                at=int(feed.instant(at).timestamp() * 1000),
+                action=action,
+                reason=reason,
+                fee=fee / 100,
+                pnl=json.loads(report)["pnl"] / 100,
+                **({"trade_pnl": closed / 100} if closed is not None else {}),
+            )
+        )
+    history = [
+        [int(feed.instant(at).timestamp() * 1000), json.loads(report)["pnl"] / 100]
+        for at, report in db.execute(
+            """
+        SELECT at, report FROM performance WHERE strategy=? AND event='' ORDER BY at DESC LIMIT 144
+    """,
+            (strategy,),
+        )
+    ]
+    return dict(activity=events, history=history[::-1])
+
+
+def publish(engine, at, failures, usable, directory=Path("/public"), *, db=None):
     reports = engine.reports()
     rows = []
     for key in STRATEGIES:
@@ -102,6 +161,8 @@ def publish(engine, at, failures, usable, directory=Path("/public")):
                 realized_usd=r["realized"] / 100,
             )
         )
+        if db is not None:
+            rows[-1].update(activity(db, key))
     snapshot = dict(
         source="crowdvolt-paper",
         as_of_ms=int(feed.instant(at).timestamp() * 1000),
@@ -132,6 +193,12 @@ def serve():
         # During a rolling deploy the previous healthy writer owns the lock until cutover.
         fcntl.flock(lock, fcntl.LOCK_EX)
         with closing(store.open_run(RUN, "live", costs)) as db:
+            db.executescript("""
+                CREATE INDEX IF NOT EXISTS reports_by_strategy ON performance(strategy,at);
+                CREATE INDEX IF NOT EXISTS poll_reports ON performance(strategy,at) WHERE event='';
+                CREATE INDEX IF NOT EXISTS strategy_actions ON journal(strategy);
+                CREATE INDEX IF NOT EXISTS ticket_entries ON journal(strategy,event,tier) WHERE action='buy';
+            """)
             engine = Engine(costs)
             store.replay(db, engine, write=False)
             print("Restored paper frames:", db.execute("SELECT count(*) FROM frames").fetchone()[0])
@@ -142,7 +209,7 @@ def serve():
                     "SELECT * FROM health ORDER BY rowid DESC LIMIT 1"
                 ).fetchone()
                 try:
-                    publish(engine, at, failures, usable)
+                    publish(engine, at, failures, usable, db=db)
                 except OSError:
                     print("Ticket dashboard unavailable. Check the public volume.", file=sys.stderr)
                 print(

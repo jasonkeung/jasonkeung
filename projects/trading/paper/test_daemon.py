@@ -157,6 +157,8 @@ class USFeed(unittest.TestCase):
         )
         records = [json.loads(line) for line in result.splitlines()]
         self.assertIn("roster", records[0])
+        self.assertTrue(any(r.get("action", {}).get("kind") == "accepted" for r in records))
+        self.assertTrue(all("pnl_micros" in r for r in records if "action" in r or "fill" in r))
         fills = [r["fill"] for r in records if "fill" in r]
         self.assertEqual(len(fills), 1)
         self.assertEqual(fills[0]["strategy_id"], "inventory-mm")
@@ -193,7 +195,13 @@ class Persistence(unittest.TestCase):
             def report(name, ts):
                 return {"as_of_ms": ts, "source": "paper", "strategies": [{"strategy_id": name, "net_pnl_usd": -1}]}
 
+            old.record({"action": {"kind":"accepted","strategy_id":"old","market_id":"private-market","ts_ms":1110},
+                        "pnl_micros": -5000})
             old.record(report("old", 1200))
+            public = json.loads(path.read_text())["strategies"][0]
+            self.assertEqual(public["activity"][0]["pnl"], -0.005)
+            self.assertEqual(public["history"], [[1200, -1]])
+            self.assertNotIn("private-market", path.read_text())
             old.record(report("old", 1500))
             new = Archive(path, 2000)
             new.record({"roster": [{"id": "old", "retired_reason": "redundant"}, {"id": "new"}]})
