@@ -2,12 +2,25 @@
 
 Fixed maker control. Measure spread capture after adverse selection and inventory costs.
 
-## 2026-12-29T08:47:09.352000+00:00 — initial observation
+## 2026-12-29T09:07:17.678Z — scheduled review
 
-Active since session 1798533806961 on build 71706c3. Fresh books 6/12.
+Session/as-of: started_ms=1798534600592; as_of_ms=1798535237678; elapsed since prior journal session start was about 23m 14s, but the session identifier changed, so deltas are descriptive only and are not interval-performance estimates. Reviewer instructions were pinned to main commit c6bde9e4851b0f348109ece06bd3516cc0fc63aa.
 
-```json
-{"completed_episodes": 0, "fees_paid_usd": 0.0, "fill_count": 0, "fill_rate": 0.0, "final_equity_usd": 1000.0, "halted": false, "max_drawdown_pct": 0.0, "net_pnl_usd": 0.0, "rebates_earned_usd": 0.0, "return_on_capital_pct": 0.0, "strategy_id": "inventory-mm", "total_submitted_orders": 168, "training_samples": 0, "win_rate": null}
-```
+Cumulative metrics at as_of_ms (source=paper, fresh_markets=3/12):
+- total_submitted_orders: 374 (delta +206 versus prior journal snapshot, descriptive only)
+- fill_count: 0; completed_episodes: 0; training_samples: 0
+- final_equity_usd: 1000.0; net_pnl_usd: 0.0; fees_paid_usd: 0.0; rebates_earned_usd: 0.0; max_drawdown_pct: 0.0; fill_rate: 0.0
 
-Keep collecting. Check feed continuity, warmup and independent fill opportunities before evaluating. This observation predates durable fill logging.
+Hypothesis: fixed maker control provides the stable comparator for spread capture after adverse selection and inventory costs. Evidence remains unresolved: no fills or round trips.
+
+Evidence and links: https://jasonkeung.com/trading/current.json; reviewer: https://github.com/jasonkeung/jasonkeung/blob/c6bde9e4851b0f348109ece06bd3516cc0fc63aa/projects/trading/REVIEWER.md; roster: https://github.com/jasonkeung/jasonkeung/blob/c6bde9e4851b0f348109ece06bd3516cc0fc63aa/projects/trading/engine/src/roster.json; Polymarket US public API: https://gateway.polymarket.us/v1/markets; Polymarket US data docs: https://docs.polymarket.us/data-guide/overview; Polymarket Institute data guide: https://institute.polymarket.com/data; research lead: https://arxiv.org/abs/2610.26789.
+
+Data license/limitations: public API/web pages and public paper feed only; no signup, paid tool, private data, or downloaded research file. The US endpoint returned resolved 2025 records despite active/order parameters, so no new-US-market claim was made. The international Polymarket “new” page is a separate venue and was not used as US evidence. Public X search was sparse/inaccessible for a verifiable last-24-hour strategy lead; no post was treated as evidence.
+
+Experiment/test outcome: no code or roster experiment. No deterministic test was added or run. Zero fills and zero completed episodes leave all strategies in warmup; no retirement, activation, or merge decision is justified.
+
+Pending questions: feed continuity and why the US listing endpoint returns stale/resolved records; when independent fills and completed round trips begin; whether market-level data and valid listing timestamps become available.
+
+Next actions: keep the four existing strategies unchanged; re-check feed freshness, fill logging, and independent observations before proposing any bounded hypothesis.
+
+Decision: no strategy change, no reviewer-method change, no PR, no merge. PR: none. Main SHA: c6bde9e4851b0f348109ece06bd3516cc0fc63aa.
