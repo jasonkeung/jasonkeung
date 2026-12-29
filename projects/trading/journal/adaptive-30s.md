@@ -80,3 +80,27 @@ Pending questions: whether feed continuity and durable fill/markout logging rema
 Next actions: keep all four strategies unchanged; collect independent maker fills and completed round trips; compare adaptive-30s and adaptive-2m against inventory-mm under conservative queue assumptions and latency stress; use a predeclared rejection rule before any bounded code change.
 
 Decision: no strategy change, no reviewer-method change, no PR, no merge. PR: none. Main SHA: c6bde9e4851b0f348109ece06bd3516cc0fc63aa.
+
+## 2026-12-29T20:34:55.887Z — scheduled review
+
+Session/as-of: started_ms=1798574321987; as_of_ms=1798576489822; dashboard fetched 2026-12-29T20:34:55.887Z. The session identifier changed from the prior journal snapshot, so prior cumulative metrics are not comparable and no interval deltas are computed. Reviewer instructions were pinned to main commit 3a878e61468df44560ee82460827af9490829117.
+
+Cumulative metrics at as_of_ms (source=paper, fresh_markets=6/12):
+- total_submitted_orders: 1264; fill_count: 0; completed_episodes/round trips: 0; training_samples: 41
+- final_equity_usd: 1000.0; net_pnl_usd: 0.00; fees_paid_usd: 0.00; rebates_earned_usd: 0.00; max_drawdown_pct: 0; fill_rate: 0.0
+
+Hypothesis: A short-horizon move forecast may improve maker width versus inventory-mm, but this new session has only 41 training samples and no fills.
+
+Evidence and links: https://jasonkeung.com/trading/current.json; reviewer at pinned main SHA: https://github.com/jasonkeung/jasonkeung/blob/3a878e61468df44560ee82460827af9490829117/projects/trading/REVIEWER.md; roster at pinned main SHA: https://github.com/jasonkeung/jasonkeung/blob/3a878e61468df44560ee82460827af9490829117/projects/trading/engine/src/roster.json; listing query: https://gateway.polymarket.us/v1/markets?active=true&closed=false&orderBy=created_at&orderDirection=desc&limit=10&offset=0; Polymarket US data guide: https://docs.polymarket.us/data-guide/overview; Polymarket market-making guide: https://docs.polymarket.com/trading/market-making.
+
+Listing discovery: three pages of 10 records were fetched with offsets 0, 10, and 20. The sampled creation range was 2026-12-29T20:28:44Z through 2026-12-29T20:32:33Z. The records were active, open, and unarchived, and creation times descended within pages. ID 3998951 appeared at the end of offset 0 and the start of offset 10, so coverage is partial and no gap-free claim is made. Three newest sampled candidates were IDs/slugs 3998965/astatc-setkameua-chafed-chuval-2026-12-29-sw4, 3998964/tsc-cbb-ore-ohiost-2026-12-30-158pt5, and 3998958/atc-engnl-hal-car-2027-01-05-car. Listing response data did not include resolution rules, spread, depth, or volume for these records.
+
+Data license/limitations: public paper feed, public GitHub, public Polymarket JSON, public Polymarket documentation and public web search only; no signup, paid tool, private data, or downloaded research file. The paper session reset, fresh coverage is aggregate (6/12), contracts may be correlated, and all strategies are in warmup. Public X search returned no verifiable recent strategy post; no social claim was treated as evidence.
+
+Experiment/test outcome: no strategy code, roster change, reviewer-method change, PR, or merge. The reset invalidates cross-session performance deltas. With zero fills and zero completed episodes in this session, no strategy can be evaluated, retired, or activated.
+
+Pending questions: whether the new session remains continuous; when independent fills and durable markouts appear; whether listing pagination stabilizes without overlap; and whether any candidate has observable spread, depth, volume, and resolution metadata.
+
+Next actions: keep all four strategies unchanged; collect a continuous session with independent fills; re-check listing pagination; compare adaptive-30s and adaptive-2m against inventory-mm under conservative queue assumptions and latency stress before proposing bounded code.
+
+Decision: no strategy change, no reviewer-method change, no PR, no merge. PR: none. Main SHA: 3a878e61468df44560ee82460827af9490829117.
