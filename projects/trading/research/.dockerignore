@@ -1,0 +1,7 @@
+*
+!src/
+!src/trading_research/
+!src/trading_research/__init__.py
+!src/trading_research/snapshots.py
+!src/trading_research/tickets/
+!src/trading_research/tickets/*.py
