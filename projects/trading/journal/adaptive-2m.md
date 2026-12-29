@@ -57,3 +57,26 @@ Pending questions: whether feed continuity and durable fill/markout logging rema
 Next actions: keep all four strategies unchanged; collect independent fills and completed round trips; compare adaptive-30s and adaptive-2m against inventory-mm under conservative queue assumptions and latency stress before proposing bounded offline code.
 
 Decision: no strategy change, no reviewer-method change, no PR, no merge. PR: none. Main SHA: c6bde9e4851b0f348109ece06bd3516cc0fc63aa.
+
+## 2026-12-29T16:36:09.925Z — scheduled review
+
+Session/as-of: started_ms=1798534600592; as_of_ms=1798562168101; dashboard fetched 2026-12-29T16:36:09.925Z. The session identifier matches the prior journal snapshot, so elapsed-time deltas are descriptive interval changes over about 4h 01m 31s; they are not performance estimates beyond the observed cumulative fields. Reviewer instructions were pinned to main commit c6bde9e4851b0f348109ece06bd3516cc0fc63aa.
+
+Cumulative metrics at as_of_ms (source=paper, fresh_markets=6/12):
+- total_submitted_orders: 15570 (delta 8415 versus prior journal snapshot)
+- fill_count: 0; completed_episodes/round trips: 0 (delta 0); training_samples: 78 (delta 38)
+- final_equity_usd: 1000.0; net_pnl_usd: 0.00; fees_paid_usd: 0.00; rebates_earned_usd: 0.00; max_drawdown_pct: 0; fill_rate: 0.0
+
+Hypothesis: A two-minute move forecast may improve maker width versus inventory-mm and adaptive-30s, but 78 training samples remain entirely pre-fill.
+
+Evidence and links: https://jasonkeung.com/trading/current.json; reviewer at pinned main SHA: https://github.com/jasonkeung/jasonkeung/blob/c6bde9e4851b0f348109ece06bd3516cc0fc63aa/projects/trading/REVIEWER.md; roster at pinned main SHA: https://github.com/jasonkeung/jasonkeung/blob/c6bde9e4851b0f348109ece06bd3516cc0fc63aa/projects/trading/engine/src/roster.json; Polymarket US data guide: https://docs.polymarket.us/data-guide/overview; Polymarket market-making guide: https://docs.polymarket.com/trading/market-making.
+
+Data license/limitations: public paper feed, public GitHub, public Polymarket documentation and public web search only; no signup, paid tool, private data, or downloaded research file. The Polymarket US listings endpoint returned a sample of resolved 2025 markets with old creation dates despite current-style fields, so no new-US-market candidate or listing-time claim was made. Public X search did not yield a verifiable recent strategy lead. Freshness is aggregate (6/12), contracts may be correlated, and the maker strategies remain fill-starved.
+
+Experiment/test outcome: no strategy code, roster change, reviewer-method change, PR, or merge. The breakout baseline added two completed episodes and 82 fills since the prior snapshot, but cumulative net P&L declined to -$0.2747. The three maker strategies added substantial orders and, for the adaptive makers, training samples, but still have zero fills and zero completed episodes. These samples are insufficient for retirement, activation, or alpha inference.
+
+Pending questions: whether feed continuity and durable fill/markout logging remain stable; when each maker has independent fills; whether the negative breakout result persists after a larger independent sample; whether listing metadata exposes trustworthy creation timestamps.
+
+Next actions: keep all four strategies unchanged; collect independent maker fills and completed round trips; compare adaptive-30s and adaptive-2m against inventory-mm under conservative queue assumptions and latency stress; use a predeclared rejection rule before any bounded code change.
+
+Decision: no strategy change, no reviewer-method change, no PR, no merge. PR: none. Main SHA: c6bde9e4851b0f348109ece06bd3516cc0fc63aa.
