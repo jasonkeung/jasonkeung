@@ -61,7 +61,7 @@ def poll(db, engine: Engine, pages: int, limit: int):
         books = feed.normalize(rows, at, live=True)
         usable += sum(at - b.observed <= engine.rules.fresh for b in books)
         with db:
-            frame = Frame(at, event, start, books, store.confirmed(db, event, at))
+            frame = Frame(at, event, start, books, store.confirmed(db, event, at), clock_retired=True)
             store.record(db, frame)
             store.apply(db, engine, frame)
             db.execute("UPDATE events SET last_poll=? WHERE event=?", (at.isoformat(), event))
@@ -133,6 +133,10 @@ def demo():
 def main(argv=None):
     parser = argparse.ArgumentParser(prog="trading-research tickets")
     commands = parser.add_subparsers(dest="command", required=True)
+    sweep = commands.add_parser("sweep", help="Private ticket sensitivity analysis over a UTC window")
+    sweep.add_argument("name")
+    sweep.add_argument("start")
+    sweep.add_argument("end")
     commands.add_parser("demo", help="Run the isolated, synthetic example")
     capture = commands.add_parser("live", help="Capture NYC events and simulate one or more polls")
     capture.add_argument("--polls", type=int, default=1, help="0 to keep polling")
@@ -155,6 +159,11 @@ def main(argv=None):
     signal.add_argument("name")
     args = parser.parse_args(argv)
     try:
+        if args.command == "sweep":
+            from .experiments import run
+
+            print(json.dumps(run(args.name, feed.instant(args.start), feed.instant(args.end)), sort_keys=True))
+            return 0
         if args.command == "demo":
             demo()
             return 0

@@ -250,8 +250,11 @@ def polymarket_config():
     return books, key, ["paper-universe", json.dumps(specs)]
 
 
-async def send(stream, event):
-    stream.write(json.dumps(event).encode() + b"\n")
+async def send(stream, event, recorder=None):
+    line = json.dumps(event).encode() + b"\n"
+    stream.write(line)
+    if recorder is not None:
+        recorder.offer(event["recv_ts_ms"], line)
     await stream.drain()
 
 
@@ -281,7 +284,7 @@ def route(books, frame):
     return [event]
 
 
-async def pump(stream, books, key):
+async def pump(stream, books, key, recorder=None):
     single = isinstance(books, Book)
     if single:
         books = {books.ticker: books}
@@ -317,7 +320,7 @@ async def pump(stream, books, key):
                                     ),
                                 )
                             delay = 1
-                        await send(stream, event)
+                        await send(stream, event, recorder)
         except (WebSocketException, OSError, ValueError, KeyError, TypeError, InvalidOperation) as exc:
             print("Feed interrupted", type(exc).__name__, flush=True)
             for book in books.values():
@@ -325,7 +328,7 @@ async def pump(stream, books, key):
                 event = book.event("market_status", status="halted")
                 clock = max(clock, event["recv_ts_ms"])
                 event["exchange_ts_ms"] = event["recv_ts_ms"] = clock
-                await send(stream, event)
+                await send(stream, event, recorder)
             await asyncio.sleep(delay)
             delay = min(60, delay * 2)
 
@@ -458,7 +461,11 @@ async def main():
         limit=1024 * 1024,
     )
     async with asyncio.TaskGroup() as tasks:
-        tasks.create_task(pump(engine.stdin, book, key))
+        recorder = None
+        if venue == "polymarket_us":
+            from experiments import Recorder
+            recorder = Recorder(Path("/data/private/experiments"), args[1])
+        tasks.create_task(pump(engine.stdin, book, key, recorder))
         tasks.create_task(output(engine.stdout, Path("/data/current.json")))
 
 

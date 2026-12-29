@@ -210,6 +210,9 @@ fn main() {
             run_replay_ndjson(path);
         }
         "bench" => run_bench(),
+        "replay-universe" => {
+            paper::replay(serde_json::from_str(&args[2]).unwrap(), &args[3]).unwrap()
+        }
         "paper-universe" => paper::run_markets(
             serde_json::from_str(&args[2]).unwrap(),
             Exchange::PolymarketUs,
