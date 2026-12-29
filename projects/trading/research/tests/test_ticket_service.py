@@ -53,3 +53,41 @@ def test_heartbeat(monkeypatch, tmp_path):
         assert service.healthy()
         now += timedelta(minutes=31)
         assert not service.healthy()
+
+
+def test_service_restores_legacy_run_and_labels_stress(monkeypatch, tmp_path, capsys):
+    import json
+    import sqlite3
+
+    import pytest
+
+    from trading_research.tickets.engine import Book, Costs, Frame, Rules
+
+    monkeypatch.setattr(store, "ROOT", tmp_path / "private")
+    at = datetime(2030, 1, 1, tzinfo=UTC)
+    costs = Costs(500, 25, 500, 25)
+    original = json.dumps({"costs": vars(costs), "rules": vars(Rules())}, sort_keys=True)
+    with closing(sqlite3.connect(store.location(service.RUN))) as db, db:
+        db.executescript(store.SCHEMA)
+        db.execute("INSERT INTO config VALUES ('live', ?, 1)", (original,))
+        for minute in (0, 15):
+            now = at + timedelta(minutes=minute)
+            book = Book("example", now, 9000, 2, 10000, 1)
+            store.record(db, Frame(now, "synthetic", at + timedelta(hours=90), (book,)))
+
+    def poll(db, engine, pages, limit):
+        assert db.execute("SELECT settings, version FROM config").fetchone() == (original, 1)
+        assert not db.execute("SELECT * FROM journal").fetchall()
+        assert engine.reports()["clock"]["cash"] == 100000 - costs.buy(10000)
+        db.execute("INSERT INTO health VALUES (?,0,0,1)", (at.isoformat(),))
+
+    def stop(_):
+        raise StopIteration
+
+    monkeypatch.setattr(service.runner, "poll", poll)
+    monkeypatch.setattr(service, "refresh", lambda _: 0)
+    monkeypatch.setattr(service.time, "sleep", stop)
+    with pytest.raises(StopIteration):
+        service.serve()
+    status = json.loads(capsys.readouterr().out.splitlines()[-1])
+    assert status["fee_model"] == "book-price-stress-v1"

@@ -141,6 +141,7 @@ def main(argv=None):
     capture.add_argument("--books", type=int, default=25, help="max event requests per poll")
     replay = commands.add_parser("replay", help="Replay a private run offline into a new database")
     replay.add_argument("source")
+    replay.add_argument("--same-settings", action="store_true", help="Reuse recorded rules and fee assumptions")
     archive = commands.add_parser("archive", help="Replay private NYC Tickr v1 .json.gz archives")
     archive.add_argument("directory", type=Path)
     for command in (capture, replay, archive):
@@ -168,13 +169,22 @@ def main(argv=None):
             parser.error("supply both fee and single-ticket transfer assumptions or neither")
         if args.profile and args.assume_costs:
             parser.error("choose a private profile or command-line assumptions")
-        if args.profile:
+        if args.command == "replay":
+            with closing(sqlite3.connect(store.location(args.source).as_uri() + "?mode=ro", uri=True)) as source:
+                _, original_costs, original_rules = store.read_config(source)
+        if args.command == "replay" and args.same_settings:
+            if args.profile or args.assume_costs:
+                parser.error("--same-settings cannot be combined with new assumptions")
+            costs, rules = original_costs, original_rules
+        elif args.profile:
             costs, rules = store.profile(args.profile)
         else:
             costs = Costs(*args.assume_costs) if args.assume_costs else None
             rules = Rules()
         if costs is None:
             print("Observation only. Fee and transfer assumptions are unset.", file=sys.stderr)
+        else:
+            print(f"Fee model {store.fee_model(costs)}. Both quote bases are unverified.", file=sys.stderr)
         if args.command == "live":
             if args.polls < 0 or args.interval < 60 or not 1 <= args.pages <= 20 or not 1 <= args.books <= 100:
                 parser.error("require polls >= 0, interval >= 60, pages 1–20 and books 1–100")

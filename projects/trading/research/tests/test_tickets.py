@@ -323,3 +323,60 @@ def test_private_profile_cli_and_fee_gate(monkeypatch, capsys):
     with pytest.raises(SystemExit):
         main(["tickets", "live", "other", *ASSUME[:-1]])
     assert not store.location("other").exists()
+
+
+def test_legacy_stress_restore_and_same_settings_replay(capsys):
+    rules = Rules(transfer_hours=12)
+    legacy = json.dumps({"costs": vars(FEES), "rules": vars(rules)}, sort_keys=True)
+    with closing(sqlite3.connect(store.location("legacy"))) as db, db:
+        db.executescript(store.SCHEMA)
+        db.execute("INSERT INTO config VALUES ('live', ?, 1)", (legacy,))
+        engine = Engine(FEES, rules)
+        for f in (frame(), frame(0.5), frame(13, bid=13500, ask=14000), frame(13.5, bid=13500, ask=14000)):
+            store.record(db, f)
+            store.apply(db, engine, f)
+        assert engine.reports()["clock"]["sold"] == 1
+
+    with closing(store.open_run("legacy", "live", FEES, rules)) as db:
+        restored = Engine(FEES, rules)
+        store.replay(db, restored, write=False)
+        assert restored.reports() == engine.reports()
+    with pytest.raises(ValueError):
+        store.open_run("legacy", "live", Costs(0, 0, 0, 0), rules)
+    assert main(["tickets", "replay", "legacy", "copy", "--same-settings"]) == 0
+    assert "book-price-stress-v1" in capsys.readouterr().err
+    assert read("legacy", "SELECT * FROM config") == [("live", legacy, 1)]
+    for table in ("frames", "journal", "performance"):
+        assert read("copy", f"SELECT * FROM {table}") == read("legacy", f"SELECT * FROM {table}")
+    ((raw_config, version),) = read("copy", "SELECT settings, version FROM config")
+    assert version == 2
+    assert json.loads(raw_config) == json.loads(legacy) | {
+        "fee_model": "book-price-stress-v1", "ask_basis": "unknown", "bid_basis": "unknown"
+    }
+    with pytest.raises(SystemExit):
+        main(["tickets", "replay", "legacy", "conflict", "--same-settings", *ASSUME])
+    assert not store.location("conflict").exists()
+
+
+@pytest.mark.parametrize("change", [{"fee_model": "other"}, {"ask_basis": "all-in"}, {"bid_basis": "net"}])
+def test_unknown_fee_model_or_basis_cannot_restore_or_replay(change):
+    with closing(store.open_run("source", "live", FEES)) as db, db:
+        store.record(db, frame())
+        raw_config, = db.execute("SELECT settings FROM config").fetchone()
+        db.execute("UPDATE config SET settings=?", (json.dumps(json.loads(raw_config) | change, sort_keys=True),))
+    with pytest.raises(ValueError):
+        store.open_run("source", "live", FEES)
+    assert main(["tickets", "replay", "source", "copy", *ASSUME]) == 1
+    assert not store.location("copy").exists()
+
+
+def test_unverified_metadata_cannot_activate_trading_or_reprice_book():
+    rows = [raw(event_price="120.00", seller_total="0.50", metadata_at=START.isoformat())]
+    books = feed.normalize(rows, BASE, live=True)
+    assert books == feed.normalize([raw()], BASE, live=True)
+    with closing(store.open_run("observed", "live", None)) as db, db:
+        store.record(db, Frame(BASE, "a", START, books))
+        store.record(db, frame(0.5))
+    assert main(["tickets", "replay", "observed", "copy", "--same-settings"]) == 0
+    assert read("copy", "SELECT * FROM journal") == []
+    assert json.loads(read("copy", "SELECT settings FROM config")[0][0])["fee_model"] == "observation-only"

@@ -63,23 +63,48 @@ def profile(name: str) -> tuple[Costs | None, Rules]:
     return None, rules
 
 
+def fee_model(costs: Costs | None) -> str:
+    return "observation-only" if costs is None else "book-price-stress-v1"
+
+
+def settings(costs: Costs | None, rules: Rules, version: int) -> str:
+    data = {"rules": asdict(rules), "costs": asdict(costs) if costs else None}
+    if version == 2:
+        data.update(fee_model=fee_model(costs), ask_basis="unknown", bid_basis="unknown")
+    elif version != 1:
+        raise ValueError("unsupported run version")
+    return json.dumps(data, sort_keys=True)
+
+
+def read_config(db) -> tuple[str, Costs | None, Rules]:
+    ((mode, raw, version),) = db.execute("SELECT * FROM config")
+    data = json.loads(raw)
+    costs = None if data["costs"] is None else Costs(**data["costs"])
+    rules = Rules(**data["rules"])
+    # Only the original, complete v1 configuration may omit the model and quote basis.
+    if mode not in ("live", "replay", "archive") or settings(costs, rules, version) != raw:
+        raise ValueError("unsupported run configuration")
+    return mode, costs, rules
+
+
 def open_run(name: str, mode: str, costs: Costs | None, rules: Rules = Rules()):
     path = location(name)
-    settings = {"rules": asdict(rules), "costs": asdict(costs) if costs else None}
-    config = (mode, json.dumps(settings, sort_keys=True), 1)
     if path.exists():
         if mode != "live":
             raise ValueError("choose a new run name")
         db = sqlite3.connect(path.as_uri(), uri=True)
-        if db.execute("SELECT * FROM config").fetchone() != config:
+        try:
+            if read_config(db) != (mode, costs, rules):
+                raise ValueError("run configuration changed")
+        except Exception:
             db.close()
-            raise ValueError("run configuration changed")
+            raise
     else:
         path.touch(mode=0o600, exist_ok=False)
         db = sqlite3.connect(path.as_uri(), uri=True)
         db.executescript(SCHEMA)
         with db:
-            db.execute("INSERT INTO config VALUES (?,?,?)", config)
+            db.execute("INSERT INTO config VALUES (?,?,?)", (mode, settings(costs, rules, 2), 2))
     return db
 
 
