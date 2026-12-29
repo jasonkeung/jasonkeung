@@ -37,9 +37,10 @@ export function validTickets(data) {
     'fill_count', 'bought', 'sold', 'expired', 'inventory', 'realized_usd'];
   return data?.source === 'crowdvolt-paper' && Number.isSafeInteger(data.as_of_ms) && data.as_of_ms > 0 &&
     data.as_of_ms <= Date.now() + 5000 && Number.isSafeInteger(data.usable_books) && Number.isSafeInteger(data.failures) &&
-    Array.isArray(data.strategies) && data.strategies.length === ticketNames.size &&
-    data.strategies.every(row => ticketNames.has(row?.strategy_id) && keys.every(key => Number.isFinite(row[key]))) &&
-    new Set(data.strategies.map(row => row.strategy_id)).size === ticketNames.size;
+    Array.isArray(data.strategies) && data.strategies.length >= ticketNames.size &&
+    data.strategies.every(row => typeof row?.strategy_id === 'string' && /^ticket-[a-z0-9][a-z0-9_-]{0,47}$/.test(row.strategy_id) && keys.every(key => Number.isFinite(row[key]))) &&
+    new Set(data.strategies.map(row => row.strategy_id)).size === data.strategies.length &&
+    [...ticketNames.keys()].every(id => data.strategies.some(row => row.strategy_id === id));
 }
 
 function useFeed(ticket) {

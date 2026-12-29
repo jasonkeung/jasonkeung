@@ -92,7 +92,7 @@ function Journal({ id }) {
 
 export default function Research({ row, demo }) {
   const id = row.strategy_id;
-  const ticket = ticketNames.has(id);
+  const ticket = id.startsWith('ticket-');
   const note = notes.get(id);
   const [brief, test, launch, pr] = note ?? [];
   const changes = ticket
@@ -105,7 +105,7 @@ export default function Research({ row, demo }) {
       <h3 className="text-xl font-bold">Research notes</h3>
       {brief && <p className="mt-2">{brief}</p>}
       {test && <><h4 className="mt-4 font-bold">What we’re testing</h4><p className="mt-1">{test}</p></>}
-      {!ticket && !demo && /^[a-z0-9_-]+$/.test(id) && <Journal key={id} id={id} />}
+      {!demo && /^[a-z0-9_-]+$/.test(id) && <Journal key={id} id={id} />}
       {ticket && id !== 'ticket-cash' && <div className="mt-4">
         <h4 className="font-bold">Paper observations</h4>
         <p className="mt-1">{row.bought === 0

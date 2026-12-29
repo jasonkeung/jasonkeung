@@ -167,6 +167,7 @@ def unpack(payload: str) -> Frame:
         data["confirmed"],
         None if changed is None else tuple(changed),
         data.get("clock_retired", False),
+        tuple(data.get("active", ("pressure", "confirmed"))),
     )
 
 

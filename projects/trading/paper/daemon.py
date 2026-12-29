@@ -428,6 +428,8 @@ class Archive:
                                       WHERE started=? AND strategy=? ORDER BY id DESC LIMIT -1 OFFSET 100)""", key)
                     self.activity(db, row)
                 db.commit()
+                from experiments import summaries
+                data["backtests"] = summaries(self.db.parent / "experiments", {r["strategy_id"] for r in data["strategies"]})
                 publish(self.path, json.dumps(data).encode())
 
 

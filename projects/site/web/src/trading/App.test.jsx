@@ -58,7 +58,7 @@ it('flags stale results and halted strategies', async () => {
 });
 
 it('shows venue-specific public notes, changes and aggregate ticket accounting', async () => {
-  const strategies = ['cash', 'clock', 'pressure', 'confirmed'].map(key => ({
+  const strategies = ['cash', 'clock', 'pressure', 'confirmed', 'depth-v2'].map(key => ({
     strategy_id: 'ticket-' + key, final_equity_usd: 1000, net_pnl_usd: 0, return_on_capital_pct: 0,
     fees_paid_usd: 0, max_drawdown_usd: 0, fill_count: 0, bought: 0, sold: 0, expired: 0, inventory: 0, realized_usd: 0,
   }));
