@@ -167,3 +167,31 @@ The daemon stores simulated executions and results on the persistent volume at `
 Each prediction strategy shows up to 25 recent fills and 25 recent order events in its current session. Net P&L at execution uses the portfolio mark visible to the strategy. Non-fill summaries flush with each dashboard update and retain only the last 100 per strategy per session. The chart uses up to 96 quarter-hour samples, including the latest incomplete bucket. Fills remain in the private archive.
 
 CrowdVolt shows the last 50 journal actions and up to 144 poll marks per strategy. Actions within one update share the closing portfolio P&L. Closed ticket P&L uses the matched purchase cost and net resale proceeds, with zero proceeds at expiry. The public feed omits identifiers, raw books, ticket tiers and tuning settings.
+
+## Private historical experiments
+
+Both services run diagnostic comparisons in addition to paper trading. They never promote or retire a strategy. Treat fills as simulated and keep the raw inputs and results off Git. The two jobs use independent $1,000 portfolios and start each window flat. Do not add P&L across windows, particularly overlapping ones.
+
+### Polymarket US
+
+The daemon queues normalized Rust input lines after sending them to the live engine. This includes books, trades and market status changes using the same receive clock as paper execution. The recorder closes a segment after two hours or about 64 MiB, whichever comes first. An overflow or oversized message breaks continuity and discards the affected segment. No incomplete file is replayed. A slow research worker can skip a segment. Disk pressure stops capture independently of trading.
+
+The private directory `/data/private/experiments` retains six complete recordings with matching market specs, plus up to 180 JSON reports with input SHA-256. A rolling deployment can overlap the last session and leave partial files. Use the same binary revision to reproduce a scenario inside the container with a chosen recording:
+
+```sh
+/app/trading-engine replay-universe "$(cat "$stem.specs")" base < "$stem.ndjson"
+```
+
+The same roster is replayed at 120 ms submission and cancellation latency under conservative, probabilistic and optimistic queues. The slow scenario uses 500 ms and conservative queues. Keep optimistic results as sensitivity checks only. Each segment starts without prior training, working orders or inventory. Short segments may not provide enough warmup. Display-only price histories cannot stand in for these inputs.
+
+### CrowdVolt
+
+The ticket worker evaluates up to 14 days of private frames after the first poll in each UTC half-day. It preserves recorded news availability, never refetches observations during replay, and writes a timestamped JSON report under the private tickets directory in `experiments/`. Each report records parameters, input digest, coverage and strategy outcomes in cents. Compare the configured fee stress with zero residual fees, a longer transfer hold and two alternative timing windows. The baseline uses the saved profile. Only the timing strategy uses the clock entry parameter. Missing signals or no closed positions mean insufficient evidence. No automatic ticket report expiry.
+
+For an offline time split use a private run name and explicit UTC bounds. Both bounds are inclusive, so avoid reusing a boundary frame by advancing the next start past the prior end.
+
+```sh
+uv run --locked --project projects/trading/research trading-research tickets sweep "$name" "$start" "$end"
+```
+
+Use chronological discovery and validation windows with a gap at least as long as the position lifecycle, and a separate untouched forward period. Group outcomes by underlying event and compare the same eligible universe. Count expiries and unresolved inventory. Report every tested variant. Require completed independent episodes, adverse assumptions and held-out replication before making roster decisions.

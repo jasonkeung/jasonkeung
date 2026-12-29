@@ -39,7 +39,7 @@ const notes = new Map([
     'Established a no-trade control with the same starting capital.', 118,
   ]],
   ['ticket-clock', [
-    'Looks for one ticket three to four days before the event, provided a buyer is already bidding near the asking price.',
+    'Retired from new entries. The offline benchmark buys three to four days before the event when a bid is near the ask. Existing positions can still exit.',
     'Is timing alone enough to capture late demand? Compare with cash and the more selective supply strategy.',
     'Introduced a timing baseline with a transfer delay and an expiry loss.', 118,
   ]],
@@ -57,7 +57,7 @@ const notes = new Map([
 
 export const ticketNames = new Map([
   ['ticket-cash', 'Hold cash'],
-  ['ticket-clock', 'Event timing'],
+  ['ticket-clock', 'Event timing (retired)'],
   ['ticket-pressure', 'Supply pressure'],
   ['ticket-confirmed', 'News-confirmed pressure'],
 ]);

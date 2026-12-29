@@ -11,7 +11,7 @@ from datetime import timedelta
 from urllib.request import urlopen
 from zoneinfo import ZoneInfo
 
-from . import feed, runner, store
+from . import experiments, feed, runner, store
 from .engine import Costs, Engine, STARTING_CASH, STRATEGIES
 
 URL = "https://raw.githubusercontent.com/jasonkeung/jasonkeung/ticket-news/projects/trading/news.json"
@@ -111,6 +111,7 @@ def activity(db, strategy):
             "payout",
             "expired",
             "timeout",
+            "retired",
             "unsold",
             "schedule_change",
             "missing_or_invalid",
@@ -225,6 +226,7 @@ def serve():
                         )
                     )
                 )
+                experiments.schedule(RUN, at)
                 time.sleep(600)
 
 

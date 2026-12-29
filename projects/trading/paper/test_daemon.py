@@ -133,6 +133,17 @@ class USFeed(unittest.TestCase):
             capture_output=True,
             check=True,
         )
+        import tempfile
+        from experiments import sweep, SCENARIOS
+        with tempfile.TemporaryDirectory() as root:
+            tape = Path(root) / "sample.ndjson"
+            tape.write_text("".join(json.dumps(e) + "\n" for e in events))
+            replay = sweep(tape, args, binary)
+            self.assertEqual(replay, sweep(tape, args, binary))
+            self.assertEqual(list(replay["scenarios"]), list(SCENARIOS))
+            for report in replay["scenarios"].values():
+                self.assertEqual(report["source"], "historical")
+                self.assertEqual(report["as_of_ms"], 7000)
         data = json.loads(proc.stdout.splitlines()[0])
         self.assertEqual(data["market_count"], 2)
         count = len(data["strategies"])
@@ -213,3 +224,23 @@ class Persistence(unittest.TestCase):
                 self.assertEqual(db.execute("SELECT COUNT(*) FROM sessions").fetchone()[0], 2)
                 self.assertEqual(db.execute("SELECT COUNT(*) FROM performance").fetchone()[0], 2)
                 self.assertEqual(db.execute("SELECT strategy,ts FROM fills").fetchall(), [("old", 1100)])
+
+
+class HistoricalCapture(unittest.TestCase):
+    def test_incomplete_segments_are_discarded(self):
+        import queue
+        import tempfile
+        from experiments import Recorder, WINDOW_MS
+
+        with tempfile.TemporaryDirectory() as root:
+            recorder = Recorder.__new__(Recorder)
+            recorder.root = Path(root)
+            recorder.specs = "[]"
+            recorder.jobs = queue.Queue()
+            recorder.lines = queue.Queue()
+            for item in [(1, 0), (3, 5), (4, 10), (5, WINDOW_MS + 10)]:
+                recorder.lines.put((*item, str(item[0]).encode() + b"\n"))
+            recorder.segment()
+            self.assertTrue(recorder.jobs.empty())
+            recorder.segment()
+            self.assertEqual(recorder.jobs.get_nowait().read_bytes(), b"4\n5\n")

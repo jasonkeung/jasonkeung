@@ -6,6 +6,7 @@ import json
 import sqlite3
 import sys
 from contextlib import closing
+from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 
 import pytest
@@ -219,7 +220,8 @@ def test_live_restart_signal_and_identical_offline_replay(monkeypatch, capsys):
     assert main(["tickets", "live", "sample", *ASSUME]) == 0
     assert main(["tickets", "live", "sample"]) == 1
     assert read("sample", "SELECT count(*) FROM research_queue") == [(1,)]
-    assert read("sample", "SELECT action FROM journal") == [("submit_buy",), ("buy",)]
+    assert read("sample", "SELECT action FROM journal") == []
+    assert read("sample", "SELECT COUNT(*) FROM frames WHERE json_extract(payload, '$.clock_retired')") == [(2,)]
     monkeypatch.setattr(feed, "get", lambda *_: pytest.fail("network on replay"))
     assert main(["tickets", "replay", "sample", "copy", *ASSUME]) == 0
     for table in ("frames", "journal", "performance", "signals"):
@@ -316,7 +318,8 @@ def test_private_profile_cli_and_fee_gate(monkeypatch, capsys):
     monkeypatch.setattr(feed, "fetch_books", lambda _: [raw()])
     monkeypatch.setattr(runner, "clock", lambda: BASE)
     assert main(["tickets", "live", "out", "--profile", "example"]) == 0
-    assert read("out", "SELECT action FROM journal") == [("submit_buy",)]
+    assert read("out", "SELECT action FROM journal") == []
+    assert json.loads(read("out", "SELECT settings FROM config")[0][0])["costs"] == vars(FEES)
     path.write_text('{"rules":{"secret_parameter":300000}}')
     assert main(["tickets", "live", "out", "--profile", "example"]) == 1
     assert "secret_parameter" not in str(capsys.readouterr())
@@ -351,7 +354,9 @@ def test_legacy_stress_restore_and_same_settings_replay(capsys):
     ((raw_config, version),) = read("copy", "SELECT settings, version FROM config")
     assert version == 2
     assert json.loads(raw_config) == json.loads(legacy) | {
-        "fee_model": "book-price-stress-v1", "ask_basis": "unknown", "bid_basis": "unknown"
+        "fee_model": "book-price-stress-v1",
+        "ask_basis": "unknown",
+        "bid_basis": "unknown",
     }
     with pytest.raises(SystemExit):
         main(["tickets", "replay", "legacy", "conflict", "--same-settings", *ASSUME])
@@ -362,7 +367,7 @@ def test_legacy_stress_restore_and_same_settings_replay(capsys):
 def test_unknown_fee_model_or_basis_cannot_restore_or_replay(change):
     with closing(store.open_run("source", "live", FEES)) as db, db:
         store.record(db, frame())
-        raw_config, = db.execute("SELECT settings FROM config").fetchone()
+        (raw_config,) = db.execute("SELECT settings FROM config").fetchone()
         db.execute("UPDATE config SET settings=?", (json.dumps(json.loads(raw_config) | change, sort_keys=True),))
     with pytest.raises(ValueError):
         store.open_run("source", "live", FEES)
@@ -380,3 +385,36 @@ def test_unverified_metadata_cannot_activate_trading_or_reprice_book():
     assert main(["tickets", "replay", "observed", "copy", "--same-settings"]) == 0
     assert read("copy", "SELECT * FROM journal") == []
     assert json.loads(read("copy", "SELECT settings FROM config")[0][0])["fee_model"] == "observation-only"
+
+
+def test_sweep_chronological_cutoff_pagination_and_private_source():
+    from trading_research.tickets.experiments import run
+
+    with closing(store.open_run("sample", "live", FEES)) as db, db:
+        for i in range(501):
+            store.record(db, replace(frame(0, event=str(i)), clock_retired=True))
+        store.record(db, frame(0.5, event="0"))
+        store.record(db, frame(1, event="future"))
+    result = run("sample", BASE, BASE + HOUR / 2)
+    assert result == run("sample", BASE, BASE + HOUR / 2)
+    assert result["frames"] == 502 and result["events"] == 501
+    assert result["scenarios"]["base"]["reports"]["clock"]["bought"] == 1
+    assert result["scenarios"]["later_entry"]["reports"]["clock"]["bought"] == 0
+    with closing(store.open_run("sample", "live", FEES)) as db:
+        assert db.execute("SELECT COUNT(*) FROM journal").fetchone()[0] == 0
+
+
+def test_clock_retirement_cancels_buys_and_preserves_exits():
+    pending = Engine(FEES)
+    pending.step(frame())
+    pending.step(replace(frame(0.5), clock_retired=True))
+    assert pending.journal[0][3:] == ("cancel_buy", 10000, 0, "retired")
+    pending.step(replace(frame(1), clock_retired=True))
+    assert not pending.reports()["clock"]["pending"]
+
+    held = Engine(FEES)
+    held.step(frame())
+    held.step(frame(0.5))
+    for hour in (25, 25.5):
+        held.step(replace(frame(hour, bid=13000, ask=14000), clock_retired=True))
+    assert held.reports()["clock"]["sold"] == 1

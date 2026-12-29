@@ -86,6 +86,7 @@ def test_service_restores_legacy_run_and_labels_stress(monkeypatch, tmp_path, ca
 
     monkeypatch.setattr(service.runner, "poll", poll)
     monkeypatch.setattr(service, "refresh", lambda _: 0)
+    monkeypatch.setattr(service.experiments, "schedule", lambda *_: None)
     monkeypatch.setattr(service.time, "sleep", stop)
     with pytest.raises(StopIteration):
         service.serve()

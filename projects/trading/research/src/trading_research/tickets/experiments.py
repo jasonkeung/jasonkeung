@@ -1,0 +1,124 @@
+"""Private rolling sensitivity runs over immutable paper frames."""
+
+import hashlib
+import json
+import sqlite3
+import threading
+from contextlib import closing
+from dataclasses import asdict, replace
+from datetime import timedelta
+
+from . import store
+from .engine import Costs, Engine, Rules
+from .feed import instant
+
+
+def evaluate(frames, costs, rules=Rules()):
+    scenarios = {
+        "base": (costs, rules),
+        "zero_residual": (Costs(0, 0, 0, 0), rules),
+        "slower_transfer": (costs, replace(rules, transfer_hours=min(rules.transfer_hours + 12, rules.entry_min_hours - rules.deadline_hours - 1))),
+        "earlier_entry": (costs, replace(rules, clock_hours=rules.entry_max_hours)),
+        "later_entry": (costs, replace(rules, clock_hours=min(rules.entry_max_hours, rules.entry_min_hours + 6))),
+    }
+    engines = {name: Engine(*params) for name, params in scenarios.items()}
+    digest = hashlib.sha256()
+    first = last = None
+    count = confirmed = 0
+    events = set()
+    for raw in frames:
+        frame = replace(store.unpack(raw), clock_retired=False)  # Keep timing as an offline control.
+        digest.update(raw.encode() + b"\n")
+        count += 1
+        first = first or frame.at
+        last = frame.at
+        if frame.event:
+            events.add(frame.event)
+            confirmed += int(frame.confirmed)
+        for engine in engines.values():
+            store.apply(None, engine, frame, write=False)
+    if not count:
+        raise ValueError("empty window")
+    return dict(
+        version=1,
+        first=first.isoformat(),
+        last=last.isoformat(),
+        frames=count,
+        events=len(events),
+        confirmed_frames=confirmed,
+        sha256=digest.hexdigest(),
+        scenarios={
+            name: dict(costs=asdict(scenarios[name][0]), rules=asdict(scenarios[name][1]), reports=engine.reports())
+            for name, engine in engines.items()
+        },
+    )
+
+
+def run(name, start, end):
+    if start >= end:
+        raise ValueError("invalid experiment window")
+    path = store.location(name)
+    with closing(sqlite3.connect(path.as_uri() + "?mode=ro", uri=True)) as db:
+        _, costs, rules = store.read_config(db)
+        if costs is None:
+            raise ValueError("explicit fee scenario required")
+
+        # Release the read lock between pages. Completed frames are append-only.
+        def frames():
+            cursor = start.isoformat()
+            row = 0
+            while True:
+                batch = db.execute(
+                    "SELECT at,rowid,payload FROM frames WHERE at>=? AND (at,rowid)>(?,?) AND at<=? ORDER BY at,rowid LIMIT 500",
+                    (start.isoformat(), cursor, row, end.isoformat()),
+                ).fetchall()
+                if not batch:
+                    break
+                for cursor, row, raw in batch:
+                    yield raw
+
+        return evaluate(frames(), costs, rules)
+
+
+_running = threading.Lock()
+
+
+def schedule(name, at):
+    end = instant(at)
+    slot = int(end.timestamp()) // 43200
+    directory = store.location(name).parent / "experiments"
+    path = directory / f"{name}-{slot}.json"
+
+    def worker():
+        if not _running.acquire(blocking=False):
+            return
+        try:
+            if path.exists():
+                return
+            directory.mkdir(mode=0o700, exist_ok=True)
+            result = run(name, end - timedelta(days=14), end)
+            tmp = path.with_suffix(".tmp")
+            tmp.write_text(json.dumps(result, sort_keys=True))
+            tmp.replace(path)
+            print(
+                "Ticket diagnostic",
+                json.dumps(
+                    {
+                        name: {
+                            key: [report["sold"], report["expired"], report["pnl"]]
+                            for key, report in scenario["reports"].items()
+                        }
+                        for name, scenario in result["scenarios"].items()
+                    }
+                ),
+                flush=True,
+            )
+        except Exception as error:
+            print("Ticket experiment skipped", type(error).__name__, flush=True)
+        finally:
+            _running.release()
+
+    try:
+        threading.Thread(target=worker, daemon=True).start()
+    except RuntimeError:
+        print("Ticket experiment thread unavailable", flush=True)

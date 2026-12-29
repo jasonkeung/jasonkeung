@@ -6,3 +6,4 @@
 !paper/daemon.py
 engine/target
 paper/.venv
+!paper/experiments.py

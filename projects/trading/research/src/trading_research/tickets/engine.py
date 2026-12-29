@@ -83,6 +83,7 @@ class Frame:
     books: tuple[Book, ...]
     confirmed: bool = False
     changed: tuple[str, ...] | None = None
+    clock_retired: bool = False
 
 
 @dataclass(frozen=True)
@@ -235,6 +236,10 @@ class Engine:
         remaining = frame.start - now
         order = p.orders.get(event)
         ticket = p.inventory.get(event)
+        if frame.clock_retired and p.name == "clock" and not ticket:
+            if order:
+                self.cancel(p, event, "retired")
+            return
         buy, sell = costs.buy(book.ask), costs.sell(book.bid)
         if order:
             if tier != order.tier or book.observed < order.at + timedelta(minutes=self.rules.delay_minutes):

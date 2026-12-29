@@ -266,6 +266,37 @@ pub fn run_markets(
     exchange: Exchange,
     learn: bool,
 ) -> io::Result<()> {
+    run_config(specs, exchange, learn, None)
+}
+
+pub fn replay(specs: Vec<(String, i64, i64)>, scenario: &str) -> io::Result<()> {
+    use trading_engine::types::QueueModel;
+    let (queue_model, latency) = match scenario {
+        "base" => (QueueModel::Conservative, 120),
+        "slow" => (QueueModel::Conservative, 500),
+        "probabilistic" => (QueueModel::Probabilistic, 120),
+        "optimistic" => (QueueModel::Optimistic, 120),
+        _ => return Err(io::Error::other("unknown scenario")),
+    };
+    run_config(
+        specs,
+        Exchange::PolymarketUs,
+        true,
+        Some(SimulatorConfig {
+            queue_model,
+            submit_latency_ms: latency,
+            cancel_latency_ms: latency,
+            ..Default::default()
+        }),
+    )
+}
+
+fn run_config(
+    specs: Vec<(String, i64, i64)>,
+    exchange: Exchange,
+    learn: bool,
+    replay: Option<SimulatorConfig>,
+) -> io::Result<()> {
     let markets: Vec<_> = specs
         .into_iter()
         .map(
@@ -284,7 +315,7 @@ pub fn run_markets(
         )
         .collect();
 
-    let archive = std::env::var_os("PAPER_ARCHIVE").is_some();
+    let archive = replay.is_none() && std::env::var_os("PAPER_ARCHIVE").is_some();
     let raw = if learn {
         ROSTER
     } else {
@@ -302,7 +333,7 @@ pub fn run_markets(
     }
     let count = markets.len();
     let mut last = HashMap::new();
-    let mut engine = ResearchEngine::new(markets, strategies, SimulatorConfig::default());
+    let mut engine = ResearchEngine::new(markets, strategies, replay.unwrap_or_default());
     let mut next = Instant::now();
     for line in io::stdin().lock().lines() {
         let event: MarketEvent = serde_json::from_str(&line?)?;
@@ -311,6 +342,9 @@ pub fn run_markets(
             return Err(io::Error::other("unexpected paper ticker"));
         }
         engine.step(&event);
+        if replay.is_some() {
+            continue;
+        }
         let now = event.recv_ts_ms();
         match &event {
             MarketEvent::BookSnapshot { market_id, .. }
@@ -338,6 +372,13 @@ pub fn run_markets(
             println!("{snapshot}");
             next = Instant::now() + Duration::from_secs(5);
         }
+    }
+    if replay.is_some() {
+        let result = engine.dashboard(DashboardSource::Historical);
+        if result["as_of_ms"].is_null() {
+            return Err(io::Error::other("empty replay"));
+        }
+        println!("{result}");
     }
     Ok(())
 }
