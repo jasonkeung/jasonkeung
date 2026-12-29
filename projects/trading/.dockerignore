@@ -1,0 +1,8 @@
+*
+!engine/
+!engine/Cargo.*
+!engine/src/**
+!paper/
+!paper/daemon.py
+engine/target
+paper/.venv

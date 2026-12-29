@@ -122,3 +122,16 @@ cargo run -q --manifest-path projects/trading/engine/Cargo.toml -- dashboard-dem
 ```
 
 For a future live paper runner, capture `engine.dashboard(DashboardSource::Paper)` after receiving events, without calling `finish()`. Send the snapshot to a background writer and atomically rename its temporary file to `current.json` on the same volume. Mount the directory read-only at `/var/lib/trading` in the Coolify web container. Only this exact file is served. Its contents are public, so use public strategy aliases and never publish raw replay summaries, positions, or credentials. The runner and volume are not provisioned by this change.
+
+### Live Kalshi pilot
+
+Use a Coolify Dockerfile application from main with base directory `/projects/trading`, Dockerfile `/Dockerfile`, watch path `projects/trading/**`, no public port or domain, and the image health check. Mount a dedicated persistent directory owned by UID 10001 at `/data`, with the same directory mounted read-only at `/var/lib/trading` on the web app. Use a single writer. Set runtime-only variables `KALSHI_TICKER` (one active linear-cent standard-fee market), `KALSHI_KEY_ID` and `KALSHI_PEM_BASE64` (base64 of a dedicated read-only key's PEM). Keep the key out of build arguments and logs. Confirm “Book synchronized” and advancing timestamps on the public page.
+
+The Python adapter subscribes to the [Kalshi order book](https://docs.kalshi.com/websockets/orderbook-updates) in YES prices and public trades. It normalizes signed deltas to absolute levels, halts on gaps and reconnects with a fresh snapshot. It uses local arrival time for both engine clocks, rejecting updates with a supplied ts_ms more than five seconds off local time. This pilot measures forward behavior with arrival ordering. It cannot establish exchange-time latency or exact queue position. The Rust process gets no credentials. Its two independent $1,000 portfolios run the inventory maker and volume breakout baseline with conservative queues and 120 ms simulated latency. Results are marked to market. Reconnects preserve portfolios, process restarts reset them. Switch the ticker manually before expiry. No automatic settlement, rotation or cross-venue trading is enabled.
+
+Run the container tests from this directory with
+
+```sh
+docker build -t jk-paper .
+docker run --rm -v "$PWD/paper/test_daemon.py:/app/test_daemon.py:ro" -e ENGINE=/app/trading-engine jk-paper python -m unittest -v
+```

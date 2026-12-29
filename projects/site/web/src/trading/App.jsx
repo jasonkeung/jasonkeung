@@ -140,6 +140,7 @@ export default function Trading() {
         {status === 'empty' && <><strong>Synthetic replay.</strong> No paper feed connected. Each strategy started with $1,000.</>}
         {status === 'error' && 'Paper feed unavailable. Retrying automatically. '}
         {data && <>{stale || status === 'error' ? 'Last known results' : 'Paper results'} as of {new Date(data.as_of_ms).toLocaleString()}.</>}
+        {Number.isSafeInteger(data?.started_ms) && <p>Session started {new Date(data.started_ms).toLocaleString()}.</p>}
       </div>
       {data && <Results strategies={data.strategies} />}
       {status === 'empty' && <Results strategies={demo.strategies} />}

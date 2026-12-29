@@ -1,3 +1,4 @@
+mod paper;
 use std::env;
 use std::fs::File;
 use std::io::{self, BufReader};
@@ -209,6 +210,7 @@ fn main() {
             run_replay_ndjson(path);
         }
         "bench" => run_bench(),
+        "paper-kalshi" => paper::run(args.get(2).expect("ticker required").clone()).unwrap(),
         other => {
             eprintln!(
                 "Unknown command: {other}. Use `replay-demo`, `dashboard-demo`, `replay-ndjson <path|->`, or `bench`."
