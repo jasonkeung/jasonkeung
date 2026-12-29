@@ -38,9 +38,15 @@ def _cmd_snapshot_live(limit: int) -> None:
 
 
 def main(argv: list[str] | None = None) -> int:
+    argv = sys.argv[1:] if argv is None else argv
+    if argv[:1] == ["tickets"]:
+        from trading_research.tickets.runner import main as ticket_main
+
+        return ticket_main(argv[1:])
     parser = argparse.ArgumentParser(prog="trading-research")
     sub = parser.add_subparsers(dest="command", required=True)
 
+    sub.add_parser("tickets", help="NYC ticket research, private paper capture and replay")
     snap = sub.add_parser("snapshot-live", help="Fetch keyless read-only public market snapshots")
     snap.add_argument("--limit", type=int, default=3)
 
