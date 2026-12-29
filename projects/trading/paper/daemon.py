@@ -201,8 +201,7 @@ class PolymarketUS(Book):
         return self.event("book_snapshot", seq=self.seq, bids=bids, asks=asks)
 
 
-def polymarket_config():
-    slug = os.environ["PM_US_MARKET_SLUG"]
+def metadata(slug):
     url = "https://gateway.polymarket.us/v1/market/slug/" + quote(slug, safe="")
     with urllib.request.urlopen(url, timeout=10) as response:
         market = json.load(response, parse_float=Decimal)["market"]
@@ -218,11 +217,34 @@ def polymarket_config():
     minimum = micros(market["minimumTradeQty"])
     if tick not in (1000, 10000) or not 0 < minimum <= 5000000:
         raise ValueError("unsupported tick or minimum")
+    return tick, minimum
+
+
+def universe(slugs):
+    books, specs = {}, []
+    if not 1 <= len(slugs) <= 32:
+        raise ValueError("expected 1 to 32 markets")
+    for slug in dict.fromkeys(slugs):
+        try:
+            tick, minimum = metadata(slug)
+        except (ValueError, KeyError, OSError, TypeError, InvalidOperation) as exc:
+            print("Skipping unavailable market", type(exc).__name__, flush=True)
+            continue
+        specs.append((slug, tick, minimum))
+        books[slug] = PolymarketUS(slug, tick)
+    if not books:
+        raise ValueError("no supported markets")
+    return books, specs
+
+
+def polymarket_config():
+    raw = os.getenv("PM_US_MARKET_SLUGS") or os.environ["PM_US_MARKET_SLUG"]
+    books, specs = universe([s.strip() for s in raw.split(",") if s.strip()])
     seed = base64.b64decode(os.environ["PM_US_SECRET_KEY"], validate=True)
     if len(seed) not in (32, 64):
         raise ValueError("invalid key size")
     key = ed25519.Ed25519PrivateKey.from_private_bytes(seed[:32])
-    return PolymarketUS(slug, tick), key, ["paper-polymarket-us", slug, str(tick), str(minimum)]
+    return books, key, ["paper-universe", json.dumps(specs)]
 
 
 async def send(stream, event):
@@ -230,30 +252,77 @@ async def send(stream, event):
     await stream.drain()
 
 
-async def pump(stream, book, key):
+def route(books, frame):
+    if "heartbeat" in frame and not frame.get("error"):
+        return []
+    msg = frame.get("marketData") or frame.get("trade")
+    book = books[msg["marketSlug"]] if msg else None
+    if not book or frame.get("error"):
+        raise ValueError("invalid subscription or market")
+    expired = book.remote is not None and now() - book.remote.timestamp() * 1000 > 10000
+    prefix = []
+    if expired:
+        book.reset()
+        prefix.append(book.event("market_status", status="halted"))
+    was_open = book.remote is not None
+    try:
+        event = book.parse(frame)
+    except (ValueError, KeyError, TypeError, InvalidOperation):
+        book.reset()
+        return [book.event("market_status", status="halted")]
+    if not event:
+        return prefix
+    if event["kind"] == "book_snapshot" and not was_open:
+        opened = {k: event[k] for k in ("exchange", "market_id", "exchange_ts_ms", "recv_ts_ms")}
+        return prefix + [dict(opened, kind="market_status", status="open"), event]
+    return [event]
+
+
+async def pump(stream, books, key):
+    single = isinstance(books, Book)
+    if single:
+        books = {books.ticker: books}
+    first = next(iter(books.values()))
     delay = 1
+    clock = 0
     while True:
         try:
-            async with connect(book.url, additional_headers=book.headers(key), close_timeout=2) as ws:
-                for subscription in book.subscriptions():
+            async with connect(first.url, additional_headers=first.headers(key), close_timeout=2) as ws:
+                for subscription in first.subscriptions():
+                    if not single:
+                        subscription["subscribe"]["marketSlugs"] = list(books)
                     await ws.send(json.dumps(subscription))
                 while True:
-                    was_open = book.remote is not None
-                    event = book.parse(json.loads(await asyncio.wait_for(ws.recv(), 60)))
-                    if event:
-                        if event["kind"] == "book_snapshot" and not was_open:
-                            await send(
-                                stream,
-                                book.event("market_status", status="open")
-                                | {k: event[k] for k in ("exchange_ts_ms", "recv_ts_ms")},
-                            )
-                            print("Book synchronized", flush=True)
+                    frame = json.loads(await asyncio.wait_for(ws.recv(), 60))
+                    events = [first.parse(frame)] if single else route(books, frame)
+                    for event in events:
+                        if event is None:
+                            continue
+                        clock = max(clock, event["recv_ts_ms"])
+                        event["exchange_ts_ms"] = event["recv_ts_ms"] = clock
+                        if event["kind"] == "book_snapshot":
+                            if single:
+                                await send(
+                                    stream,
+                                    dict(
+                                        kind="market_status",
+                                        status="open",
+                                        market_id=first.ticker,
+                                        exchange=first.exchange,
+                                        exchange_ts_ms=clock,
+                                        recv_ts_ms=clock,
+                                    ),
+                                )
                             delay = 1
                         await send(stream, event)
         except (WebSocketException, OSError, ValueError, KeyError, TypeError, InvalidOperation) as exc:
             print("Feed interrupted", type(exc).__name__, flush=True)
-            book.reset()
-            await send(stream, book.event("market_status", status="halted"))
+            for book in books.values():
+                book.reset()
+                event = book.event("market_status", status="halted")
+                clock = max(clock, event["recv_ts_ms"])
+                event["exchange_ts_ms"] = event["recv_ts_ms"] = clock
+                await send(stream, event)
             await asyncio.sleep(delay)
             delay = min(60, delay * 2)
 

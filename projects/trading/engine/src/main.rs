@@ -210,6 +210,12 @@ fn main() {
             run_replay_ndjson(path);
         }
         "bench" => run_bench(),
+        "paper-universe" => paper::run_markets(
+            serde_json::from_str(&args[2]).unwrap(),
+            Exchange::PolymarketUs,
+            true,
+        )
+        .unwrap(),
         "paper-kalshi" => paper::run(args[2].clone(), Exchange::Kalshi, 10_000, 1_000_000).unwrap(),
         "paper-polymarket-us" => paper::run(
             args[2].clone(),

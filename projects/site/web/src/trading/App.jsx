@@ -4,6 +4,8 @@ import { ArrowLeft } from 'lucide-react';
 import demo from './demo.json';
 
 const names = new Map([
+  ['adaptive-30s', 'Adaptive maker (30 seconds)'],
+  ['adaptive-2m', 'Adaptive maker (2 minutes)'],
   ['inventory-mm', 'Inventory market maker'],
   ['lead-lag-maker', 'Lead–lag maker'],
   ['lead-lag-taker', 'Lead–lag taker'],
@@ -69,6 +71,8 @@ function Detail({ row }) {
   ];
   return <section className="mt-10">
     <h2 className="text-2xl font-bold wrap-anywhere">{name(row)}</h2>
+    {row.strategy_id.startsWith('adaptive-') && Number.isSafeInteger(row.training_samples) &&
+      <p className="mt-2 text-(--text-secondary)">{row.training_samples.toLocaleString()} training samples across markets. Each market needs 30 samples before quotes adapt.</p>}
     <dl className="mt-4 grid grid-cols-2 gap-4 sm:grid-cols-4 lg:grid-cols-7">
       <div className="sm:hidden">
         <dt className="text-sm text-(--text-secondary)">Max drawdown</dt>
@@ -140,6 +144,8 @@ export default function Trading() {
         {status === 'empty' && <><strong>Synthetic replay.</strong> No paper feed connected. Each strategy started with $1,000.</>}
         {status === 'error' && 'Paper feed unavailable. Retrying automatically. '}
         {data && <>{stale || status === 'error' ? 'Last known results' : 'Paper results'} as of {new Date(data.as_of_ms).toLocaleString()}.</>}
+        {Number.isSafeInteger(data?.fresh_markets) && Number.isSafeInteger(data?.market_count) &&
+          <p>{data.fresh_markets} of {data.market_count} markets updated within 10 seconds of this snapshot.</p>}
         {Number.isSafeInteger(data?.started_ms) && <p>Session started {new Date(data.started_ms).toLocaleString()}.</p>}
       </div>
       {data && <Results strategies={data.strategies} />}
