@@ -164,9 +164,9 @@ The daemon stores simulated executions and results on the persistent volume at `
 
 ### Public strategy activity
 
-Each prediction strategy shows up to 25 recent fills and 25 recent order events in its current session. Net P&L at execution uses the portfolio mark visible to the strategy. Non-fill summaries flush with each dashboard update and retain only the last 100 per strategy per session. The chart uses up to 96 quarter-hour samples, including the latest incomplete bucket. Fills remain in the private archive.
+Each prediction strategy shows up to 25 recent fills and 25 recent order events in its current session. Net P&L at execution uses the portfolio mark visible to the strategy. Non-fill summaries flush with each dashboard update and retain only the last 100 per strategy per session. The chart uses up to 96 quarter-hour samples, including the latest incomplete bucket. The public feed shows the subscribed US market slug, trade side, unit price and contract quantity for fills. Accepted or replaced orders show limit price and remaining size when available. They are not trades. Full records and order IDs remain private.
 
-CrowdVolt shows the last 50 journal actions and up to 144 poll marks per strategy. Actions within one update share the closing portfolio P&L. Closed ticket P&L uses the matched purchase cost and net resale proceeds, with zero proceeds at expiry. The public feed omits identifiers, raw books, ticket tiers and tuning settings.
+CrowdVolt shows the last 50 journal actions and up to 144 poll marks per strategy. Actions within one update share the closing portfolio P&L. Closed ticket P&L uses the matched purchase cost and net resale proceeds, with zero proceeds at expiry. Activity uses public event titles and shows one ticket per simulated order or fill. Submitted and canceled orders display the limit. Executed prices exclude separately reported fees. Internal identifiers, raw books, ticket tiers and tuning settings remain private.
 
 ## Private historical experiments
 

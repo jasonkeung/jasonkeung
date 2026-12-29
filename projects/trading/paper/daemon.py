@@ -2,6 +2,7 @@ import asyncio
 import base64
 import json
 import os
+import re
 import sqlite3
 from contextlib import closing
 from collections import defaultdict, deque
@@ -339,10 +340,19 @@ def publish(path, data):
     temp.replace(path)
 
 
+def public_instrument(event, slugs):
+    # US market IDs are public slugs validated at subscription time.
+    slug = event.get("market_id")
+    if isinstance(slug, str) and slug in slugs and re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9._-]{0,199}", slug):
+        return {"instrument": slug}
+    return {}
+
+
 class Archive:
     def __init__(self, path, started):
         self.path = path
         self.started = started
+        self.slugs = set()
         self.pending = defaultdict(lambda: deque(maxlen=100))
         directory = path.parent / "private"
         directory.mkdir(mode=0o700, exist_ok=True)
@@ -359,6 +369,8 @@ class Archive:
             if fill.get("side") not in ("buy", "sell"):
                 continue
             events.append(dict(at=ts, action=fill["side"], role=fill["role"],
+                               side=fill["side"], price_usd=fill["price_micros"]/1e6,
+                               **public_instrument(fill, self.slugs),
                                price=fill["price_micros"]/1e6, quantity=fill["qty_micros"]/1e6,
                                fee=(fill["fee_micros"]-fill["rebate_micros"])/1e6,
                                pnl=fill["pnl_micros"]/1e6 if "pnl_micros" in fill else None))
@@ -373,14 +385,21 @@ class Archive:
     def record(self, data):
         if "action" in data:
             event = data["action"]
+            details = public_instrument(event, self.slugs)
+            quote = data.get("quote")
+            if quote and quote["side"] in ("buy", "sell"):
+                details.update(side=quote["side"], price_usd=quote["price_micros"]/1e6,
+                               quantity=quote["qty_micros"]/1e6)
             self.pending[event["strategy_id"]].append(json.dumps(dict(
                 at=event["ts_ms"], action=event["kind"], reason=event.get("reason"),
-                pnl=data["pnl_micros"]/1e6,
+                pnl=data["pnl_micros"]/1e6, **details,
             )))
             return
         with closing(sqlite3.connect(self.db, timeout=10)) as db, db:
             db.execute("PRAGMA foreign_keys=ON")
             if "roster" in data:
+                self.slugs = {m["market_id"] for m in data.get("markets", ())
+                              if isinstance(m, dict) and m.get("exchange") == "polymarket_us"}
                 db.executescript("""
                     CREATE TABLE IF NOT EXISTS sessions(
                         started INTEGER PRIMARY KEY, configuration TEXT NOT NULL);

@@ -229,6 +229,27 @@ impl Strategy for Universe {
             let pnl = ctx.portfolio.equity_micros - ctx.portfolio.initial_capital_micros;
             let record = match event {
                 ExecutionEvent::Fill(fill) => serde_json::json!({"fill":fill, "pnl_micros":pnl}),
+                ExecutionEvent::Accepted {
+                    order_id,
+                    market_id,
+                    ..
+                }
+                | ExecutionEvent::Replaced {
+                    order_id,
+                    market_id,
+                    ..
+                } => {
+                    let quote = ctx
+                        .working_orders_for_market(market_id)
+                        .find(|o| &o.order_id == order_id)
+                        .map(|o| {
+                            serde_json::json!({
+                                "side":o.side, "price_micros":o.price_micros,
+                                "qty_micros":o.remaining_qty_micros
+                            })
+                        });
+                    serde_json::json!({"action":event, "pnl_micros":pnl, "quote":quote})
+                }
                 _ => serde_json::json!({"action":event, "pnl_micros":pnl}),
             };
             println!("{record}");

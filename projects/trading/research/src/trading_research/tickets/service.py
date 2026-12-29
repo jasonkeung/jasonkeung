@@ -85,9 +85,9 @@ def refresh(db):
 def activity(db, strategy):
     # A single book update can cause several actions. They share the closing mark of that frame.
     events = []
-    for at, action, reason, fee, report, closed in db.execute(
+    for at, action, reason, fee, report, price, title, closed in db.execute(
         """
-        SELECT j.at, j.action, j.reason, j.fee, p.report,
+        SELECT j.at, j.action, j.reason, j.fee, p.report, j.price, e.title,
                CASE WHEN j.action IN ('sell','expire') THEN
                    j.price - j.fee - (
                        SELECT b.price + b.fee FROM journal b
@@ -96,6 +96,7 @@ def activity(db, strategy):
                    )
                END
         FROM journal j JOIN performance p ON p.at=j.at AND p.strategy=j.strategy
+        LEFT JOIN events e ON e.event=j.event
         WHERE j.strategy=? ORDER BY j.rowid DESC LIMIT 50
     """,
         (strategy,),
@@ -120,8 +121,14 @@ def activity(db, strategy):
             "exit_withdrawn",
         }:
             reason = None
+        details = {}
+        if title:
+            details["instrument"] = " ".join(title.split())[:180]
+        if action.endswith(("buy", "sell")):
+            details.update(side=action.split("_")[-1], quantity=1, price_usd=price / 100)
         events.append(
             dict(
+                **details,
                 at=int(feed.instant(at).timestamp() * 1000),
                 action=action,
                 reason=reason,

@@ -152,7 +152,7 @@ def test_activity_uses_strategy_frame_pnl_and_redacts_ticket(tmp_path, monkeypat
         for strategy, pnl in [("clock", -123), ("cash", 0)]:
             db.execute("INSERT INTO performance VALUES (?,?,?,?)", (at, "", strategy, '{"pnl":%d}' % pnl))
         result = service.activity(db, "clock")
-        assert result["activity"] == [dict(at=1893456000000, action="buy", reason="clock", fee=5.21, pnl=-1.23)]
+        assert result["activity"] == [dict(at=1893456000000, action="buy", reason="clock", fee=5.21, pnl=-1.23, side="buy", price_usd=102, quantity=1)]
         assert result["history"] == [[1893456000000, -1.23]]
         assert service.activity(db, "cash")["activity"] == []
 
@@ -169,6 +169,10 @@ def test_closed_ticket_pnl_includes_entry_and_exit_costs(tmp_path, monkeypatch):
                 (at, "clock", event, "tier", action, price, fee, "clock"),
             )
             db.execute("INSERT INTO performance VALUES (?,?,?,?)", (at, event, "clock", '{"pnl":0}'))
+        db.execute("INSERT INTO events VALUES (?,?,?,?,?,?)", ("a", at, at, "Public show", "venue", None))
         rows = service.activity(db, "clock")["activity"]
+        assert rows[1]["instrument"] == "Public show"
+        assert rows[1]["price_usd"] == 120 and rows[1]["side"] == "sell" and rows[1]["quantity"] == 1
+        assert "price_usd" not in rows[0]
         assert rows[0]["trade_pnl"] == -52.75
         assert rows[1]["trade_pnl"] == 8.50
