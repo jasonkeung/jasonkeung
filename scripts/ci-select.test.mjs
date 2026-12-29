@@ -5,7 +5,7 @@ import test from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { selectJobs } from './ci-select.mjs';
 
-const allLinux = ['lint', 'web', 'media', 'content', 'mcp', 'inference',
+const allLinux = ['lint', 'web', 'media', 'content', 'mcp', 'inference', 'trading',
   'image_web', 'image_api', 'image_worker', 'image_mcp', 'image_inference', 'images'];
 const allImages = ['web', 'api', 'worker', 'mcp', 'inference'];
 const workspaces = ['lint', 'web', 'image_web', 'images'];
@@ -70,6 +70,10 @@ test('UsageBar changes select the macOS Swift job', () => {
 
 test('Content changes select its tests and lint', () => {
   check(['projects/content/pigeonhole.test.mjs'], ['lint', 'content']);
+});
+
+test('Trading changes select its tests and lint', () => {
+  check(['projects/trading/src/simulator.ts', 'projects/trading/test/fees.test.ts'], ['lint', 'trading']);
 });
 
 test('MCP changes select its tests, lint, and image', () => {
