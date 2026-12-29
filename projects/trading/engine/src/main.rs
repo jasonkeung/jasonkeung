@@ -210,7 +210,14 @@ fn main() {
             run_replay_ndjson(path);
         }
         "bench" => run_bench(),
-        "paper-kalshi" => paper::run(args.get(2).expect("ticker required").clone()).unwrap(),
+        "paper-kalshi" => paper::run(args[2].clone(), Exchange::Kalshi, 10_000, 1_000_000).unwrap(),
+        "paper-polymarket-us" => paper::run(
+            args[2].clone(),
+            Exchange::PolymarketUs,
+            args[3].parse().unwrap(),
+            args[4].parse().unwrap(),
+        )
+        .unwrap(),
         other => {
             eprintln!(
                 "Unknown command: {other}. Use `replay-demo`, `dashboard-demo`, `replay-ndjson <path|->`, or `bench`."

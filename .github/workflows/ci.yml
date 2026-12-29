@@ -242,6 +242,10 @@ jobs:
       - run: uv sync --locked --project projects/trading/research
       - run: uv run --locked --project projects/trading/research ruff check projects/trading/research
       - run: uv run --locked --directory projects/trading/research python -m pytest
+      - run: cargo build --locked --manifest-path projects/trading/engine/Cargo.toml
+      - run: uv run --no-project --with cryptography==51.0.1 --with websockets==17.4 python -m unittest discover -s projects/trading/paper
+        env:
+          ENGINE: projects/trading/engine/target/debug/trading-engine
 
   macos_swift:
     needs: changes

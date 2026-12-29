@@ -4,7 +4,8 @@ import json
 import os
 import time
 import urllib.request
-from decimal import Decimal
+from decimal import Decimal, InvalidOperation
+from datetime import datetime
 from pathlib import Path
 from urllib.parse import quote
 
@@ -51,6 +52,17 @@ def price(value):
 
 
 class Book:
+    exchange = "kalshi"
+    url = URL
+    headers = staticmethod(headers)
+
+    def subscriptions(self):
+        for i, channel in enumerate(("orderbook_delta", "trade"), 1):
+            params = dict(channels=[channel], market_ticker=self.ticker)
+            if i == 1:
+                params["use_yes_price"] = True
+            yield dict(id=i, cmd="subscribe", params=params)
+
     def __init__(self, ticker):
         self.ticker = ticker
         self.seq = 0
@@ -66,7 +78,7 @@ class Book:
         return dict(
             kind=kind,
             market_id=self.ticker,
-            exchange="kalshi",
+            exchange=self.exchange,
             exchange_ts_ms=self.last,
             recv_ts_ms=self.last,
             **fields,
@@ -122,6 +134,97 @@ class Book:
         return self.event("book_delta", seq=self.seq, side=side, price_micros=p, size_micros=q)
 
 
+class PolymarketUS(Book):
+    exchange = "polymarket_us"
+    path = "/v1/ws/markets"
+    url = "wss://api.polymarket.us" + path
+
+    def __init__(self, ticker, tick):
+        super().__init__(ticker)
+        self.tick = tick
+
+    def headers(self, key):
+        ts = str(now())
+        signature = key.sign((ts + "GET" + self.path).encode())
+        return {
+            "X-PM-Access-Key": os.environ["PM_US_KEY_ID"],
+            "X-PM-Timestamp": ts,
+            "X-PM-Signature": base64.b64encode(signature).decode(),
+        }
+
+    def subscriptions(self):
+        for channel in ("MARKET_DATA", "TRADE"):
+            yield {
+                "subscribe": {
+                    "requestId": channel,
+                    "subscriptionType": "SUBSCRIPTION_TYPE_" + channel,
+                    "marketSlugs": [self.ticker],
+                    "responsesDebounced": False,
+                }
+            }
+
+    def level(self, px, qty):
+        p, q = micros(px["value"]), micros(qty)
+        if px.get("currency", "USD") != "USD" or not 0 < p < 1_000_000 or p % self.tick or q <= 0:
+            raise ValueError("invalid level")
+        return dict(price_micros=p, size_micros=q)
+
+    def parse(self, frame):
+        if frame.get("error"):
+            raise ValueError("subscription error")
+        if "heartbeat" in frame:
+            return
+        trade = "trade" in frame
+        msg = frame["trade" if trade else "marketData"]
+        if msg["marketSlug"] != self.ticker:
+            raise ValueError("wrong market")
+        if not trade and msg["state"] != "MARKET_STATE_OPEN":
+            self.reset()
+            return self.event("market_status", status="halted")
+        timestamp = datetime.fromisoformat(msg["tradeTime" if trade else "transactTime"])
+        if timestamp.tzinfo is None or abs(now() - timestamp.timestamp() * 1000) > 5000:
+            raise ValueError("delayed update")
+        if trade:
+            if self.remote is None:
+                return
+            side = {"ORDER_SIDE_BUY": "buy", "ORDER_SIDE_SELL": "sell"}[msg["taker"]["side"]]
+            return self.event("trade", aggressor_side=side, **self.level(msg["price"], msg["quantity"]["value"]))
+        if self.remote is not None and timestamp < self.remote:
+            raise ValueError("out of order snapshot")
+        bids = [self.level(x["px"], x["qty"]) for x in msg.get("bids", [])]
+        asks = [self.level(x["px"], x["qty"]) for x in msg.get("offers", [])]
+        if not bids or not asks or max(x["price_micros"] for x in bids) >= min(x["price_micros"] for x in asks):
+            self.reset()
+            return self.event("market_status", status="halted")
+        self.remote = timestamp
+        self.seq += 1
+        return self.event("book_snapshot", seq=self.seq, bids=bids, asks=asks)
+
+
+def polymarket_config():
+    slug = os.environ["PM_US_MARKET_SLUG"]
+    url = "https://gateway.polymarket.us/v1/market/slug/" + quote(slug, safe="")
+    with urllib.request.urlopen(url, timeout=10) as response:
+        market = json.load(response, parse_float=Decimal)["market"]
+    if (
+        market["slug"] != slug
+        or not market["active"]
+        or market["closed"]
+        or market["status"] != "MARKET_STATUS_OPEN"
+        or "combo" in market["marketType"].lower()
+    ):
+        raise ValueError("select an open standard US market")
+    tick = micros(market["orderPriceMinTickSize"])
+    minimum = micros(market["minimumTradeQty"])
+    if tick not in (1000, 10000) or not 0 < minimum <= 5000000:
+        raise ValueError("unsupported tick or minimum")
+    seed = base64.b64decode(os.environ["PM_US_SECRET_KEY"], validate=True)
+    if len(seed) not in (32, 64):
+        raise ValueError("invalid key size")
+    key = ed25519.Ed25519PrivateKey.from_private_bytes(seed[:32])
+    return PolymarketUS(slug, tick), key, ["paper-polymarket-us", slug, str(tick), str(minimum)]
+
+
 async def send(stream, event):
     stream.write(json.dumps(event).encode() + b"\n")
     await stream.drain()
@@ -131,16 +234,14 @@ async def pump(stream, book, key):
     delay = 1
     while True:
         try:
-            async with connect(URL, additional_headers=headers(key), close_timeout=2) as ws:
-                for i, channel in enumerate(("orderbook_delta", "trade"), 1):
-                    params = dict(channels=[channel], market_ticker=book.ticker)
-                    if i == 1:
-                        params["use_yes_price"] = True
-                    await ws.send(json.dumps(dict(id=i, cmd="subscribe", params=params)))
+            async with connect(book.url, additional_headers=book.headers(key), close_timeout=2) as ws:
+                for subscription in book.subscriptions():
+                    await ws.send(json.dumps(subscription))
                 while True:
+                    was_open = book.remote is not None
                     event = book.parse(json.loads(await asyncio.wait_for(ws.recv(), 60)))
                     if event:
-                        if event["kind"] == "book_snapshot":
+                        if event["kind"] == "book_snapshot" and not was_open:
                             await send(
                                 stream,
                                 book.event("market_status", status="open")
@@ -149,7 +250,7 @@ async def pump(stream, book, key):
                             print("Book synchronized", flush=True)
                             delay = 1
                         await send(stream, event)
-        except (WebSocketException, OSError, ValueError, KeyError, TypeError) as exc:
+        except (WebSocketException, OSError, ValueError, KeyError, TypeError, InvalidOperation) as exc:
             print("Feed interrupted", type(exc).__name__, flush=True)
             book.reset()
             await send(stream, book.event("market_status", status="halted"))
@@ -172,7 +273,7 @@ async def output(stream, path):
     raise RuntimeError("paper engine exited")
 
 
-async def main():
+def kalshi_config():
     ticker = os.environ["KALSHI_TICKER"]
     key = serialization.load_pem_private_key(base64.b64decode(os.environ["KALSHI_PEM_BASE64"]), None)
     url = "https://external-api.kalshi.com/trade-api/v2/markets/" + quote(ticker, safe="")
@@ -180,16 +281,21 @@ async def main():
         market = json.load(response)["market"]
     if market["status"] != "active" or market["price_level_structure"] != "linear_cent":
         raise ValueError("select an active linear-cent market")
+    return Book(ticker), key, ["paper-kalshi", ticker]
+
+
+async def main():
+    venue = os.getenv("PAPER_VENUE", "polymarket_us")
+    book, key, args = {"kalshi": kalshi_config, "polymarket_us": polymarket_config}[venue]()
     engine = await asyncio.create_subprocess_exec(
         "/app/trading-engine",
-        "paper-kalshi",
-        ticker,
+        *args,
         env={},
         stdin=asyncio.subprocess.PIPE,
         stdout=asyncio.subprocess.PIPE,
     )
     async with asyncio.TaskGroup() as tasks:
-        tasks.create_task(pump(engine.stdin, Book(ticker), key))
+        tasks.create_task(pump(engine.stdin, book, key))
         tasks.create_task(output(engine.stdout, Path("/data/current.json")))
 
 
