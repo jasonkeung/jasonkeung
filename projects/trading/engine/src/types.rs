@@ -200,6 +200,15 @@ impl MarketEvent {
         }
     }
 
+    pub fn exchange(&self) -> Exchange {
+        match self {
+            MarketEvent::BookSnapshot { exchange, .. }
+            | MarketEvent::BookDelta { exchange, .. }
+            | MarketEvent::Trade { exchange, .. }
+            | MarketEvent::MarketStatus { exchange, .. }
+            | MarketEvent::Settlement { exchange, .. } => *exchange,
+        }
+    }
     pub fn exchange_ts_ms(&self) -> TimestampMs {
         match self {
             MarketEvent::BookSnapshot { exchange_ts_ms, .. }

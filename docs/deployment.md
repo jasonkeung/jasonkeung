@@ -9,7 +9,7 @@ passed **Dummi required checks**.
 | Coolify application | Base directory | Dockerfile location | Container port | Health probe |
 | --- | --- | --- | --- | --- |
 | `jasonkeung-web` | `/` | `/projects/site/web/Dockerfile` | 80 | Coolify HTTP `GET /healthz` |
-| `jasonkeung-paper` (pilot) | `/projects/trading` | `/Dockerfile` | None | Image checks snapshot freshness. See [setup](../projects/trading/README.md#live-kalshi-pilot). |
+| `jasonkeung-paper` (pilot) | `/projects/trading` | `/Dockerfile` | None | Image checks snapshot freshness. See [setup](../projects/trading/README.md#live-paper-pilot). |
 | `jasonkeung-api` | `/projects/media/backend` | `/Dockerfile` | 8000 | Coolify HTTP `GET /health` using container-local curl |
 | `jasonkeung-worker` | `/projects/media` | `/worker/Dockerfile` | None. The Coolify record lists 8000. | No HTTP listener or health probe. Check process logs and job progress. |
 | `jasonkeung-executor` | `/projects/mcp` | `/Dockerfile` | 8765 | Coolify HTTP `GET /health` |

@@ -5,15 +5,20 @@ use trading_engine::simulator::SimulatorConfig;
 use trading_engine::strategies::{InventoryAwareMarketMaker, VolumeBreakoutBaseline};
 use trading_engine::types::{Exchange, MarketEvent, MarketMetadata, PolymarketIntlCategory};
 
-pub fn run(ticker: String) -> io::Result<()> {
+pub fn run(
+    ticker: String,
+    exchange: Exchange,
+    tick_size_micros: i64,
+    min_order_size_micros: i64,
+) -> io::Result<()> {
     let market = MarketMetadata {
         market_id: ticker.clone(),
-        exchange: Exchange::Kalshi,
+        exchange,
         symbol: ticker.clone(),
         event_group_id: ticker.clone(),
         category: PolymarketIntlCategory::Other,
-        tick_size_micros: 10_000,
-        min_order_size_micros: 1_000_000,
+        tick_size_micros,
+        min_order_size_micros,
         is_combo: false,
         kalshi_fee_multiplier: 1.0,
         kalshi_maker_fee_series: false,
@@ -42,7 +47,7 @@ pub fn run(ticker: String) -> io::Result<()> {
     let mut next = Instant::now();
     for line in io::stdin().lock().lines() {
         let event: MarketEvent = serde_json::from_str(&line?)?;
-        if event.market_id() != ticker {
+        if event.market_id() != ticker || event.exchange() != exchange {
             return Err(io::Error::other("unexpected paper ticker"));
         }
         engine.step(&event);
