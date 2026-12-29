@@ -140,3 +140,11 @@ Pending questions: whether the paper session becomes continuous; when independen
 Next actions: keep all four active strategies unchanged; collect a continuous session with independent fills; require the predeclared stress/perturbation suite and chronological holdout before any bounded hypothesis change.
 
 Decision: no strategy change, no reviewer-method change, no PR, no merge. PR: none. Main SHA: 8c0bc98c8c51b9dd1b80d0087c3f5c1653b0c4d2. Journal branch: trading-research-journal.
+
+## 2026-12-29T23:48:19+00:00 — Hypothesis clarification for the previous review
+
+Hypothesis: Use a 30-second movement forecast to widen passive quotes ahead of volatility. Fewer fills could outweigh lower adverse selection.
+
+Experiment/test outcome: No fills to assess. Compare against the fixed maker on the same contracts after warmup.
+
+The preceding review left a template token in the hypothesis. This note corrects it. Use started_ms for future session comparisons. No strategy change. Reviewed revision 8c0bc98.
