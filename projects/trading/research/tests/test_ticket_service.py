@@ -91,3 +91,50 @@ def test_service_restores_legacy_run_and_labels_stress(monkeypatch, tmp_path, ca
         service.serve()
     status = json.loads(capsys.readouterr().out.splitlines()[-1])
     assert status["fee_model"] == "book-price-stress-v1"
+
+
+def test_public_metrics_only(tmp_path):
+    import json
+    from trading_research.tickets.engine import Engine, Costs
+
+    engine = Engine(Costs(500, 25, 500, 25))
+    service.publish(engine, "2030-01-01T00:00:00Z", 0, 3, tmp_path)
+    data = json.loads((tmp_path / "tickets.json").read_text())
+    assert set(data) == {"source", "as_of_ms", "strategies", "usable_books", "failures"}
+    assert len(data["strategies"]) == 4
+    for row in data["strategies"]:
+        assert row["final_equity_usd"] == 1000
+        assert set(row) == {
+            "strategy_id",
+            "final_equity_usd",
+            "net_pnl_usd",
+            "fees_paid_usd",
+            "return_on_capital_pct",
+            "max_drawdown_usd",
+            "fill_count",
+            "bought",
+            "sold",
+            "expired",
+            "inventory",
+            "realized_usd",
+        }
+
+
+def test_deployment_waits_for_exclusive_writer(monkeypatch, tmp_path):
+    import fcntl
+    import pytest
+
+    monkeypatch.setattr(store, "ROOT", tmp_path / "private")
+
+    class Waiting(Exception):
+        pass
+
+    def acquire(lock, flags):
+        assert lock.name.endswith(".lock")
+        assert flags == fcntl.LOCK_EX
+        raise Waiting
+
+    monkeypatch.setattr(fcntl, "flock", acquire)
+    with pytest.raises(Waiting):
+        service.serve()
+    assert not store.location(service.RUN).exists()
