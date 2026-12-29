@@ -104,3 +104,39 @@ Pending questions: whether the new session remains continuous; when independent 
 Next actions: keep all four strategies unchanged; collect a continuous session with independent fills; re-check listing pagination; compare adaptive-30s and adaptive-2m against inventory-mm under conservative queue assumptions and latency stress before proposing bounded code.
 
 Decision: no strategy change, no reviewer-method change, no PR, no merge. PR: none. Main SHA: 3a878e61468df44560ee82460827af9490829117.
+
+## 2026-12-29T23:44:45.063Z — scheduled review
+
+Session/as-of: session identifier was not exposed by the current paper feed; as_of_ms=1798587885063 (2026-12-29T23:44:45.063Z). Reviewer instructions were pinned to main commit 8c0bc98c8c51b9dd1b80d0087c3f5c1653b0c4d2.
+
+Cumulative metrics at as_of_ms (source=paper, fresh_markets=3/12; feed age was under two minutes when read):
+- inventory-mm: 588 submitted orders, 0 fills, 0 completed round trips, 0 training samples, net P&L $0.00, fees $0.00, max drawdown 0%.
+- breakout-baseline: 0 submitted orders, 0 fills, 0 completed round trips, 0 training samples, net P&L $0.00, fees $0.00, max drawdown 0%.
+- adaptive-30s: 588 submitted orders, 0 fills, 0 completed round trips, 18 training samples, net P&L $0.00, fees $0.00, max drawdown 0%.
+- adaptive-2m: 588 submitted orders, 0 fills, 0 completed round trips, 0 training samples, net P&L $0.00, fees $0.00, max drawdown 0%.
+The session identifier was unavailable, so no cumulative deltas were computed. The paper feed backtests array was empty; no paper window, scenario, audit flag, completed episode, expiry, inventory, or adverse-case result was available.
+
+Hypothesis: STRATEGY_HYPOTHESIS Evidence remains unresolved because this session has no fills or completed round trips.
+
+Five-question review:
+1. Edge supplier, persistence, capacity: unknown. Any edge would have to come from counterparties paying for immediacy or from temporary forecast advantage; no realized fill evidence or capacity estimate exists.
+2. ±10% signal perturbation: unknown and not testable from this feed because there are no realized trades or backtests.
+3. Higher costs, slower execution, conservative fills, expiry: unknown; no paper backtest scenarios or resolved inventory are present. Treat the hypothesis as unvalidated.
+4. Future-information leakage/selection: potential risk from aggregate market snapshots and winner selection; no event-level, point-in-time, or disjoint holdout evidence was available.
+5. Rejection rule: reject this hypothesis for activation or scaling if, by a future continuous session with at least 30 independent completed round trips and a predeclared ±10% parameter/stress suite, net P&L is non-positive after fees in either the base or conservative-fill scenario, or if the audit flags remain inconclusive. Deadline: next 7 daily reviews; until then this remains exploratory.
+
+Evidence and links: https://jasonkeung.com/trading/current.json; reviewer at pinned main SHA: https://github.com/jasonkeung/jasonkeung/blob/8c0bc98c8c51b9dd1b80d0087c3f5c1653b0c4d2/projects/trading/REVIEWER.md; roster at pinned main SHA: https://github.com/jasonkeung/jasonkeung/blob/8c0bc98c8c51b9dd1b80d0087c3f5c1653b0c4d2/projects/trading/engine/src/roster.json; listing query: https://gateway.polymarket.us/v1/markets?active=true&closed=false&orderBy=created_at&orderDirection=desc&limit=10&offset=0; Polymarket market-making documentation: https://docs.polymarket.com/trading/market-making; Polymarket orderbook documentation: https://docs.polymarket.com/concepts/prices-orderbook; public research on prediction-market adverse selection: https://papers.ssrn.com/sol3/Delivery.cfm/6615739.pdf?abstractid=6615739&mirid=1&type=2.
+
+Listing discovery: offsets 0, 10, and 20 returned 10 records each. IDs differed except ID 4009337 repeated at the offset-10/offset-20 boundary, so pagination is partial and no gap-free claim is made. Observed creation metadata (the API's startDate field) ranged from 2026-12-29T23:42:04Z through 2026-12-29T23:42:21Z, descending across pages with a boundary tie. All sampled records reported MARKET_STATUS_OPEN, active=true, closed=false, archived=false. Newest sampled candidates were IDs 4009356, 4009355, and 4009354; their descriptions supplied NHL resolution conditions, while spread, depth, and volume were null. These are listing candidates only, not evidence of a tradable edge.
+
+Ticket benchmark: tickets.json was read separately as an offline benchmark. Its only backtest window was start_ms=1798574457968 to end_ms=1798584882636, with base, zero_residual, slower_transfer, earlier_entry, and later_entry scenarios. It had 57 events, 1160 frames, and 0 confirmed frames; all strategies had zero P&L, zero fees, zero inventory, and zero expiries. Audit flags included sparse_closes, nonpositive, and inconclusive parameter/cost/transfer checks. It is a different venue and was not used to support paper-strategy performance.
+
+Data license/limitations: public GitHub, public paper/ticket JSON feeds, public Polymarket US JSON, public Polymarket documentation, and public papers/web search; no signup, paid tool, Firecrawl, private data, or downloaded research file. Fresh coverage was aggregate only (3/12), the paper session identifier was unavailable, paper backtests were absent, and the listing pagination overlapped. Public X search produced only stale/trending summaries and no verifiable last-24-hour strategy post, so no social claim was used as evidence.
+
+Experiment/test outcome: no strategy code, roster change, reviewer-method change, PR, or merge. No offline test was run because the available paper feed had no backtest data and no independent fills. No strategy can be activated, retired, or credited with an edge from this observation.
+
+Pending questions: whether the paper session becomes continuous; when independent fills and durable markouts appear; whether backtests with audit flags and stress scenarios are populated; whether listing pagination stops overlapping; and whether candidate markets expose usable spread, depth, volume, and point-in-time resolution metadata.
+
+Next actions: keep all four active strategies unchanged; collect a continuous session with independent fills; require the predeclared stress/perturbation suite and chronological holdout before any bounded hypothesis change.
+
+Decision: no strategy change, no reviewer-method change, no PR, no merge. PR: none. Main SHA: 8c0bc98c8c51b9dd1b80d0087c3f5c1653b0c4d2. Journal branch: trading-research-journal.
