@@ -232,7 +232,9 @@ mod tests {
         let changes = |seed| {
             let mut prev = [500000; 2];
             synthetic_null_events("l", "f", 4096, seed)
-                .chunks_exact(3)
+                .as_chunks::<3>()
+                .0
+                .iter()
                 .map(|chunk| {
                     std::array::from_fn::<_, 2, _>(|i| {
                         let MarketEvent::BookSnapshot { bids, .. } = &chunk[i] else {

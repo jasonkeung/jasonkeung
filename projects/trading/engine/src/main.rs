@@ -3,7 +3,7 @@ use std::fs::File;
 use std::io::{self, BufReader};
 use std::time::Instant;
 
-use trading_engine::engine::{ResearchEngine, StrategySlot};
+use trading_engine::engine::{DashboardSource, ResearchEngine, StrategySlot};
 use trading_engine::simulator::SimulatorConfig;
 use trading_engine::sources::{
     NdjsonReplaySource, VecEventSource, synthetic_cross_exchange_events,
@@ -88,7 +88,7 @@ fn demo_strategies(leader_id: &str, follower_id: &str) -> Vec<StrategySlot> {
     ]
 }
 
-fn run_replay_demo() {
+fn run_replay_demo(dashboard: bool) {
     let (leader_id, follower_id, markets) = default_demo_markets();
     let events = synthetic_cross_exchange_events(&leader_id, &follower_id, 120);
 
@@ -108,6 +108,14 @@ fn run_replay_demo() {
             },
         );
         let summary = engine.run_source(&mut VecEventSource::new(events.clone()));
+        if dashboard {
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&engine.dashboard(DashboardSource::Synthetic))
+                    .unwrap()
+            );
+            return;
+        }
         println!("\n=== Queue Model: {queue_model:?} (2027 unrebated fees, 120ms latency) ===");
         for r in &summary.reports {
             let m30 = r
@@ -194,7 +202,8 @@ fn run_bench() {
 fn main() {
     let args: Vec<String> = env::args().collect();
     match args.get(1).map(String::as_str).unwrap_or("replay-demo") {
-        "replay-demo" => run_replay_demo(),
+        "replay-demo" => run_replay_demo(false),
+        "dashboard-demo" => run_replay_demo(true),
         "replay-ndjson" => {
             let path = args.get(2).map(String::as_str).unwrap_or("-");
             run_replay_ndjson(path);
@@ -202,9 +211,34 @@ fn main() {
         "bench" => run_bench(),
         other => {
             eprintln!(
-                "Unknown command: {other}. Use `replay-demo`, `replay-ndjson <path|->`, or `bench`."
+                "Unknown command: {other}. Use `replay-demo`, `dashboard-demo`, `replay-ndjson <path|->`, or `bench`."
             );
             std::process::exit(1);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn dashboard_is_read_only_and_excludes_private_state() {
+        let (leader, follower, markets) = default_demo_markets();
+        let mut engine = ResearchEngine::new(
+            markets,
+            demo_strategies(&leader, &follower),
+            SimulatorConfig::default(),
+        );
+        let events = synthetic_cross_exchange_events(&leader, &follower, 10);
+        engine.step(&events[0]);
+        let before = serde_json::to_value(engine.snapshot()).unwrap();
+        let data = engine.dashboard(DashboardSource::Paper);
+        assert_eq!(data["source"], "paper");
+        assert_eq!(data["as_of_ms"], events[0].exchange_ts_ms());
+        assert_eq!(data["strategies"].as_array().unwrap().len(), 4);
+        assert!(data.get("portfolios").is_none());
+        assert!(!data.to_string().contains(&follower));
+        assert_eq!(before, serde_json::to_value(engine.snapshot()).unwrap());
     }
 }

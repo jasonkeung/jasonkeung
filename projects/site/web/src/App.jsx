@@ -10,12 +10,14 @@ import './index.css';
 const Admin = lazy(() => import('./pages/admin/App'));
 const Design = lazy(() => import('./design/App'));
 const Games = lazy(() => import('./games/App'));
+const Trading = lazy(() => import('./trading/App'));
 const Inference = lazy(() => import('./inference/App'));
 const Media = lazy(() => import('./pages/media/App'));
 const driveHost = 'drive.jasonkeung.com';
 const driveURL = `https://${driveHost}/`;
 
 const projects = [
+  { path: '/trading', name: 'Paper trading', description: 'Compare prediction market strategies and simulated returns.' },
   { path: '/media', name: 'Media', description: 'A private library for photos and videos.' },
   { path: '/games', name: 'Games', description: 'Play six games including Harvest Defense, Word Hunt, and Connections.' },
   { path: '/design', name: 'Design Field Guide', description: 'Explore the components, tokens, and patterns behind Jason Keung.' },
@@ -171,6 +173,7 @@ export default function Site({ hostname = window.location.hostname } = {}) {
               <Route path="/media" element={onPublicSite ? <MediaOnDrive /> : <MediaRoute />} />
               <Route path="/games/*" element={<SimpleAuthProvider><Games /></SimpleAuthProvider>} />
               <Route path="/design" element={<Design />} />
+              <Route path="/trading" element={<Trading />} />
               <Route path="/inference" element={<Inference />} />
             </>}
             <Route path="*" element={<main className="p-6"><h1>Page not found</h1><Link to="/">Back to {onDrive ? 'Media' : 'Jason Keung'}</Link></main>} />

@@ -110,3 +110,15 @@ uv run --locked --project projects/trading/research trading-research snapshot-li
 - **[Alpha Evaluation & Objective Promotion Criteria](docs/strategy-and-alpha-evaluation.md)** — Honest assessment of alpha odds, ranked research priorities, failure modes, and strict quantitative go/no-go gates.
 - **[Technical Architecture & Queue-Aware Simulator Spec](docs/architecture-and-simulator.md)** — Unified Rust + Python design, `jason-vps` Coolify & storage plan, and full L2 queue modeling specification.
 - **[Datasets & Phased Implementation Plan](docs/datasets-and-roadmap.md)** — Verified free/low-cost datasets (`pmdata.dev`, `Synpath`, `KalshiEye`, `Joseph3222/polymarket-orderbook`, `Jon-Becker`), DuckDB remote streaming, and Phases 0–5 roadmap.
+
+## Public dashboard
+
+[Paper trading](https://jasonkeung.com/trading) compares independent simulated portfolios. Each row shows cumulative results since that strategy started. Select a strategy to see execution costs and round trips. The page polls `/trading/current.json` every 30 seconds. The timestamp tracks the latest exchange event. Results older than two minutes or retained through a refresh failure are marked as last known.
+
+Until a paper runner publishes data, nginx returns HTTP 204 and the site shows the labeled conservative synthetic replay. Regenerate the example from the repository root with
+
+```sh
+cargo run -q --manifest-path projects/trading/engine/Cargo.toml -- dashboard-demo > projects/site/web/src/trading/demo.json
+```
+
+For a future live paper runner, capture `engine.dashboard(DashboardSource::Paper)` after receiving events, without calling `finish()`. Send the snapshot to a background writer and atomically rename its temporary file to `current.json` on the same volume. Mount the directory read-only at `/var/lib/trading` in the Coolify web container. Only this exact file is served. Its contents are public, so use public strategy aliases and never publish raw replay summaries, positions, or credentials. The runner and volume are not provisioned by this change.

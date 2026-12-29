@@ -1,0 +1,66 @@
+{
+  "as_of_ms": 1800025795500,
+  "source": "synthetic",
+  "strategies": [
+    {
+      "completed_episodes": 2,
+      "fees_paid_usd": 0.0,
+      "fill_count": 9,
+      "fill_rate": 0.5625,
+      "final_equity_usd": 1002.24,
+      "halted": false,
+      "max_drawdown_pct": 0.3288686917005501,
+      "net_pnl_usd": 2.240000000000009,
+      "rebates_earned_usd": 0.0,
+      "return_on_capital_pct": 0.2240000000000009,
+      "strategy_id": "lead-lag-maker",
+      "total_submitted_orders": 16,
+      "win_rate": 1.0
+    },
+    {
+      "completed_episodes": 0,
+      "fees_paid_usd": 0.0,
+      "fill_count": 0,
+      "fill_rate": 0.0,
+      "final_equity_usd": 1000.0,
+      "halted": false,
+      "max_drawdown_pct": 0.0,
+      "net_pnl_usd": 0.0,
+      "rebates_earned_usd": 0.0,
+      "return_on_capital_pct": 0.0,
+      "strategy_id": "lead-lag-taker",
+      "total_submitted_orders": 0,
+      "win_rate": null
+    },
+    {
+      "completed_episodes": 25,
+      "fees_paid_usd": 0.0,
+      "fill_count": 50,
+      "fill_rate": 0.4854368932038835,
+      "final_equity_usd": 1006.675,
+      "halted": false,
+      "max_drawdown_pct": 0.010481761734581827,
+      "net_pnl_usd": 6.6749999999999545,
+      "rebates_earned_usd": 0.0,
+      "return_on_capital_pct": 0.6674999999999954,
+      "strategy_id": "inventory-mm",
+      "total_submitted_orders": 103,
+      "win_rate": 1.0
+    },
+    {
+      "completed_episodes": 6,
+      "fees_paid_usd": 4.16,
+      "fill_count": 12,
+      "fill_rate": 1.0,
+      "final_equity_usd": 993.72,
+      "halted": false,
+      "max_drawdown_pct": 0.628,
+      "net_pnl_usd": -6.279999999999973,
+      "rebates_earned_usd": 0.0,
+      "return_on_capital_pct": -0.6279999999999973,
+      "strategy_id": "breakout-baseline",
+      "total_submitted_orders": 12,
+      "win_rate": 0.0
+    }
+  ]
+}

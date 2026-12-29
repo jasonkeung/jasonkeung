@@ -101,6 +101,13 @@ pub struct ReplaySummary {
     pub portfolios: Vec<PortfolioSnapshot>,
 }
 
+#[derive(Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DashboardSource {
+    Paper,
+    Synthetic,
+}
+
 pub struct ResearchEngine {
     pub simulator: ExecutionSimulator,
     runtimes: Vec<StrategyRuntime>,
@@ -342,6 +349,10 @@ impl ResearchEngine {
                 self.risk(idx, ts);
             }
         }
+        self.snapshot()
+    }
+
+    pub fn snapshot(&self) -> ReplaySummary {
         let mut reports = Vec::with_capacity(self.runtimes.len());
         let mut portfolios = Vec::with_capacity(self.runtimes.len());
         for rt in &self.runtimes {
@@ -358,6 +369,33 @@ impl ResearchEngine {
             reports,
             portfolios,
         }
+    }
+
+    pub fn dashboard(&self, source: DashboardSource) -> serde_json::Value {
+        let strategies: Vec<_> = self
+            .snapshot()
+            .reports
+            .iter()
+            .zip(&self.runtimes)
+            .map(|(r, runtime)| {
+                serde_json::json!({
+                    "strategy_id": r.strategy_id,
+                    "halted": runtime.halted,
+                    "final_equity_usd": r.final_equity_usd,
+                    "net_pnl_usd": r.net_pnl_usd,
+                    "return_on_capital_pct": r.return_on_capital_pct,
+                    "max_drawdown_pct": r.max_drawdown_pct,
+                    "fees_paid_usd": r.fees_paid_usd,
+                    "rebates_earned_usd": r.rebates_earned_usd,
+                    "fill_count": r.fill_count,
+                    "fill_rate": r.fill_rate,
+                    "total_submitted_orders": r.total_submitted_orders,
+                    "win_rate": r.win_rate,
+                    "completed_episodes": r.completed_episodes,
+                })
+            })
+            .collect();
+        serde_json::json!({"source": source, "as_of_ms": self.last_ts_ms, "strategies": strategies})
     }
 
     fn submit_with_risk_checks(&mut self, idx: usize, mut command: OrderCommand, now: i64) {
