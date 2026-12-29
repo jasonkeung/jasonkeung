@@ -1,4 +1,4 @@
-import { act, cleanup, fireEvent, render, screen } from '@testing-library/react';
+import { act, cleanup, fireEvent, render, screen, within } from '@testing-library/react';
 import { MemoryRouter } from 'react-router-dom';
 import { afterEach, expect, it, vi } from 'vitest';
 import Trading, { validSnapshot } from './App';
@@ -74,13 +74,25 @@ it('shows venue-specific public notes, changes and aggregate ticket accounting',
   expect(screen.queryByText(/Does shrinking supply/)).toBeNull();
 });
 
-it('renders a public journal excerpt as text and links the full history', async () => {
+it('shows dated reviews newest first and links the full journal', async () => {
   vi.stubGlobal('fetch', async url => url === '/trading/current.json'
-    ? { ok: true, json: async () => ({ ...paper, strategies: [paper.strategies.find(row => row.strategy_id === 'inventory-mm')] }) }
-    : { ok: true, text: async () => '## 2026-12-29T00:00:00Z\nExperiment/test outcome: Keep collecting.' });
+    ? { ok: true, json: async () => ({ ...paper, strategies: [paper.strategies.find(row => row.strategy_id === 'inventory-mm'), paper.strategies[1]] }) }
+    : { ok: true, text: async () => url.endsWith('/inventory-mm.md') ? `
+## 2026-12-29T00:00:00Z
+Experiment/test outcome: First review.
+## 2026-12-29T03:00:00+00:00 — Scheduled
+Experiment/test outcome: Keep collecting.
+## 2026-12-30
+Incomplete review.` : '' });
   render(<MemoryRouter><Trading /></MemoryRouter>);
   expect(await screen.findByText('Keep collecting.')).toBeVisible();
   expect(screen.getByRole('link', { name: 'Full research journal' }).href).toMatch(/journal\/inventory-mm.md$/);
+  expect(screen.getByText('First review.')).not.toBeVisible();
+  fireEvent.click(screen.getByText('Earlier reviews (1)'));
+  expect(screen.getByText('First review.')).toBeVisible();
+  fireEvent.click(screen.getByRole('link', { name: 'Lead–lag taker' }));
+  expect(screen.queryByText('First review.')).toBeNull();
+  expect(screen.queryByText('Keep collecting.')).toBeNull();
 });
 
 it('shows per-action net P&L, filters fills and resets on strategy change', async () => {
@@ -92,12 +104,83 @@ it('shows per-action net P&L, filters fills and resets on strategy change', asyn
   open(vi.fn().mockResolvedValue({ ok: true, json: async () => ({
     ...paper, strategies: [first, { ...paper.strategies[1], activity: [] }],
   }) }));
-  expect(await screen.findByText('Bought')).toBeVisible();
+  const list = within(await screen.findByRole('list', { name: 'Recent activity' }));
+  expect(list.getByText('Bought')).toBeVisible();
   expect(screen.getByText('-$0.02')).toBeVisible();
   expect(screen.getByRole('img', { name: /Net P&L from/ })).toBeVisible();
   fireEvent.click(screen.getByRole('button', { name: 'Fills only' }));
   expect(screen.queryByText('Order accepted')).toBeNull();
-  expect(screen.getByText(/3 contracts at 45¢/)).toBeVisible();
+  expect(list.getByText(/3 contracts at 45¢/)).toBeVisible();
   fireEvent.click(screen.getByRole('link', { name: 'Lead–lag taker' }));
   expect(screen.getByText('No orders recorded yet.')).toBeVisible();
+});
+
+it('inspects actual fills by time and leaves limit orders off the return curve', async () => {
+  const at = Date.now();
+  const row = { ...paper.strategies[0], history: [[at - 3000, 0], [at, 2.24]], activity: [
+    { at: at - 1000, action: 'accepted', side: 'sell', instrument: 'example-limit', price_usd: 0.6, quantity: 5, pnl: 1 },
+    { at: at - 2000, action: 'buy', instrument: 'example-contract', price_usd: 0.51, quantity: 2, pnl: -1.25 },
+  ] };
+  open(vi.fn().mockResolvedValue({ ok: true, json: async () => ({ ...paper, strategies: [row] }) }));
+  const chart = within(await screen.findByRole('figure'));
+  expect(screen.getByText('5 contracts limit at 60¢')).toBeVisible();
+  fireEvent.click(chart.getByRole('button', { name: 'Previous trade' }));
+  expect(chart.getByText('example-contract')).toBeVisible();
+  expect(chart.getByText('2 contracts at 51¢')).toBeVisible();
+  expect(chart.getByText('-0.125%')).toBeVisible();
+  fireEvent.keyDown(chart.getByRole('slider'), { key: 'ArrowRight' });
+  expect(chart.getByText('+0.224%')).toBeVisible();
+  fireEvent.keyDown(chart.getByRole('slider'), { key: 'Home' });
+  expect(chart.getByText('$0.00')).toBeVisible();
+  expect(chart.getByText('0%')).toBeVisible();
+});
+
+it('keeps historical scenarios and audit flags scoped to the selected strategy', async () => {
+  const [first, second] = paper.strategies;
+  const backtests = [null, { start_ms: null, end_ms: Date.now(), scenarios: {
+    base: { [first.strategy_id]: { net_pnl_usd: 20, extra_cost_pnl_usd: -2 } },
+    slow: { [first.strategy_id]: { net_pnl_usd: -10 } },
+  }, audit: { [first.strategy_id]: ['sparse_closes', 'slow_reversal'] } }];
+  open(vi.fn().mockResolvedValue({ ok: true, json: async () => ({ ...paper, strategies: [first, second], backtests }) }));
+  expect(await screen.findByText(/Unknown start/)).toBeVisible();
+  expect(screen.getByText('+$20.00')).toBeVisible();
+  expect(screen.getByText('-$10.00')).toBeVisible();
+  expect(screen.getByText(/Higher latency erases profit/)).toBeVisible();
+  fireEvent.click(screen.getByRole('link', { name: 'Lead–lag taker' }));
+  expect(screen.queryByText('+$20.00')).toBeNull();
+  expect(screen.getByText(/No historical results/)).toBeVisible();
+});
+
+it('separates ticket limits from purchases and expiries sharing a closing mark', async () => {
+  const at = Date.now();
+  const id = 'ticket-pressure';
+  const strategies = ['cash', 'clock', 'pressure', 'confirmed'].map(key => ({
+    strategy_id: 'ticket-' + key, final_equity_usd: 1000, net_pnl_usd: 0, return_on_capital_pct: 0,
+    fees_paid_usd: 0, max_drawdown_usd: 0, fill_count: 0, bought: 0, sold: 0, expired: 0, inventory: 0, realized_usd: 0,
+  }));
+  const ticket = { at: at - 1000, instrument: 'Evening concert', quantity: 1, price_usd: 35, pnl: -10 };
+  strategies[2] = { ...strategies[2], history: [[at - 3000, 0], [at, 0]], activity: [
+    { ...ticket, action: 'buy' },
+    { at: ticket.at, action: 'expire', instrument: 'Matinee', pnl: -10, trade_pnl: -5 },
+    { ...ticket, at: at - 2000, action: 'submit_buy', price_usd: 36 },
+  ] };
+  const snapshot = { source: 'crowdvolt-paper', as_of_ms: at, failures: 0, usable_books: 3, strategies,
+    backtests: [{ start_ms: at - 60000, end_ms: at, confirmed_frames: 0,
+      scenarios: { base: { [id]: { pnl_usd: 16, sold: 1, expired: 0, inventory: 1 } }, slower_transfer: {} },
+      audit: { [id]: ['open_inventory'] } }] };
+  open(vi.fn().mockResolvedValue({ ok: true, json: async () => snapshot }));
+  fireEvent.click(screen.getByRole('link', { name: 'CrowdVolt' }));
+  const chart = within(await screen.findByRole('figure'));
+  expect(screen.getByText('1 ticket limit at $36.00')).toBeVisible();
+  fireEvent.click(chart.getByRole('button', { name: 'Previous trade' }));
+  expect(chart.getByText('Evening concert')).toBeVisible();
+  expect(chart.getByText('1 ticket at $35.00')).toBeVisible();
+  expect(chart.getByText('Matinee')).toBeVisible();
+  expect(chart.getByText('-$5.00')).toBeVisible();
+  expect(chart.getByText('-$10.00')).toBeVisible();
+  fireEvent.click(chart.getByRole('button', { name: 'Latest' }));
+  expect(chart.queryByText('Matinee')).toBeNull();
+  expect(screen.getByText('+$16.00')).toBeVisible();
+  expect(screen.getByText(/Open inventory/)).toBeVisible();
+  expect(screen.getByText('Unavailable')).toBeVisible();
 });

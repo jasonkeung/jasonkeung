@@ -173,6 +173,7 @@ class USFeed(unittest.TestCase):
         self.assertTrue(any(r.get("action", {}).get("kind") == "accepted" for r in records))
         self.assertTrue(all("pnl_micros" in r for r in records if "action" in r or "fill" in r))
         fills = [r["fill"] for r in records if "fill" in r]
+        self.assertTrue(any(r.get("quote", {}).get("qty_micros") for r in records if r.get("quote")))
         self.assertEqual(len(fills), 1)
         self.assertEqual(fills[0]["strategy_id"], "inventory-mm")
         self.assertEqual(fills[0]["qty_micros"], 5000000)
@@ -274,3 +275,25 @@ class HistoricalCapture(unittest.TestCase):
             "inspect_profit", "cost_sensitive", "param_minus_reversal",
             "param_plus_inconclusive", "slow_inconclusive",
         ])
+
+    def test_only_public_us_instruments_appear_with_paper_prices(self):
+        import tempfile
+        from daemon import Archive
+
+        with tempfile.TemporaryDirectory() as root:
+            path = Path(root) / "current.json"
+            archive = Archive(path, 1000)
+            archive.record({"roster": [], "markets": [{"market_id": "sample-show", "exchange": "polymarket_us"}]})
+            quote = dict(side="buy", price_micros=530000, qty_micros=2500000)
+            archive.record(dict(action=dict(kind="accepted", strategy_id="s", ts_ms=1010,
+                                            market_id="sample-show"), pnl_micros=0, quote=quote))
+            archive.record(dict(fill=dict(**quote, market_id="sample-show", strategy_id="s",
+                                          role="maker", fill_ts_ms=1050, fee_micros=0, rebate_micros=0,
+                                          order_id="hidden"), pnl_micros=20000))
+            archive.record(dict(as_of_ms=1100, strategies=[dict(strategy_id="s", net_pnl_usd=0.02)]))
+            rows = json.loads(path.read_text())["strategies"][0]["activity"]
+            self.assertEqual([r["action"] for r in rows], ["buy", "accepted"])
+            for row in rows:
+                self.assertEqual((row["instrument"], row["side"], row["price_usd"], row["quantity"]),
+                                 ("sample-show", "buy", 0.53, 2.5))
+            self.assertNotIn("hidden", path.read_text())

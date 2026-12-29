@@ -1,9 +1,7 @@
-import { useState } from 'react';
+import { useId, useState } from 'react';
 import { Button } from '@jasonkeung/design-system/button';
+import { Change, dollars, money, rate, validTime } from './performance';
 
-const money = new Intl.NumberFormat('en-US', {
-  style: 'currency', currency: 'USD', maximumFractionDigits: 4, signDisplay: 'exceptZero',
-});
 const time = new Intl.DateTimeFormat('en-US', {
   month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit', second: '2-digit',
 });
@@ -20,78 +18,163 @@ const reasons = new Map(Object.entries({
   entry_withdrawn: 'Entry conditions changed', schedule_change: 'Schedule changed',
   expired: 'Event started', unsold: 'Full cost written off', payout: 'Cash available',
 }));
-const color = value => value > 0 ? 'text-(--accent-moss-deep)' : value < 0 ? 'text-(--state-danger)' : '';
+const isFill = item => item.action === 'buy' || item.action === 'sell';
+const isTrade = item => isFill(item) || item.action === 'expire';
 
-function History({ points }) {
-  if (points.length < 2) return null;
-  const start = points[0][0];
-  const end = points.at(-1)[0];
-  const values = points.map(p => p[1]);
+function Trade({ item, ticket }) {
+  const price = item.price_usd ?? item.price;
+  const quantity = item.quantity;
+  const limit = ['accepted', 'replaced', 'submit_buy', 'submit_sell', 'cancel_buy', 'cancel_sell'].includes(item.action);
+  const side = limit && ['buy', 'sell'].includes(item.side) && !item.action.includes(item.side) ? item.side : '';
+  return <div className="min-w-0 wrap-anywhere">
+    <strong>{labels.get(item.action)}{side && ' ' + side}</strong>
+    {typeof item.instrument === 'string' && <span className="ml-2">{' '}{item.instrument}</span>}
+    <div className="text-sm text-(--text-secondary)">
+      {Number.isFinite(quantity) && <>{quantity} {ticket ? 'ticket' : 'contract'}{quantity !== 1 && 's'}</>}
+      {Number.isFinite(price) && <> {limit ? 'limit ' : ''}at {ticket ? dollars.format(price) : +(price * 100).toFixed(4) + '¢'}</>}
+    </div>
+    {Number.isFinite(item.trade_pnl) && <div className="text-sm">Ticket P&amp;L <Change value={item.trade_pnl} /></div>}
+  </div>;
+}
+
+function History({ row, events, ticket }) {
+  const clip = useId();
+  const [picked, setPicked] = useState(null);
+  const samples = new Map();
+  for (const point of Array.isArray(row.history) ? row.history : []) {
+    if (Array.isArray(point) && validTime(point[0]) && Number.isFinite(point[1])) {
+      samples.set(point[0], { at: point[0], pnl: point[1], trades: [] });
+    }
+  }
+  for (const item of events) {
+    if (!isTrade(item)) continue;
+    if (!samples.has(item.at) && Number.isFinite(item.pnl)) {
+      samples.set(item.at, { at: item.at, pnl: item.pnl, trades: [] });
+    }
+    samples.get(item.at)?.trades.push(item);
+  }
+  const points = [...samples.values()].sort((a, b) => a.at - b.at);
+  if (!points.length) return <p className="py-4 text-(--text-secondary)">No return history available yet.</p>;
+  const start = points[0].at;
+  const end = points.at(-1).at;
+  const values = points.map(p => p.pnl);
   const low = Math.min(0, ...values);
   const high = Math.max(0, ...values);
-  const y = v => high === low ? 45 : 85 - (v - low) / (high - low) * 80;
-  const line = points.map(([t, v]) => [1000 * (t - start) / Math.max(1, end - start), y(v)].join(',')).join(' ');
-  return <figure className="my-4">
-    <svg viewBox="0 0 1000 90" preserveAspectRatio="none" className={'h-24 w-full ' + color(values.at(-1))}
-      role="img" aria-label={`Net P&L from ${money.format(values[0])} to ${money.format(values.at(-1))}`}>
-      <path d={`M0 ${y(0)} H1000`} stroke="var(--border-default)" strokeDasharray="5 5" />
-      <polyline points={line} fill="none" stroke="currentColor" strokeWidth="2" vectorEffect="non-scaling-stroke" />
-    </svg>
+  const capital = row.final_equity_usd - row.net_pnl_usd;
+  const x = t => end === start ? 500 : 20 + 960 * (t - start) / (end - start);
+  const y = v => high === low ? 90 : 164 - (v - low) / (high - low) * 148;
+  const line = points.map(p => [x(p.at), y(p.pnl)].join(',')).join(' ');
+  const current = samples.get(picked) ?? points.at(-1);
+  const index = points.indexOf(current);
+  const change = capital > 0 ? current.pnl / capital : null;
+  const trades = points.filter(p => p.trades.length);
+  const previous = trades.findLast(p => p.at < current.at);
+  const next = trades.find(p => p.at > current.at);
+  function inspect(event) {
+    const rect = event.currentTarget.getBoundingClientRect();
+    const position = (event.clientX - rect.left) / rect.width * 1000;
+    const distance = p => Math.abs(x(p.at) - position);
+    const nearest = list => list.reduce((a, b) => distance(a) < distance(b) ? a : b);
+    const trade = trades.length && nearest(trades);
+    const point = trade && distance(trade) * rect.width / 1000 < 8 ? trade : nearest(points);
+    setPicked(point.at === end ? null : point.at);
+  }
+  function navigate(event) {
+    const to = { ArrowLeft: index - 1, ArrowDown: index - 1, ArrowRight: index + 1,
+      ArrowUp: index + 1, Home: 0, End: points.length - 1 }[event.key];
+    if (to == null) return;
+    event.preventDefault();
+    setPicked(points[Math.max(0, Math.min(points.length - 1, to))].at);
+  }
+  return <figure className="bg-(--surface-card) p-4 sm:p-5">
+    <div className="flex items-start justify-between gap-2">
+      <div>
+        <h3 className="text-xl font-bold">Paper return</h3>
+        <time className="text-sm text-(--text-secondary)" dateTime={new Date(current.at).toISOString()}>{time.format(current.at)}</time>
+      </div>
+      {points.length > 1 && <Button variant="outline" size="sm" disabled={index === points.length - 1}
+        onClick={() => setPicked(null)}>Latest</Button>}
+    </div>
+    <div className="flex flex-wrap items-baseline gap-x-3 text-2xl font-bold sm:text-3xl">
+      <Change value={current.pnl} />
+      {change !== null && <span className="text-lg"><Change value={change * 100} percent /></span>}
+    </div>
+    <div role="slider" tabIndex={0} aria-label="Inspect paper return" aria-valuemin={0} aria-valuemax={points.length - 1}
+      aria-valuenow={index} aria-valuetext={time.format(current.at) + ' ' + money.format(current.pnl) + (change === null ? '' : ' ' + rate.format(change))}
+      className="relative cursor-crosshair touch-pan-y" onKeyDown={navigate}
+      onPointerMove={inspect} onClick={inspect}>
+      <svg viewBox="0 0 1000 180" preserveAspectRatio="none" className="h-44 w-full"
+        role="img" aria-label={`Net P&L from ${money.format(values[0])} to ${money.format(values.at(-1))}`}>
+        <clipPath id={clip + '-gain'}><rect width="1000" height={y(0) - 1} /></clipPath>
+        <clipPath id={clip + '-loss'}><rect width="1000" y={y(0) + 1} height="180" /></clipPath>
+        <path d={`M0 ${y(0)} H1000`} stroke="var(--text-secondary)" strokeDasharray="5 5" />
+        <path d={`M${x(current.at)} 0 V180`} stroke="var(--border-default)" />
+        <g fill="none" strokeWidth="2">
+          <polyline points={line} stroke="currentColor" vectorEffect="non-scaling-stroke" />
+          {['gain', 'loss'].map(side => <polyline key={side} points={line} stroke={`var(--${side})`}
+            vectorEffect="non-scaling-stroke" clipPath={`url(#${clip}-${side})`} />)}
+        </g>
+      </svg>
+      {[...trades.filter(p => p !== current), current].map(p =>
+        <span key={p.at} aria-hidden="true" className={'absolute -translate-x-1/2 -translate-y-1/2 bg-(--text-primary) ' +
+          (p !== current ? 'size-2' : p.trades.length ? 'size-3 ring-2 ring-(--surface-card)' : 'h-3 w-0.5')}
+          style={{ left: x(p.at) / 10 + '%', top: y(p.pnl) / 1.8 + '%' }} />)}
+    </div>
     <figcaption className="flex flex-wrap justify-between gap-2 text-xs text-(--text-secondary)">
       <span>{time.format(start)}</span>
       <span>Low {money.format(Math.min(...values))} / High {money.format(Math.max(...values))}</span>
-      <span>{time.format(end)}</span>
+      {end !== start && <span>{time.format(end)}</span>}
     </figcaption>
+    {!!trades.length && <div className="mt-4 flex flex-wrap items-center justify-between gap-2">
+      <div aria-live="polite" className="min-w-0 flex-1 basis-64">
+        {current.trades.length ? current.trades.map((item, i) => <Trade key={i} item={item} ticket={ticket} />)
+          : 'Select a square to inspect a trade or expiry.'}
+      </div>
+      <div className="flex flex-wrap gap-2">
+        <Button size="sm" variant="outline" disabled={!previous} onClick={() => setPicked(previous.at)}>Previous trade</Button>
+        <Button size="sm" variant="outline" disabled={!next} onClick={() => setPicked(next.at)}>Next trade</Button>
+      </div>
+    </div>}
   </figure>;
 }
 
 function explanation(item) {
   const details = [];
-  if (Number.isFinite(item.quantity) && Number.isFinite(item.price)) {
-    details.push(`${item.quantity} contracts at ${+(item.price * 100).toFixed(4)}¢`);
-  }
-  if (item.role) details.push(item.role);
-  if (item.reason) details.push(reasons.get(item.reason) ?? item.reason.replaceAll('_', ' '));
-  if (item.fee) details.push(`${item.fee < 0 ? 'Rebate' : 'Fee'} $${+Math.abs(item.fee).toFixed(6)}`);
+  if (typeof item.role === 'string') details.push(item.role);
+  if (typeof item.reason === 'string') details.push(reasons.get(item.reason) ?? item.reason.replaceAll('_', ' '));
+  if (Number.isFinite(item.fee) && item.fee) details.push(`${item.fee < 0 ? 'Rebate' : 'Fee'} $${+Math.abs(item.fee).toFixed(6)}`);
   return details.join(', ');
 }
 
 export default function Activity({ row, ticket }) {
   const [fills, setFills] = useState(false);
   const [limit, setLimit] = useState(6);
-  const history = (row.history ?? []).filter(p => Array.isArray(p) && p.length === 2 && p.every(Number.isFinite));
-  const events = (row.activity ?? []).filter(item => labels.has(item?.action) && Number.isFinite(item.at) &&
-    (!fills || item.action === 'buy' || item.action === 'sell'));
-  return <section className="mt-7 border-t border-(--border-default) pt-6">
-    <div className="flex flex-wrap items-baseline justify-between gap-3">
-      <h3 className="text-xl font-bold">Net P&amp;L</h3>
-      <strong className={'text-2xl ' + color(row.net_pnl_usd)}>{money.format(row.net_pnl_usd)}</strong>
-    </div>
-    <History points={history} />
-    <div className="mt-5 flex items-center justify-between gap-2">
+  const activity = Array.isArray(row.activity) ? row.activity.filter(item => labels.has(item?.action) && validTime(item.at)) : [];
+  const events = fills ? activity.filter(isFill) : activity;
+  return <section>
+    <History row={row} events={activity} ticket={ticket} />
+    <p className="mt-2 text-sm text-(--text-secondary)">
+      {ticket ? 'NYC ticket resale via Tickr. Open tickets use the latest usable bid. The stress test adds 5% plus $0.25 per side. Quoted fees are unverified.'
+        : 'Session P&L includes open positions and fees. The line connects 15-minute samples and available trade marks.'}
+      {' '}Actions in one update share its closing P&amp;L.
+    </p>
+    <div id="activity" className="mt-5 flex scroll-mt-4 items-center justify-between gap-2">
       <h3 className="text-xl font-bold">Recent activity</h3>
       <Button variant={fills ? 'secondary' : 'outline'} size="sm" aria-pressed={fills}
         onClick={() => { setFills(!fills); setLimit(6); }}>Fills only</Button>
     </div>
-    <p className="my-3 text-sm text-(--text-secondary)">
-      {ticket ? 'P&L includes open tickets marked at the latest usable bid. Actions in the same update share a closing balance.'
-        : 'P&L includes open positions and fees for this session. The chart samples every 15 minutes.'}
-    </p>
     {!events.length ? <p>{!row.activity ? 'Activity history unavailable.' : fills ? 'No recent fills.' :
       row.strategy_id === 'ticket-cash' ? 'The cash control places no orders.' : 'No orders recorded yet.'}</p> :
-      <ol>{events.slice(0, limit).map((item, index) => <li key={item.at + '-' + index}
+      <ol aria-label="Recent activity">{events.slice(0, limit).map((item, index) => <li key={item.at + '-' + index}
         className="grid grid-cols-[1fr_auto] items-center gap-x-3 border-t border-(--border-default) py-3 sm:grid-cols-[12rem_1fr_auto]">
         <time dateTime={new Date(item.at).toISOString()} className="text-xs text-(--text-secondary) sm:text-sm">{time.format(item.at)}</time>
         <div className="col-start-1 sm:col-start-2 sm:row-start-1">
-          <strong>{labels.get(item.action)}</strong>
+          <Trade item={item} ticket={ticket} />
           <div className="text-sm text-(--text-secondary)">{explanation(item)}</div>
-          {Number.isFinite(item.trade_pnl) && <div className={'text-sm ' + color(item.trade_pnl)}>
-            Ticket P&amp;L {money.format(item.trade_pnl)}
-          </div>}
         </div>
         <div className="col-start-2 row-span-2 row-start-1 text-right sm:col-start-3 sm:row-span-1">
           <span className="block text-xs text-(--text-secondary)">Net P&amp;L</span>
-          <span className={color(item.pnl)}>{Number.isFinite(item.pnl) ? money.format(item.pnl) : '—'}</span>
+          <Change value={item.pnl} />
         </div>
       </li>)}</ol>}
     {events.length > limit && <Button variant="outline" className="mt-3" onClick={() => setLimit(limit + 10)}>Show more</Button>}

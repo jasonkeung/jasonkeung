@@ -2,7 +2,7 @@ import { useEffect, useState } from 'react';
 import { ArrowUpRight } from 'lucide-react';
 
 const repo = 'https://github.com/jasonkeung/jasonkeung';
-const notes = new Map([
+export const notes = new Map([
   ['inventory-mm', [
     'Posts passive quotes around a price weighted by order book depth. It adjusts quotes as inventory builds.',
     'Can the spread cover losses when prices move against us after a fill? This is the benchmark for both adaptive makers.',
@@ -62,8 +62,17 @@ export const ticketNames = new Map([
   ['ticket-confirmed', 'News-confirmed pressure'],
 ]);
 
+const reviewDate = new Intl.DateTimeFormat('en-US', { dateStyle: 'medium', timeStyle: 'short', timeZone: 'UTC' });
+
+function Review({ entry }) {
+  return <div className="mt-4">
+    <h4 className="font-bold">Review on <time dateTime={new Date(entry.at).toISOString()}>{reviewDate.format(entry.at)} UTC</time></h4>
+    <p className="mt-1 wrap-anywhere">{entry.outcome}</p>
+  </div>;
+}
+
 function Journal({ id }) {
-  const [entry, setEntry] = useState(null);
+  const [entries, setEntries] = useState([]);
   const path = 'trading-research-journal/projects/trading/journal/' + encodeURIComponent(id) + '.md';
   useEffect(() => {
     const controller = new AbortController();
@@ -72,18 +81,23 @@ function Journal({ id }) {
       .then(response => response.ok ? response.text() : '')
       .then(text => {
         if (controller.signal.aborted || text.length > 500000) return;
-        const latest = text.split(/^## /m).at(-1);
-        const date = latest.match(/^\d{4}-\d{2}-\d{2}/)?.[0];
-        const outcome = latest.match(/^Experiment\/test outcome:\s*(.+)$/mi)?.[1];
-        if (date && outcome) setEntry({ date, outcome: outcome.slice(0, 650) });
+        const reviews = [];
+        for (const section of text.split(/^## /m).slice(1)) {
+          const stamp = section.match(/^\d{4}-\d{2}-\d{2}(?:T\S+)?/)?.[0];
+          const at = Date.parse(stamp);
+          const outcome = section.match(/^Experiment\/test outcome:[ \t]*(.+)$/mi)?.[1]?.trim();
+          if (Number.isFinite(at) && outcome) reviews.push({ at, outcome });
+        }
+        setEntries(reviews.sort((a, b) => b.at - a.at));
       }).catch(() => {});
     return () => controller.abort();
   }, [path]);
   return <>
-    {entry && <div className="mt-5">
-      <h4 className="font-bold">Review on <time dateTime={entry.date}>{entry.date}</time></h4>
-      <p className="mt-1 wrap-anywhere">{entry.outcome}</p>
-    </div>}
+    {entries.length > 0 && <Review entry={entries[0]} />}
+    {entries.length > 1 && <details className="mt-3">
+      <summary className="cursor-pointer py-2 font-bold">Earlier reviews ({entries.length - 1})</summary>
+      {entries.slice(1).map((entry, i) => <Review key={i} entry={entry} />)}
+    </details>}
     <a className="mt-4 inline-flex items-center gap-1 underline underline-offset-4" href={repo + '/blob/' + path}>
       Full research journal <ArrowUpRight size={16} aria-hidden="true" />
     </a>
@@ -94,16 +108,15 @@ export default function Research({ row, demo }) {
   const id = row.strategy_id;
   const ticket = id.startsWith('ticket-');
   const note = notes.get(id);
-  const [brief, test, launch, pr] = note ?? [];
+  const [, test, launch, pr] = note ?? [];
   const changes = ticket
     ? [[120, 'Labeled the fee model as a stress test. Both sides of the CrowdVolt quote still need verification.'],
       [119, 'Started the New York paper run using CrowdVolt quotes collected by Tickr.']]
     : demo ? [] : [[116, 'Added session archives and fill logs for replay.']];
   if (launch) changes.push([pr, launch]);
-  return <section className="mt-7 grid gap-7 border-t border-(--border-default) pt-6 leading-relaxed md:grid-cols-[3fr_2fr]">
+  return <section id="research" className="scroll-mt-4 mt-7 grid gap-7 border-t border-(--border-default) pt-6 leading-relaxed md:grid-cols-[3fr_2fr]">
     <div>
       <h3 className="text-xl font-bold">Research notes</h3>
-      {brief && <p className="mt-2">{brief}</p>}
       {test && <><h4 className="mt-4 font-bold">What we’re testing</h4><p className="mt-1">{test}</p></>}
       {!demo && /^[a-z0-9_-]+$/.test(id) && <Journal key={id} id={id} />}
       {ticket && id !== 'ticket-cash' && <div className="mt-4">
