@@ -110,6 +110,7 @@ uv run --locked --project projects/trading/research trading-research snapshot-li
 
 ## Documentation Index
 
+- **[Paper research lessons](docs/research-lessons.md)** — Diagnose quiet runs, understand prior decisions and choose the next experiment.
 - **[Independent Verification Report](docs/research-verification.md)** — Verified fee formulas, API endpoints, December 31, 2026 promo expiration, sub-cent ticks, NY legal risk, volume methodology distortions, and open-source ecosystem audit.
 - **[Alpha Evaluation & Objective Promotion Criteria](docs/strategy-and-alpha-evaluation.md)** — Honest assessment of alpha odds, ranked research priorities, failure modes, and strict quantitative go/no-go gates.
 - **[Technical Architecture & Queue-Aware Simulator Spec](docs/architecture-and-simulator.md)** — Unified Rust + Python design, `jason-vps` Coolify & storage plan, and full L2 queue modeling specification.
@@ -117,7 +118,7 @@ uv run --locked --project projects/trading/research trading-research snapshot-li
 
 ## Public dashboard
 
-[Paper trading](https://jasonkeung.com/trading) compares independent simulated portfolios. Each row shows cumulative results since that strategy started. Select a strategy to see execution costs and round trips. The page polls `/trading/current.json` every 30 seconds. The timestamp tracks the latest exchange event. Results older than two minutes or retained through a refresh failure are marked as last known.
+[Paper trading](https://jasonkeung.com/trading) compares independent simulated portfolios. US rows show the current worker session. Ticket rows reflect the restored paper run. Select a strategy to see execution costs and round trips. The page polls `/trading/current.json` or `/trading/tickets.json` every 30 seconds. The US timestamp tracks the last received event. The ticket timestamp tracks the last poll. The dashboard marks US results older than two minutes, ticket results older than thirty minutes and retained results after a refresh failure as last known.
 
 Until a paper runner publishes data, nginx returns HTTP 204 and the site shows the labeled conservative synthetic replay. Regenerate the example from the repository root with
 
