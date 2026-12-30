@@ -239,6 +239,11 @@ function Venue({ ticket }) {
         {Number.isSafeInteger(data?.fresh_markets) && Number.isSafeInteger(data?.market_count) &&
           <p>{data.fresh_markets} of {data.market_count} markets updated within 10 seconds of this snapshot.</p>}
         {data.feed && <p>US trade messages this session · {data.feed.received ?? 0} received · {data.feed.routed ?? 0} routed · {data.feed.without_book ?? 0} without a fresh book · {data.feed.invalid_trade ?? 0} invalid or delayed. {data.feed.gaps ?? 0} book gaps · {data.feed.invalid_book ?? 0} invalid or delayed books.</p>}
+        {Number.isSafeInteger(data.archive?.bytes) && Number.isSafeInteger(data.archive?.budget_bytes) &&
+          <p>Polymarket storage · {Math.ceil(data.archive.bytes / 1e6)} of {data.archive.budget_bytes / 1e6} MB.
+            {validTime(data.archive.latest?.start_ms) && validTime(data.archive.latest?.end_exclusive_ms)
+              ? ` Latest continuous recording covers ${Math.floor((data.archive.latest.end_exclusive_ms - data.archive.latest.start_ms) / 60000)} minutes through ${new Date(data.archive.latest.end_exclusive_ms - 1).toLocaleString()}.`
+              : ' Waiting for the first recording.'}</p>}
         {validTime(data?.started_ms) && <p>Session started {new Date(data.started_ms).toLocaleString()}.</p>}
       </details>}
     </main>

@@ -87,7 +87,7 @@ export default function Backtests({ reports, id, ticket }) {
     {!windows.length ? <p>No historical results available for this strategy.</p> : <>
       <p>Replay results are separate from live paper returns. {ticket
         ? 'Every 12 hours we replay up to 14 days of ticket history. These windows overlap.'
-        : 'Each replay starts fresh on a shared recording of trades and order books. We aim for two hours per recording, less if the size limit is reached. Live strategies keep running across recordings.'}</p>
+        : 'About every 30 minutes we replay up to two hours of recent trades and order books. Replays start fresh and can overlap. Live strategies keep running.'}</p>
       <Window report={windows[0]} id={id} ticket={ticket} />
       {windows.length > 1 && <details>
         <summary className="cursor-pointer py-4 font-bold">Earlier windows ({windows.length - 1})</summary>
