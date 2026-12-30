@@ -88,6 +88,7 @@ pub struct ExecutionSimulator {
     pub config: SimulatorConfig,
     pub markets: HashMap<String, MarketMetadata>,
     pub books: HashMap<String, L2OrderBook>,
+    pub(crate) eligible_prints: HashMap<String, u64>,
     pub resting_orders: HashMap<OrderKey, RestingOrder>,
     pending_commands: BinaryHeap<Reverse<ScheduledCommand>>,
     trade_consumed_by_level: HashMap<LevelKey, QtyMicros>,
@@ -110,6 +111,7 @@ impl ExecutionSimulator {
             config,
             markets: market_map,
             books: book_map,
+            eligible_prints: HashMap::new(),
             resting_orders: HashMap::new(),
             pending_commands: BinaryHeap::new(),
             trade_consumed_by_level: HashMap::new(),
@@ -214,7 +216,6 @@ OrderCommand::Replace{strategy_id,order_id,..}|OrderCommand::Cancel{strategy_id,
             return out;
         }
 
-        let prior_mid = self.books[market_id].mid_price_micros();
         match event {
             MarketEvent::MarketStatus {
                 market_id,
@@ -258,7 +259,7 @@ OrderCommand::Replace{strategy_id,order_id,..}|OrderCommand::Cancel{strategy_id,
                 for overlay in self.consumed.values_mut() {
                     overlay.snapshot(market_id, *exchange_ts_ms);
                 }
-                self.reconcile_book_diffs(market_id, &diffs, *exchange_ts_ms, prior_mid, &mut out);
+                self.reconcile_book_diffs(market_id, &diffs);
                 self.trade_consumed_by_level
                     .retain(|k, _| k.market_id != *market_id);
             }
@@ -289,7 +290,7 @@ OrderCommand::Replace{strategy_id,order_id,..}|OrderCommand::Cancel{strategy_id,
                 for overlay in self.consumed.values_mut() {
                     overlay.reconcile(market_id, diff, *exchange_ts_ms);
                 }
-                self.reconcile_book_diffs(market_id, &[diff], *exchange_ts_ms, prior_mid, &mut out);
+                self.reconcile_book_diffs(market_id, &[diff]);
             }
             MarketEvent::Trade {
                 market_id,
@@ -734,78 +735,12 @@ OrderCommand::Replace{strategy_id,order_id,..}|OrderCommand::Cancel{strategy_id,
                 }
             }
         }
+        for strategy in allocations.into_keys() {
+            *self.eligible_prints.entry(strategy).or_default() += 1;
+        }
     }
 
-    fn reconcile_book_diffs(
-        &mut self,
-        market_id: &str,
-        diffs: &[BookDiff],
-        ts_ms: TimestampMs,
-        mid: Option<i64>,
-        out: &mut Vec<ExecutionEvent>,
-    ) {
-        let meta = self
-            .markets
-            .get(market_id)
-            .cloned()
-            .expect("market checked");
-        let (best_bid, best_ask, tradable) = {
-            let book = self.books.get(market_id).expect("book checked");
-            (book.best_bid(), book.best_ask(), book.tradable())
-        };
-
-        if tradable {
-            let mut crossed_ids: Vec<OrderKey> = self
-                .resting_orders
-                .iter()
-                .filter(|(_, o)| {
-                    o.market_id == market_id
-                        && match o.side {
-                            OrderSide::Buy => {
-                                best_ask.is_some_and(|a| a.price_micros <= o.price_micros)
-                            }
-                            OrderSide::Sell => {
-                                best_bid.is_some_and(|b| b.price_micros >= o.price_micros)
-                            }
-                        }
-                })
-                .map(|(id, _)| id.clone())
-                .collect();
-            crossed_ids.sort();
-
-            for order_id in crossed_ids {
-                if let Some(mut order) = self.resting_orders.remove(&order_id) {
-                    let fill_qty = order.remaining_qty_micros;
-                    let fee = compute_fill_fee(
-                        &FillFeeInput {
-                            market: &meta,
-                            side: order.side,
-                            role: LiquidityRole::Maker,
-                            price_micros: order.price_micros,
-                            qty_micros: fill_qty,
-                            ts_ms,
-                            config: &self.config.fee_config,
-                        },
-                        &mut order.fee_state,
-                    );
-                    out.push(ExecutionEvent::Fill(SimulatedFill {
-                        order_id: order.order_id,
-                        strategy_id: order.strategy_id,
-                        market_id: meta.market_id.clone(),
-                        exchange: meta.exchange,
-                        side: order.side,
-                        role: LiquidityRole::Maker,
-                        price_micros: order.price_micros,
-                        qty_micros: fill_qty,
-                        fee_micros: fee.gross_fee_micros,
-                        rebate_micros: fee.rebate_micros,
-                        fill_ts_ms: ts_ms,
-                        mid_at_fill_micros: mid,
-                    }));
-                }
-            }
-        }
-
+    fn reconcile_book_diffs(&mut self, market_id: &str, diffs: &[BookDiff]) {
         for diff in diffs {
             let key = LevelKey {
                 market_id: market_id.to_string(),

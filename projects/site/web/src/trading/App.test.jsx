@@ -143,11 +143,11 @@ it('keeps historical scenarios and audit flags scoped to the selected strategy',
   }, audit: { [first.strategy_id]: ['sparse_closes', 'slow_reversal'] } }];
   open(vi.fn().mockResolvedValue({ ok: true, json: async () => ({ ...paper, strategies: [first, second], backtests }) }));
   expect(await screen.findByText(/Unknown start/)).toBeVisible();
-  expect(screen.getByText('+$20.00')).toBeVisible();
+  expect(screen.getAllByText('+$20.00')).toHaveLength(2);
   expect(screen.getByText('-$10.00')).toBeVisible();
   expect(screen.getByText(/Higher latency erases profit/)).toBeVisible();
   fireEvent.click(screen.getByRole('link', { name: 'Lead–lag taker' }));
-  expect(screen.queryByText('+$20.00')).toBeNull();
+  expect(screen.getByText('+$20.00')).toBeVisible();
   expect(screen.getByText(/No historical results/)).toBeVisible();
 });
 
@@ -180,7 +180,21 @@ it('separates ticket limits from purchases and expiries sharing a closing mark',
   expect(chart.getByText('-$10.00')).toBeVisible();
   fireEvent.click(chart.getByRole('button', { name: 'Latest' }));
   expect(chart.queryByText('Matinee')).toBeNull();
-  expect(screen.getByText('+$16.00')).toBeVisible();
+  expect(screen.getAllByText('+$16.00')).toHaveLength(2);
   expect(screen.getByText(/Open inventory/)).toBeVisible();
   expect(screen.getByText('Unavailable')).toBeVisible();
+});
+
+it('distinguishes a blocked maker queue from a completed zero-fill replay', async () => {
+  const strategy_id = 'adaptive-30s';
+  const diagnostics = { active: 16, pool: 32, trades: 15, eligible: 0, selected_trades: 10,
+    books: 100, accepted: 5, canceled: 3, rejected: 0, resting: 2, front: 0, ahead: 30.5, ready: 0, best: 12 };
+  const strategies = [{ ...paper.strategies[1], strategy_id, diagnostics }];
+  const backtests = [{ end_ms: Date.now(), scenarios: { base: { [strategy_id]: { net_pnl_usd: 0, fill_count: 0 } } } }];
+  open(vi.fn().mockResolvedValue({ ok: true, json: async () => ({ ...paper, strategies, backtests }) }));
+  expect(await screen.findByText(/30.5 contracts ahead/)).toBeVisible();
+  expect(screen.getByText(/Best progress 12/)).toBeVisible();
+  expect(screen.getByText(/Waiting for a trade at or through/)).toBeVisible();
+  expect(within(screen.getByRole('rowheader', { name: /Adaptive maker/ })).getByText('$0.00')).toBeVisible();
+  expect(screen.queryByText('Pending')).toBeNull();
 });

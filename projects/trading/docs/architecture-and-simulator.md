@@ -67,7 +67,7 @@ In L2 feeds (both snapshot-based like Polymarket US and delta-based like Kalshi)
 
 Our simulator tracks a per-level `tradeConsumedSinceLastBookMicros` ledger:
 1. **When a `trade` event arrives at `(side_hit, p, tradeQty)`:**
-   - **Price-through:** If the trade prints strictly *through* our resting price (e.g., sell trade at `48¢` when our resting bid is `49¢`), our entire remaining resting quantity fills immediately at our limit price `49¢` (maker fill).
+   - **Price-through:** If the trade prints strictly *through* our resting price (e.g., sell trade at `48¢` when our resting bid is `49¢`), the model clears queue ahead and allocates up to the remaining reported trade size at our limit price `49¢`. Each virtual portfolio has its own allocation.
    - **Trade at our price `p`:** Advance queue strictly from the front:
      - `aheadReduction = min(order.queueAhead, tradeQty)`
      - `order.queueAhead -= aheadReduction`
@@ -75,7 +75,7 @@ Our simulator tracks a per-level `tradeConsumedSinceLastBookMicros` ledger:
      - `fillQty = min(order.remainingQty, overflow)` → emit maker fill (`fillQty` at `p`) and deduct venue maker fee/rebate.
    - Record `tradeConsumedAtLevel[side][p] += tradeQty`.
 2. **When a `book_snapshot` or `book_delta` updates level `(side, p)` from `prevSize` to `newSize`:**
-   - First check **price-through** against the updated opposite side (if `newBestAsk <= ourBid` or `newBestBid >= ourAsk`, fill our resting order at our limit price).
+   - A touch or cross in displayed prices alone cannot fill a resting order. Only an opposing trade can. Missing prints can therefore undercount fills. If a book reduction arrives before its corresponding trade, the ordering ambiguity can overstate queue progress.
    - Compute raw size drop: `rawDrop = max(0, prevSize - newSize)`.
    - Subtract volume already accounted for by trades since the prior book update:
      - `netCancelEstimate = max(0, rawDrop - tradeConsumedAtLevel[side][p])`

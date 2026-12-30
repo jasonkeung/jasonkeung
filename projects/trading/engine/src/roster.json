@@ -1,4 +1,6 @@
 [
+  {"id":"touch-maker","kind":"touch"},
+  {"id":"breakout-60s","kind":"fast_breakout"},
   {"id":"inventory-mm","kind":"maker"},
   {"id":"breakout-baseline","kind":"breakout"},
   {"id":"adaptive-30s","kind":"maker","horizons_ms":[30000]},

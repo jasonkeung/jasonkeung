@@ -61,11 +61,27 @@ function Window({ report, id, ticket }) {
   </article>;
 }
 
-export default function Backtests({ reports, id, ticket }) {
-  const windows = (Array.isArray(reports) ? reports : []).filter(report =>
+function results(reports, id, ticket) {
+  return (Array.isArray(reports) ? reports : []).filter(report =>
     validTime(report?.end_ms) && (report.start_ms == null || (validTime(report.start_ms) && report.start_ms <= report.end_ms)) &&
     [...scenarios.keys()].some(key => Number.isFinite(report.scenarios?.[key]?.[id]?.[ticket ? 'pnl_usd' : 'net_pnl_usd'])))
     .sort((a, b) => b.end_ms - a.end_ms);
+}
+
+export function ReplayResult({ reports, id, ticket }) {
+  const field = ticket ? 'pnl_usd' : 'net_pnl_usd';
+  const latest = results(reports, id, ticket).find(report => Number.isFinite(report.scenarios.base?.[id]?.[field]));
+  if (!latest) return <span className="text-(--text-secondary)">Pending</span>;
+  const row = latest.scenarios.base[id];
+  const count = ticket ? row.bought : row.fill_count;
+  return <span title={'Base case ending ' + date.format(latest.end_ms) + ' UTC'}>
+    <Change value={row[field]} />
+    {Number.isSafeInteger(count) && <span className="ml-1 text-xs text-(--text-secondary)">{count} {ticket ? 'bought' : 'fills'}</span>}
+  </span>;
+}
+
+export default function Backtests({ reports, id, ticket }) {
+  const windows = results(reports, id, ticket);
   return <section id="backtests" className="mt-8 scroll-mt-4 border-t border-(--border-default) pt-6">
     <h3 className="text-xl font-bold">Historical backtests</h3>
     {!windows.length ? <p>No historical results available for this strategy.</p> : <>

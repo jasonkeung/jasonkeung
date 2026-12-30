@@ -470,3 +470,15 @@ def test_audit_separates_unfilled_stress_from_losses_and_rejects_future_books():
     ]
     with pytest.raises(ValueError, match="future observation"):
         evaluate([json.dumps(asdict(frame(observed=BASE + HOUR)), default=datetime.isoformat)], FEES)
+
+
+def test_entry_diagnostics_count_only_fresh_distinct_observations():
+    engine = Engine(FEES)
+    engine.step(frame(qty=4))
+    engine.step(frame(qty=4))
+    assert engine.diagnostics("pressure")["paired"] == 0
+    engine.step(frame(0.25, bid=9500, qty=2))
+    assert engine.diagnostics("pressure")["covered"] == 1
+    assert engine.diagnostics("confirmed")["confirmed"] == 0
+    engine.advance(BASE + HOUR)
+    assert engine.diagnostics("pressure")["fresh"] == 0

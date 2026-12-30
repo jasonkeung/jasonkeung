@@ -54,12 +54,14 @@ class Recorder:
         try:
             self.root.parent.mkdir(mode=0o700, exist_ok=True)
             self.root.mkdir(mode=0o700, exist_ok=True)
+            while not self.segment(10 * 60_000):
+                pass
             while True:
                 self.segment()
         except OSError:
             print("Historical capture stopped. Check private storage.", flush=True)
 
-    def segment(self):
+    def segment(self, window_ms=WINDOW_MS):
         if shutil.disk_usage(self.root).free < 2 * MAX_BYTES:
             raise OSError("insufficient free space")
         seq, start, line = self.lines.get()
@@ -70,7 +72,7 @@ class Recorder:
             while True:
                 file.write(line)
                 count += 1
-                if file.tell() >= MAX_BYTES or (count > 1 and at - start >= WINDOW_MS):
+                if file.tell() >= MAX_BYTES or (count > 1 and at - start >= window_ms):
                     break
                 number, at, line = self.lines.get()
                 if number != seq + count:
@@ -90,6 +92,8 @@ class Recorder:
             self.jobs.put_nowait(path)
         except queue.Full:
             print("Replay backlog. Window retained for offline review.", flush=True)
+
+        return True
 
     def research(self):
         while True:
