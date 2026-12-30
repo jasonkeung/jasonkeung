@@ -168,6 +168,7 @@ def unpack(payload: str) -> Frame:
         None if changed is None else tuple(changed),
         data.get("clock_retired", False),
         tuple(data.get("active", ("pressure", "confirmed"))),
+        order_minutes=data.get("order_minutes"),
     )
 
 
