@@ -10,6 +10,7 @@ import queue
 import re
 import shutil
 import subprocess
+import sys
 import threading
 import time
 import zlib
@@ -22,14 +23,12 @@ SCENARIOS = ("base", "slow", "probabilistic", "optimistic", "param_minus", "para
 ENGINE = "/app/trading-engine"
 ROOT = Path("/data/private/experiments")
 MIB = 1024 * 1024
-BUDGET = 1_000_000_000
+BUDGET = 10_000_000_000
 CHUNK_BYTES = 16 * MIB
 CHUNK_MS = 120_000
 HEADROOM = 16 * MIB
 RESERVE_BYTES = 2048 * MIB
 SCENARIO_TIMEOUT = 900
-WINDOW_MS = 2 * 3600_000
-INTERVAL_MS = 30 * 60_000
 STAMP = re.compile(rb'"recv_ts_ms":\s*(\d+)')
 
 
@@ -132,10 +131,15 @@ def sweep(path, specs, engine=ENGINE):
     return run_scenarios(source, specs, engine)
 
 
-def replay_range(root, start, end, engine=ENGINE):
+def interval(root, start, end):
     chunks = select(root, start, end)
     with gzip.open(chunks[0].path, "rt") as stream:
         specs = stream.readline().strip()
+    return chunks, specs
+
+
+def replay_range(root, start, end, engine=ENGINE):
+    chunks, specs = interval(root, start, end)
     return run_scenarios(lambda: blocks(chunks, start, end, specs), specs, engine)
 
 
@@ -178,12 +182,9 @@ class Recorder:
         self.specs = specs
         self.lines = queue.Queue(maxsize=1024)
         self.sequence = 0
-        self.jobs = queue.Queue(maxsize=1)
         self.session = time.time_ns()
-        self.next_run = None
         self.thread = threading.Thread(target=self.capture, daemon=True)
         self.thread.start()
-        threading.Thread(target=self.research, daemon=True).start()
 
     def offer(self, at, line):
         self.sequence += 1
@@ -232,35 +233,20 @@ class Recorder:
             tmp.replace(self.root / f"{self.session}-{seq}-{number}-{start}-{at}.events.gz")
         finally:
             tmp.unlink(missing_ok=True)
-        if self.next_run is None:
-            self.next_run = start + INTERVAL_MS
-        if at >= self.next_run:
-            self.next_run = at + INTERVAL_MS
-            try:
-                self.jobs.put_nowait(at + 1)
-            except queue.Full:
-                print("Replay backlog. Recording continues.", flush=True)
         return True
 
-    def research(self):
-        while True:
-            end = self.jobs.get()
-            try:
-                group = next(g for g in spans(self.root) if g[-1].session == self.session
-                             and g[0].start <= end - 1 <= g[-1].end)
-                # Allow capture to rotate the oldest files while six scenarios stream.
-                start = max(group[0].start, end - WINDOW_MS)
-                if sum(storage(self.root).values()) >= BUDGET * 0.85:
-                    start = max(start, group[len(group) // 5].start)
-                result = replay_range(self.root, start, end)
-                tmp = self.root / f"{time.time_ns()}.tmp"
-                tmp.write_text(json.dumps(result, sort_keys=True))
-                tmp.replace(tmp.with_suffix(".json"))
-                for old in sorted(self.root.glob("*.json"))[:-180]:
-                    old.unlink(missing_ok=True)
-                print("Completed replay", result["start_ms"], end, flush=True)
-            except (OSError, EOFError, StopIteration, zlib.error, ValueError, subprocess.SubprocessError):
-                print("Historical replay unavailable. Live portfolios unaffected.", flush=True)
+
+def save_report(root, result):
+    tmp = root / f"{time.time_ns()}.tmp"
+    try:
+        with os.fdopen(os.open(tmp, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600), "w") as stream:
+            json.dump(dict(result, saved_ms=time.time_ns() // 1_000_000), stream, sort_keys=True, allow_nan=False)
+        tmp.replace(tmp.with_suffix(".json"))
+    finally:
+        tmp.unlink(missing_ok=True)
+    if root == ROOT:
+        for old in sorted(p for p in root.glob("*.json") if p.stem.isdecimal())[:-180]:
+            old.unlink(missing_ok=True)
 
 
 def summaries(root, ids):
@@ -287,6 +273,8 @@ def summaries(root, ids):
                     } for row in rows if row["strategy_id"] in ids
                 }
             item = dict(start_ms=start, end_ms=end, scenarios=scenarios, audit=audit(scenarios, start, end))
+            if type(report.get("saved_ms")) is int:
+                item["saved_ms"] = report["saved_ms"]
             json.dumps(item, allow_nan=False)
             output.append(item)
         except (OSError, ValueError, KeyError, TypeError, AttributeError):
@@ -334,16 +322,30 @@ def timestamp(value):
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description="Query the private US archive, excluding the end timestamp.")
+    parser.add_argument("--archive", type=Path, default=ROOT, help="directory containing private .events.gz files")
     commands = parser.add_subparsers(dest="action", required=True)
     commands.add_parser("ranges")
-    replay = commands.add_parser("replay")
-    replay.add_argument("start", type=timestamp)
-    replay.add_argument("end", type=timestamp)
+    events = commands.add_parser("events", help="stream normalized NDJSON without starting the engine")
+    replay = commands.add_parser("replay", help="run a research experiment on demand")
+    for command in (events, replay):
+        command.add_argument("start", type=timestamp)
+        command.add_argument("end", type=timestamp)
+    replay.add_argument("--engine", default=ENGINE, help="path to the candidate trading-engine binary")
+    replay.add_argument("--save-report", action="store_true", help="save a report for the dashboard in the archive")
     args = parser.parse_args()
+    if not args.archive.is_dir():
+        parser.error("archive directory unavailable")
     try:
         if args.action == "ranges":
-            print(json.dumps(ranges(ROOT)))
+            print(json.dumps(ranges(args.archive)))
+        elif args.action == "events":
+            chunks, specs = interval(args.archive, args.start, args.end)
+            for block in blocks(chunks, args.start, args.end, specs):
+                sys.stdout.buffer.write(block)
         else:
-            print(json.dumps(replay_range(ROOT, args.start, args.end)))
+            result = replay_range(args.archive, args.start, args.end, args.engine)
+            if args.save_report:
+                save_report(args.archive, result)
+            print(json.dumps(result))
     except (OSError, EOFError, ValueError, zlib.error, subprocess.SubprocessError) as error:
-        parser.error(f"Cannot replay requested interval ({type(error).__name__}). Check ranges and archive integrity.")
+        parser.error(f"Cannot read requested interval ({type(error).__name__}). Check ranges and archive integrity.")

@@ -26,8 +26,8 @@ When P&L is flat, find the first stage where observations disappear. Count disti
 
 ## Keep comparisons honest
 
-- Record the strategy version, feed timestamp, session boundary and replay window separately. A US worker deployment resets paper balances and model state. Ticket recovery replays recorded eligibility. A new ticket strategy can have historical simulations before its first live entry.
-- Treat deployments as potential interruptions to US data collection. Check for a sealed recording and enough warmup before interpreting an empty replay array. Never pool overlapping sessions or add cumulative P&L snapshots.
+- Record the strategy version, feed timestamp, session boundary and replay window separately. A US worker deployment resets paper balances. Compatible adaptive weights and sample counts survive, while historical replays start cold. Ticket recovery replays recorded eligibility. A new ticket strategy can have historical simulations before its first live entry.
+- Treat deployments as potential interruptions to US data collection. US replays run only on request. Check saved report dates and build identity before attributing results to a change. Use [exchange CSVs for trade screens and captured US books for queue tests](../README.md#polymarket-us). Never pool overlapping sessions or add cumulative P&L snapshots.
 - Treat posts, model suggestions and headline returns as leads. State who would pay for the proposed edge, why they would continue and how much size the book could absorb. A price gap across venues also requires matching resolution rules and executable depth before making an arbitrage claim.
 - Use the [evaluation criteria](strategy-and-alpha-evaluation.md) for promotion decisions. Diagnostic flags guide investigation. Passing a screen or collecting many fills in one event cannot establish independent replication.
 
