@@ -32,8 +32,8 @@ function Window({ report, id, ticket }) {
       {Number.isSafeInteger(report.frames) && `${report.frames} observations. `}
       {Number.isSafeInteger(report.confirmed_frames) && `${report.confirmed_frames} confirmed.`}
     </p>}
-    <table className="mt-2 block w-full table-fixed text-right text-sm wrap-anywhere sm:table">
-      <thead className="sr-only sm:not-sr-only"><tr className="text-(--text-secondary)">
+    <table className="replays mt-3 block w-full table-fixed text-right text-sm wrap-anywhere sm:table">
+      <thead className="sr-only sm:not-sr-only"><tr className="bg-(--selection) text-(--venue)">
         <th className="w-1/3 py-2 text-left">Scenario</th><th>Net P&amp;L</th>
         {labels.map(label => <th key={label}>{label}</th>)}
       </tr></thead>
@@ -42,7 +42,7 @@ function Window({ report, id, ticket }) {
         const counts = ticket ? [row?.sold, row?.expired, row?.inventory] : [row?.fill_count, row?.completed_episodes];
         const metrics = counts.map(count => Number.isSafeInteger(count) ? count : '—');
         if (!ticket) metrics.push(<Change key="cost" value={row?.extra_cost_pnl_usd} />);
-        return <tr key={key} className="grid grid-cols-3 gap-1 border-t border-(--border-default) py-3 sm:table-row">
+        return <tr key={key} className="grid grid-cols-3 gap-1 border-t border-(--border-subtle) px-(--gutter) py-3 sm:table-row">
           <th className="col-span-2 text-left sm:py-2" scope="row">{label}</th>
           {!row ? <td colSpan={4}>Unavailable</td> : <>
             <td className="font-bold"><Change value={ticket ? row.pnl_usd : row.net_pnl_usd} /></td>
@@ -55,7 +55,7 @@ function Window({ report, id, ticket }) {
       })}</tbody>
     </table>
     {id !== 'ticket-cash' && <p className="mt-3 text-sm">
-      <strong>{Array.isArray(audit) && audit.includes('sparse_closes') ? 'Insufficient evidence. ' : 'Audit. '}</strong>
+      <strong className="text-(--warning-text)">{Array.isArray(audit) && audit.includes('sparse_closes') ? 'Insufficient evidence. ' : 'Audit. '}</strong>
       {!Array.isArray(audit) ? 'Unavailable' : audit.filter(flag => typeof flag === 'string').map(explain).join('. ') || 'No flags reported'}
     </p>}
   </article>;

@@ -6,11 +6,12 @@ import Research, { notes, ticketNames } from './Research';
 import Backtests from './Backtests';
 import { Change, dollars, validTime } from './performance';
 import demo from './demo.json';
+import './trading.css';
 
 const names = new Map([
   ...ticketNames,
-  ['adaptive-30s', 'Adaptive maker (30 seconds)'],
-  ['adaptive-2m', 'Adaptive maker (2 minutes)'],
+  ['adaptive-30s', 'Adaptive maker (30s)'],
+  ['adaptive-2m', 'Adaptive maker (2m)'],
   ['inventory-mm', 'Inventory market maker'],
   ['lead-lag-maker', 'Lead–lag maker'],
   ['lead-lag-taker', 'Lead–lag taker'],
@@ -100,25 +101,25 @@ function Detail({ row, ticket, synthetic, backtests }) {
   return <section className="mt-8">
     <div className="flex items-center justify-between gap-3">
       <h2 ref={heading} tabIndex={-1} className="scroll-mt-4 font-(family-name:--font-display) text-3xl font-bold wrap-anywhere uppercase sm:text-4xl">{name(row)}</h2>
-      <a href="#strategies" className="inline-flex shrink-0 items-center gap-1 py-3 text-sm underline underline-offset-4">
+      <a href="#strategies" className="inline-flex shrink-0 items-center gap-1 py-3 text-sm text-(--venue) underline underline-offset-4">
         Compare <ArrowUp size={16} aria-hidden="true" />
       </a>
     </div>
     {brief && <p className="mt-1">{brief}</p>}
-    <div className="flex flex-wrap gap-x-5 text-sm font-bold underline underline-offset-4">
+    <div className="flex flex-wrap gap-x-5 text-sm font-bold text-(--venue) underline underline-offset-4">
       {!synthetic && <a className="py-3" href="#activity">Activity</a>}
       <a className="py-3" href="#research">Research notes</a>
       {!synthetic && <a className="py-3" href="#backtests">Backtests</a>}
     </div>
     {!synthetic && <Activity key={row.strategy_id} row={row} ticket={ticket} />}
-    <dl className="mt-6 grid grid-cols-2 gap-4 sm:grid-cols-4">
+    <dl className="mt-6 grid grid-cols-2 gap-4 bg-(--wash) p-(--gutter) sm:grid-cols-4">
       {[...metrics, ['Max drawdown', drawdown(row, ticket)]].map(([label, value]) => <div key={label}>
         <dt className="text-sm text-(--text-secondary)">{label}</dt>
         <dd className="text-xl font-bold wrap-anywhere">{value}</dd>
       </div>)}
     </dl>
     {row.strategy_id !== 'ticket-cash' && closes < 30 &&
-      <p className="mt-4"><strong>Insufficient evidence.</strong> Only {closes} {ticket ? 'sales or expiries' : 'completed round trips'} recorded.</p>}
+      <p className="mt-4"><strong className="text-(--warning-text)">Insufficient evidence.</strong> Only {closes} {ticket ? 'sales or expiries' : 'completed round trips'} recorded.</p>}
     {row.strategy_id.startsWith('adaptive-') && Number.isSafeInteger(row.training_samples) &&
       <p className="mt-2 text-(--text-secondary)">{row.training_samples.toLocaleString()} training samples across markets. Each market needs 30 samples before quotes adapt.</p>}
     <Research row={row} demo={synthetic} />
@@ -137,29 +138,29 @@ function Results({ strategies, ticket = false, synthetic = false, backtests }) {
   if (!rows.length) return <p>No paper strategies reported.</p>;
   const selected = rows.find(row => row.strategy_id === params.get('strategy')) ??
     rows.find(row => row.strategy_id === initial) ?? rows[0];
-  const scale = Math.max(0.01, ...rows.map(row => Math.abs(row.net_pnl_usd)));
+  const count = row => ticket ? row.inventory : row.total_submitted_orders;
+  const scale = Math.max(...rows.map(count));
   return <>
-    <table id="strategies" className="scroll-mt-4 w-full table-fixed text-right wrap-anywhere text-sm sm:text-base">
+    <table id="strategies" className="ledger scroll-mt-4 w-full table-fixed text-right wrap-anywhere text-sm md:text-base">
       <caption className="sr-only">Strategy results ranked by net profit in US dollars</caption>
-      <thead className="text-(--text-secondary)">
+      <thead>
         <tr>
-          <th className="w-[46%] py-3 text-left sm:w-[28%]">Strategy</th>
-          <th className="hidden sm:table-cell"><span className="sr-only">Relative profit</span></th>
-          <th className="w-[28%] sm:w-[14%]">Net P&amp;L</th>
-          <th className="w-[26%] sm:w-[12%]">Return</th>
-          <th className="hidden w-[18%] sm:table-cell">Max drawdown</th>
-          <th className="hidden w-[9%] sm:table-cell">Fills</th>
+          <th className="w-[46%] text-left sm:w-[33%]">Strategy</th>
+          <th className="w-[26%] sm:w-[14%]">Net P&amp;L</th>
+          <th className="w-[28%] sm:w-[12%]">Return</th>
+          <th className="hidden w-[17%] sm:table-cell">Max drawdown</th>
+          <th className="hidden w-[14%] sm:table-cell">{ticket ? 'Held' : 'Orders'}</th>
+          <th className="count hidden w-[10%] sm:table-cell">Fills</th>
         </tr>
       </thead>
       <tbody>{rows.map(row => {
         const pnl = row.net_pnl_usd;
-        const color = pnl < 0 ? 'text-(--loss)' : pnl > 0 ? 'text-(--gain)' : '';
         return <tr key={row.strategy_id}
           onClick={event => {
             if (!event.target.closest('a')) event.currentTarget.querySelector('a').click();
           }}
-          className="cursor-pointer border-t border-(--border-default) hover:bg-(--surface-sunken) has-aria-current:bg-(--surface-sunken) focus-within:outline-2">
-          <th scope="row" className="py-2 pr-2 text-left wrap-anywhere">
+          className="cursor-pointer focus-within:outline-2">
+          <th scope="row" className="py-1 text-left wrap-anywhere">
             <Link to={(ticket ? '?venue=crowdvolt&' : '?') + 'strategy=' + encodeURIComponent(row.strategy_id)} preventScrollReset
               aria-current={selected === row ? 'true' : undefined}
               className="flex min-h-8 items-center gap-1">
@@ -168,17 +169,23 @@ function Results({ strategies, ticket = false, synthetic = false, backtests }) {
               {name(row)}
             </Link>
             {row.halted && <span className="ml-5 text-(--loss)">Halted</span>}
-            <span className="ml-5 block text-xs font-normal sm:hidden">{row.fill_count} fills</span>
+            <span className="ml-5 mb-2 block text-xs font-normal text-(--text-secondary) sm:hidden">
+              <span className="max-[374px]:hidden">{count(row).toLocaleString()} {ticket ? 'held' : 'orders'}, </span>
+              {row.fill_count} fills
+            </span>
           </th>
-          <td aria-hidden="true" className={'relative hidden sm:table-cell ' + color}>
-            <span className="absolute inset-y-2 left-1/2 w-px bg-(--border-default)" />
-            <span className="absolute top-1/2 h-4 -translate-y-1/2 bg-current"
-              style={{ [pnl < 0 ? 'right' : 'left']: '50%', width: Math.abs(pnl) / scale * 48 + '%' }} />
-          </td>
           <td className="font-bold"><Change value={pnl} /></td>
           <td><Change value={row.return_on_capital_pct} percent /></td>
           <td className="hidden sm:table-cell">{drawdown(row, ticket)}</td>
-          <td className="hidden sm:table-cell">{row.fill_count.toLocaleString()}</td>
+          <td className="hidden sm:table-cell">
+            <div className="flex items-center justify-end gap-2">
+              {scale > 0 && <span aria-hidden="true" className="hidden h-2 flex-1 bg-(--surface-sunken) md:block">
+                <span className="block h-full bg-(--venue)" style={{ width: count(row) / scale * 100 + '%' }} />
+              </span>}
+              <span className="shrink-0" style={{ minWidth: scale.toLocaleString().length + 'ch' }}>{count(row).toLocaleString()}</span>
+            </div>
+          </td>
+          <td className="count hidden sm:table-cell">{row.fill_count.toLocaleString()}</td>
         </tr>;
       })}</tbody>
     </table>
@@ -195,22 +202,24 @@ export default function Trading() {
 function Venue({ ticket }) {
   const { status, data } = useFeed(ticket);
   const stale = data && Date.now() - data.as_of_ms > (ticket ? 1800000 : 120000);
-  return <div className="jk-design [--gain:#236442] [--loss:#a12e36] data-[theme=dark]:[--gain:#a9dfb1] data-[theme=dark]:[--loss:#ffadaf] min-h-dvh bg-(--surface-page) font-(family-name:--font-body) text-(--text-primary)">
+  return <div data-venue={ticket ? 'tickets' : 'markets'} className="jk-design trading min-h-dvh bg-(--surface-page) font-(family-name:--font-body) text-(--text-primary)">
     <main className="mx-auto max-w-5xl px-4 py-5 tabular-nums sm:px-8 sm:py-8">
       <Link to="/" className="inline-flex items-center gap-2 hover:underline"><ArrowLeft size={16} aria-hidden="true" />Jason Keung</Link>
-      <h1 className="mt-4 font-(family-name:--font-display) text-5xl font-bold tracking-tight uppercase sm:text-6xl">Paper trading</h1>
-      <nav aria-label="Trading venue" className="mt-3 flex gap-6 border-b border-(--border-default)">
-        {[[false, 'Polymarket US', '/trading'], [true, 'CrowdVolt', '/trading?venue=crowdvolt']].map(([active, label, url]) =>
-          <Link key={label} to={url} preventScrollReset aria-current={ticket === active ? 'page' : undefined}
-            className="border-b-2 border-transparent py-3 font-bold text-(--text-secondary) aria-[current=page]:border-current aria-[current=page]:text-(--text-primary)">{label}</Link>)}
-      </nav>
+      <header className="mt-4 flex flex-col gap-4 min-[850px]:flex-row min-[850px]:items-center min-[850px]:justify-between">
+        <h1 className="font-(family-name:--font-display) text-[clamp(2rem,12vw,3rem)] leading-none font-bold tracking-tight uppercase sm:text-6xl">Paper <span className="text-(--venue)">trading</span></h1>
+        <nav aria-label="Trading venue" className="flex self-start bg-(--surface-card) max-sm:w-full min-[850px]:self-center">
+          {[[false, 'Polymarket US', '/trading'], [true, 'CrowdVolt', '/trading?venue=crowdvolt']].map(([active, label, url]) =>
+            <Link key={label} to={url} preventScrollReset aria-current={ticket === active ? 'page' : undefined}
+              className="venue-link">{label}</Link>)}
+        </nav>
+      </header>
       <div role="status" className="my-3 text-sm text-(--text-secondary)">
         {status === 'loading' && 'Loading paper results…'}
         {ticket && status === 'empty' && 'Waiting for the first CrowdVolt snapshot.'}
         {!ticket && status === 'empty' && <><strong>Synthetic replay.</strong> No paper feed connected. Each strategy started with $1,000.</>}
         {status === 'error' && <strong className="text-(--loss)">Paper feed unavailable. Retrying automatically. </strong>}
         {stale && <strong className="text-(--loss)">Delayed feed. </strong>}
-        {data && <>{stale || status === 'error' ? 'Last known results' : 'Paper results'} as of {new Date(data.as_of_ms).toLocaleString()}.</>}
+        {data && <>{stale || status === 'error' ? 'Last known results' : 'Paper results'} as of {new Date(data.as_of_ms).toLocaleString('en-US', { month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit' })}.</>}
         {ticket && data?.failures > 0 && <strong className="text-(--loss)"> {data.failures} failed requests.</strong>}
       </div>
       {data && <Results strategies={data.strategies} ticket={ticket} backtests={data.backtests} />}
