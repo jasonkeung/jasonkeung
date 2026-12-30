@@ -3,6 +3,8 @@ schemaVersion: v1alpha1
 name: jasonkeung
 alias: jasonkeung
 description: Lean autonomous factory for jasonkeung/jasonkeung — light high-level design gate only, then autonomous build, merge, deploy, and fast error recovery.
+github:
+  mcpEnabled: true
 repositories:
   - owner: jasonkeung
     name: jasonkeung
