@@ -122,7 +122,7 @@ function Detail({ row, ticket, synthetic, backtests }) {
         <dd className="text-xl font-bold wrap-anywhere">{value}</dd>
       </div>)}
     </dl>
-    {row.strategy_id !== 'ticket-cash' && closes < 30 &&
+    {closes < 30 &&
       <p className="mt-4"><strong className="text-(--warning-text)">Insufficient evidence.</strong> Only {closes} {ticket ? 'sales or expiries' : 'completed round trips'} recorded.</p>}
     {row.strategy_id.startsWith('adaptive-') && Number.isSafeInteger(row.training_samples) &&
       <p className="mt-2 text-(--text-secondary)">{row.training_samples.toLocaleString()} training samples across markets. Each market needs 30 samples before quotes adapt.</p>}
@@ -137,8 +137,9 @@ function drawdown(row, ticket) {
 
 function Results({ strategies, ticket = false, synthetic = false, backtests }) {
   const [params] = useSearchParams();
-  const rows = [...strategies].sort((a, b) => b.net_pnl_usd - a.net_pnl_usd);
-  const [initial] = useState(() => rows.find(row => !['ticket-cash', 'ticket-clock'].includes(row.strategy_id))?.strategy_id);
+  const rows = strategies.filter(row => !ticket || !['ticket-cash', 'ticket-clock'].includes(row.strategy_id))
+    .sort((a, b) => b.net_pnl_usd - a.net_pnl_usd);
+  const [initial] = useState(() => rows[0]?.strategy_id);
   if (!rows.length) return <p>No paper strategies reported.</p>;
   const selected = rows.find(row => row.strategy_id === params.get('strategy')) ??
     rows.find(row => row.strategy_id === initial) ?? rows[0];

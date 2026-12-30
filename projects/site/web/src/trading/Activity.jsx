@@ -145,7 +145,7 @@ function explanation(item) {
   const details = [];
   if (typeof item.role === 'string') details.push(item.role);
   if (typeof item.reason === 'string') details.push(reasons.get(item.reason) ?? item.reason.replaceAll('_', ' '));
-  if (Number.isFinite(item.fee) && item.fee) details.push(`${item.fee < 0 ? 'Rebate' : 'Fee'} $${+Math.abs(item.fee).toFixed(6)}`);
+  if (Number.isFinite(item.fee) && item.fee) details.push(`${item.fee < 0 ? 'Rebate' : 'Fee'} ${dollars.format(Math.abs(item.fee))}`);
   return details.join(', ');
 }
 
@@ -166,8 +166,7 @@ export default function Activity({ row, ticket }) {
       <Button variant={fills ? 'secondary' : 'outline'} size="sm" aria-pressed={fills}
         onClick={() => { setFills(!fills); setLimit(6); }}>Fills only</Button>
     </div>
-    {!events.length ? <p>{!row.activity ? 'Activity history unavailable.' : fills ? 'No recent fills.' :
-      row.strategy_id === 'ticket-cash' ? 'The cash control places no orders.' : 'No orders recorded yet.'}</p> :
+    {!events.length ? <p>{!row.activity ? 'Activity history unavailable.' : fills ? 'No recent fills.' : 'No orders recorded yet.'}</p> :
       <ol aria-label="Recent activity">{events.slice(0, limit).map((item, index) => <li key={item.at + '-' + index}
         className="grid bg-(--surface-card) px-(--gutter) grid-cols-[1fr_auto] items-center gap-x-3 border-t border-(--border-subtle) py-3 sm:grid-cols-[12rem_1fr_auto]">
         <time dateTime={new Date(item.at).toISOString()} className="text-xs text-(--text-secondary) sm:text-sm">{time.format(item.at)}</time>

@@ -1,7 +1,7 @@
 const usd = { style: 'currency', currency: 'USD' };
 export const dollars = new Intl.NumberFormat('en-US', usd);
 export const money = new Intl.NumberFormat('en-US', {
-  ...usd, maximumFractionDigits: 4, signDisplay: 'exceptZero',
+  ...usd, maximumFractionDigits: 2, signDisplay: 'exceptZero',
 });
 export const rate = new Intl.NumberFormat('en-US', {
   style: 'percent', maximumFractionDigits: 4, signDisplay: 'exceptZero',

@@ -1,3 +1,4 @@
+import gzip
 import json
 import os
 import subprocess
@@ -139,7 +140,12 @@ class USFeed(unittest.TestCase):
             tape = Path(root) / "sample.ndjson"
             tape.write_text("".join(json.dumps(e) + "\n" for e in events))
             replay = sweep(tape, args, binary)
-            self.assertEqual(replay, sweep(tape, args, binary))
+            compressed = tape.with_suffix(".ndjson.gz")
+            compressed.write_bytes(gzip.compress(tape.read_bytes()))
+            self.assertEqual(replay, sweep(compressed, args, binary))
+            compressed.write_bytes(compressed.read_bytes()[:-6])
+            with self.assertRaises(EOFError):
+                sweep(compressed, args, binary)
             self.assertEqual(list(replay["scenarios"]), list(SCENARIOS))
             for report in replay["scenarios"].values():
                 self.assertEqual(report["source"], "historical")
@@ -338,7 +344,39 @@ class HistoricalCapture(unittest.TestCase):
             recorder.segment()
             self.assertTrue(recorder.jobs.empty())
             recorder.segment()
-            self.assertEqual(recorder.jobs.get_nowait().read_bytes(), b"4\n5\n")
+            self.assertEqual(gzip.decompress(recorder.jobs.get_nowait().read_bytes()), b"4\n5\n")
+            self.assertFalse(list(Path(root).glob("*.partial")))
+
+    def test_capture_honors_disk_reserve_and_raw_limit(self):
+        import queue
+        import tempfile
+        from types import SimpleNamespace
+        from unittest.mock import patch
+        from experiments import Recorder, RESERVE_BYTES
+
+        with tempfile.TemporaryDirectory() as root:
+            recorder = Recorder.__new__(Recorder)
+            recorder.root = Path(root)
+            recorder.specs = "[]"
+            recorder.jobs = queue.Queue()
+            recorder.lines = queue.Queue()
+            recorder.lines.put((1, 0, b"1234\n"))
+            recorder.lines.put((2, 1, b"5678\n"))
+            with patch("experiments.shutil.disk_usage", return_value=SimpleNamespace(free=RESERVE_BYTES)):
+                self.assertFalse(recorder.segment())
+                self.assertTrue(recorder.jobs.empty())
+            with patch("experiments.MAX_RAW_BYTES", 5):
+                self.assertTrue(recorder.segment())
+            self.assertEqual(gzip.decompress(recorder.jobs.get_nowait().read_bytes()), b"1234\n")
+            self.assertEqual(recorder.lines.qsize(), 1)
+            for i in range(6):
+                (Path(root) / f"{i}.ndjson").touch()
+                (Path(root) / f"{i}.specs").touch()
+            with patch("experiments.MAX_BYTES", 1):
+                self.assertTrue(recorder.segment())
+            self.assertEqual(gzip.decompress(recorder.jobs.get_nowait().read_bytes()), b"5678\n")
+            self.assertEqual(len(list(Path(root).glob("*.specs"))), 6)
+            self.assertFalse((Path(root) / "1.ndjson").exists())
 
     def test_summary_excludes_private_fields_and_damaged_reports(self):
         import tempfile

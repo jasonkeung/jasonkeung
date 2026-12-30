@@ -18,7 +18,6 @@ function Bars({ rows }) {
 export default function Entry({ row, ticket }) {
   const d = row.diagnostics;
   const id = row.strategy_id;
-  if (id === 'ticket-cash' || id === 'ticket-clock') return null;
   if (!d || !Number.isSafeInteger(ticket ? d.fresh : d.trades)) return <p>Waiting for entry diagnostics.</p>;
   const breakout = id.startsWith('breakout-');
   const rows = ticket ? [

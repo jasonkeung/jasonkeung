@@ -136,7 +136,7 @@ For multiple US contracts set the runtime-only `PM_US_MARKET_SLUGS` to a comma-s
 
 The best bid and ask pilot joins the displayed queue with five contracts and requotes on a one-tick move. The fast breakout tests a 60-second lookback in six-second buckets with a 1.1× volume threshold. Both use the same execution and risk checks as their controls. Compare activity against fees and post-fill price moves. The touch pilot has no spread parameter to perturb. Treat its spread sensitivity scenarios as duplicates.
 
-Feed details separate received, routed, invalid and missing-book trades. Feed and strategy counters can differ slightly while buffered messages are processed. Eligible prints reach an opposing resting order, even when all quantity goes to the queue ahead. The dashboard compares the latest available base replay per strategy. Check window dates before comparing strategies. US capture seals a first diagnostic window after ten minutes, then every two hours, or sooner at the size cap. Short runs have limited warmup and cannot establish profitability.
+Feed details separate received, routed, invalid and missing-book trades. Feed and strategy counters can differ slightly while buffered messages are processed. Eligible prints reach an opposing resting order, even when all quantity goes to the queue ahead. The dashboard compares the latest available base replay per strategy. Check window dates before comparing strategies. US capture targets two hours from startup, with separate compressed and raw size limits. Short runs have limited warmup and cannot establish profitability.
 
 `fresh_markets` counts valid books received in the preceding ten seconds. A disconnected socket halts all books. A stale book loses its resting orders before new trades can fill them.
 
@@ -181,12 +181,13 @@ Both services run diagnostic comparisons in addition to paper trading. They neve
 
 ### Polymarket US
 
-The daemon queues normalized Rust input lines after sending them to the live engine. This includes books, trades and market status changes using the same receive clock as paper execution. The recorder closes a segment after ten minutes for the first window and two hours thereafter, or about 64 MiB, whichever comes first. An overflow or oversized message breaks continuity and discards the affected segment. No incomplete file is replayed. A slow research worker can skip a segment. Disk pressure stops capture independently of trading.
+The daemon queues normalized Rust input lines after sending them to the live engine. This includes books, trades and market status changes using the same receive clock as paper execution. The recorder streams gzip at level 4 and seals each window at the first of two hours of data, 768 MiB compressed or 8 GiB uncompressed. Size checks operate at event boundaries and can overshoot by a buffered block. A restart starts a new window. An overflow or oversized message breaks continuity and discards the affected segment. No incomplete file is replayed. A slow research worker can skip a segment. The recorder checks for 2 GiB free plus space for a full compressed window before starting. It rechecks every 16 MiB of compressed output. Low space pauses capture independently of trading, with a retry every minute.
 
-The private directory `/data/private/experiments` retains six complete recordings with matching market specs, plus up to 180 JSON reports with input SHA-256. A rolling deployment can overlap the last session and leave partial files. Use the same binary revision to reproduce a scenario inside the container with a chosen recording:
+The private directory `/data/private/experiments` retains six complete recordings (about 4.5 GiB maximum after rotation) with matching market specs, plus up to 180 JSON reports with SHA-256 of the original uncompressed inputs. Allow room for the current capture and abandoned partials, removed after 24 hours. Each scenario streams decompressed events to a separate Rust process with a 15-minute timeout. A rolling deployment can overlap the last session and leave partial files. Use the same binary revision to reproduce a scenario inside the container with a chosen recording:
 
 ```sh
-/app/trading-engine replay-universe "$(cat "$stem.specs")" base < "$stem.ndjson"
+set -o pipefail
+python -m gzip -d < "$stem.ndjson.gz" | /app/trading-engine replay-universe "$(cat "$stem.specs")" base
 ```
 
 The same roster is replayed at 120 ms submission and cancellation latency under conservative, probabilistic and optimistic queues. The slow scenario uses 500 ms and conservative queues. Keep optimistic results as sensitivity checks only. Each segment starts without prior training, working orders or inventory. Short segments may not provide enough warmup. Display-only price histories cannot stand in for these inputs.

@@ -153,6 +153,8 @@ def publish(engine, at, failures, usable, directory=Path("/public"), *, db=None)
     reports = engine.reports()
     rows = []
     for key in STRATEGIES:
+        if key in ("cash", "clock"):
+            continue
         r = reports[key]
         rows.append(
             dict(
@@ -179,7 +181,7 @@ def publish(engine, at, failures, usable, directory=Path("/public"), *, db=None)
         failures=failures,
         usable_books=usable,
         strategies=rows,
-        active_ids=["ticket-cash", *("ticket-" + key for key in ACTIVE)],
+        active_ids=["ticket-" + key for key in ACTIVE],
     )
     if db is not None:
         snapshot["backtests"] = experiments.summaries(RUN)

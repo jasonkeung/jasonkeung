@@ -1,30 +1,52 @@
 """Private, bounded capture of the exact normalized inputs consumed by the US engine."""
 
+import gzip
 import hashlib
 import json
 import queue
 import shutil
 import subprocess
+import sys
 import threading
 import time
+import zlib
 
 SCENARIOS = ("base", "slow", "probabilistic", "optimistic", "param_minus", "param_plus")
 ENGINE = "/app/trading-engine"
-MAX_BYTES = 64 * 1024 * 1024
+MIB = 1024 * 1024
+MAX_BYTES = 768 * MIB
+MAX_RAW_BYTES = 8192 * MIB
+RESERVE_BYTES = 2048 * MIB
+SCENARIO_TIMEOUT = 900
 WINDOW_MS = 2 * 3600_000
 
 
-def sweep(path, specs, engine=ENGINE):
+def replay(path, command):
+    def run(stream):
+        result = subprocess.run(command, stdin=stream, capture_output=True, check=True,
+                                timeout=SCENARIO_TIMEOUT, env={})
+        return json.loads(result.stdout)
+
     with path.open("rb") as source:
+        if path.suffix != ".gz":
+            return run(source)
+        with subprocess.Popen([sys.executable, "-m", "gzip", "-d"], stdin=source,
+                              stdout=subprocess.PIPE, env={}) as decoder:
+            try:
+                result = run(decoder.stdout)
+                decoder.stdout.close()
+                if decoder.wait(timeout=10):
+                    raise ValueError("incomplete replay stream")
+                return result
+            finally:
+                if decoder.poll() is None:
+                    decoder.kill()
+
+
+def sweep(path, specs, engine=ENGINE):
+    with (gzip.open(path, "rb") if path.suffix == ".gz" else path.open("rb")) as source:
         digest = hashlib.file_digest(source, "sha256").hexdigest()
-        runs = {}
-        for scenario in SCENARIOS:
-            source.seek(0)
-            result = subprocess.run(
-                [engine, "replay-universe", specs, scenario], stdin=source,
-                capture_output=True, check=True, timeout=90, env={},
-            )
-            runs[scenario] = json.loads(result.stdout)
+    runs = {scenario: replay(path, [engine, "replay-universe", specs, scenario]) for scenario in SCENARIOS}
     with open(engine, "rb") as binary:
         build = hashlib.file_digest(binary, "sha256").hexdigest()
     return dict(sha256=digest, engine_sha256=build, markets=json.loads(specs), scenarios=runs)
@@ -54,40 +76,52 @@ class Recorder:
         try:
             self.root.parent.mkdir(mode=0o700, exist_ok=True)
             self.root.mkdir(mode=0o700, exist_ok=True)
-            while not self.segment(10 * 60_000):
-                pass
+            print("Replay storage free MiB", shutil.disk_usage(self.root).free // MIB, flush=True)
             while True:
-                self.segment()
+                if not self.segment() and shutil.disk_usage(self.root).free < RESERVE_BYTES + MAX_BYTES:
+                    time.sleep(60)
         except OSError:
             print("Historical capture stopped. Check private storage.", flush=True)
 
     def segment(self, window_ms=WINDOW_MS):
-        if shutil.disk_usage(self.root).free < 2 * MAX_BYTES:
-            raise OSError("insufficient free space")
+        for old in self.root.glob("*.partial"):
+            if time.time() - old.stat().st_mtime > 86400:
+                old.unlink(missing_ok=True)
+        if shutil.disk_usage(self.root).free < RESERVE_BYTES + MAX_BYTES:
+            print("Capture paused to preserve disk reserve.", flush=True)
+            return False
         seq, start, line = self.lines.get()
         at = start
         tmp = self.root / f"{time.time_ns()}.partial"
         count = 0
-        with tmp.open("xb") as file:
-            while True:
-                file.write(line)
-                count += 1
-                if file.tell() >= MAX_BYTES or (count > 1 and at - start >= window_ms):
-                    break
-                number, at, line = self.lines.get()
-                if number != seq + count:
-                    tmp.unlink()
-                    print("Historical window discarded after capture gap.", flush=True)
-                    return
-        path = tmp.with_suffix(".ndjson")
-        tmp.replace(path)
-        path.with_suffix(".specs").write_text(self.specs)
-        for old in sorted(self.root.glob("*.ndjson"))[:-6]:
-            old.unlink()
-            old.with_suffix(".specs").unlink(missing_ok=True)
-        for old in sorted(self.root.glob("*.partial")):
-            if time.time() - old.stat().st_mtime > 86400:
-                old.unlink(missing_ok=True)
+        check_at = 16 * MIB
+        try:
+            with tmp.open("xb") as raw, gzip.GzipFile(fileobj=raw, mode="wb", compresslevel=4) as tape:
+                while True:
+                    tape.write(line)
+                    count += 1
+                    if raw.tell() >= check_at:
+                        if shutil.disk_usage(self.root).free < RESERVE_BYTES + 16 * MIB:
+                            print("Capture discarded to preserve disk reserve.", flush=True)
+                            return False
+                        check_at = raw.tell() + 16 * MIB
+                    if raw.tell() >= MAX_BYTES or tape.tell() >= MAX_RAW_BYTES or at - start >= window_ms:
+                        break
+                    number, at, line = self.lines.get()
+                    if number != seq + count:
+                        print("Historical window discarded after capture gap.", flush=True)
+                        return False
+            path = tmp.with_suffix(".ndjson.gz")
+            tmp.replace(path)
+        finally:
+            tmp.unlink(missing_ok=True)
+        tmp.with_suffix(".specs").write_text(self.specs)
+        print("Sealed replay window", at - start, "ms", count, "events", path.stat().st_size,
+              "compressed bytes", flush=True)
+        recordings = sorted([*self.root.glob("*.ndjson"), *self.root.glob("*.ndjson.gz")])
+        for old in recordings[:-6]:
+            old.unlink(missing_ok=True)
+            old.with_name(old.name.split(".")[0] + ".specs").unlink(missing_ok=True)
         try:
             self.jobs.put_nowait(path)
         except queue.Full:
@@ -100,11 +134,12 @@ class Recorder:
             path = self.jobs.get()
             try:
                 result = sweep(path, self.specs)
-                with path.open("rb") as tape:
+                with gzip.open(path, "rb") as tape:
                     result["start_ms"] = json.loads(tape.readline())["recv_ts_ms"]
-                tmp = path.with_suffix(".tmp")
+                stem = path.with_suffix("")
+                tmp = stem.with_suffix(".tmp")
                 tmp.write_text(json.dumps(result, sort_keys=True))
-                tmp.replace(path.with_suffix(".json"))
+                tmp.replace(stem.with_suffix(".json"))
                 for old in sorted(self.root.glob("*.json"))[:-180]:
                     old.unlink(missing_ok=True)
                 print("Historical diagnostic", json.dumps({
@@ -112,7 +147,7 @@ class Recorder:
                                for r in output["strategies"]]
                     for scenario, output in result["scenarios"].items()
                 }), flush=True)
-            except (OSError, ValueError, subprocess.SubprocessError):
+            except (OSError, EOFError, zlib.error, ValueError, subprocess.SubprocessError):
                 print("Historical replay failed. Live portfolios unaffected.", flush=True)
 
 
