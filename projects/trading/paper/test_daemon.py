@@ -178,6 +178,91 @@ class USFeed(unittest.TestCase):
         self.assertEqual(fills[0]["strategy_id"], "inventory-mm")
         self.assertEqual(fills[0]["qty_micros"], 5000000)
 
+    def test_discovery_only_adds_supported_live_liquid_markets(self):
+        from daemon import discover
+        from io import BytesIO
+        from unittest.mock import patch
+
+        market = dict(active=True, closed=False, marketType="moneyline", status="MARKET_STATUS_OPEN",
+                      orderPriceMinTickSize="0.01", minimumTradeQty="1",
+                      bestBidQuote={"value":"0.49"}, bestAskQuote={"value":"0.51"})
+        rows = [dict(market, slug="closed", closed=True), dict(market, slug="combo", marketType="combo"),
+                dict(market, slug="one", bestBidQuote={}), dict(market, slug="TEST")]
+        rows.extend(dict(market, slug=str(i)) for i in range(35))
+        events = [dict(live=False, markets=[dict(market, slug="inactive")]), dict(live=True, markets=rows)]
+        books, specs = {"TEST":self.book}, [("TEST",1000,1000000)]
+        with patch("daemon.urllib.request.urlopen", return_value=BytesIO(json.dumps(dict(events=events)).encode())):
+            discover(books, specs)
+        self.assertEqual(list(books), ["TEST", *map(str,range(31))])
+        self.assertEqual(len(specs),32)
+
+    def test_live_models_are_private_horizon_specific_and_never_used_for_replay(self):
+        from daemon import route
+        import tempfile
+
+        binary = os.getenv("ENGINE", str(Path(__file__).resolve().parents[1] / "engine/target/release/trading-engine"))
+        tape = "".join(json.dumps(e) + "\n" for e in route({"TEST":self.book}, self.snapshot))
+        specs = json.dumps([["TEST",1000,1000000]])
+        with tempfile.TemporaryDirectory() as root:
+            path = Path(root) / "models.json"
+            saved = {"TEST":[[30000,{"weights":[0.05,0,0],"samples":42}]]}
+            path.write_text(json.dumps({"adaptive-30s":saved, "adaptive-2m":saved}))
+            def run(args):
+                proc = subprocess.run([binary,*args], input=tape, text=True, capture_output=True, check=True,
+                                      env={"PAPER_MODELS":str(path),"PAPER_ARCHIVE":"1"})
+                data = json.loads(proc.stdout.splitlines()[-1])
+                self.assertNotIn("weights", json.dumps(data))
+                return {r["strategy_id"]:r["training_samples"] for r in data["strategies"]}
+            live = run(["paper-universe",specs])
+            self.assertEqual(live["adaptive-30s"],42)
+            self.assertEqual(live["adaptive-2m"],0)
+            self.assertEqual(run(["replay-universe",specs,"base"])["adaptive-30s"],0)
+
+    def test_us_print_consumes_visible_queue_before_partial_fill(self):
+        from collections import defaultdict
+        from daemon import route
+
+        stats = defaultdict(int)
+        books = {"TEST": self.book}
+        events = route(books, self.snapshot, stats)
+        for qty in ("30", "2.5"):
+            self.trade["trade"]["quantity"]["value"] = qty
+            events.extend(route(books, self.trade, stats))
+        self.assertEqual(stats["routed"], 2)
+        for i, event in enumerate(events):
+            event["exchange_ts_ms"] = event["recv_ts_ms"] = 1000 + i * 200
+        binary = os.getenv("ENGINE", str(Path(__file__).resolve().parents[1] / "engine/target/release/trading-engine"))
+        proc = subprocess.run(
+            [binary, "paper-universe", json.dumps([["TEST", 1000, 1000000]])],
+            input="".join(json.dumps(e) + "\n" for e in events),
+            env={"PAPER_ARCHIVE": "1"}, text=True, capture_output=True, check=True,
+        )
+        records = [json.loads(line) for line in proc.stdout.splitlines()]
+        fills = [r["fill"] for r in records if r.get("fill", {}).get("strategy_id") == "touch-maker"]
+        self.assertEqual([(f["fill_ts_ms"], f["qty_micros"]) for f in fills], [(1600, 2_000_000)])
+
+    def test_fast_breakout_can_trade_before_hourly_control(self):
+        from daemon import route
+
+        books = {"TEST":self.book}
+        events = route(books, self.snapshot)
+        events.extend(route(books, self.trade))
+        self.trade["trade"]["price"]["value"] = "0.515"
+        self.trade["trade"]["taker"]["side"] = "ORDER_SIDE_BUY"
+        events.extend(route(books, self.trade))
+        events.extend(route(books, self.snapshot))
+        for event, ts in zip(events, (1000, 1000, 1250, 6250, 6500), strict=True):
+            event["exchange_ts_ms"] = event["recv_ts_ms"] = ts
+        binary = os.getenv("ENGINE", str(Path(__file__).resolve().parents[1] / "engine/target/release/trading-engine"))
+        proc = subprocess.run(
+            [binary,"replay-universe",json.dumps([["TEST",1000,1000000]]),"base"],
+            input="".join(json.dumps(e) + "\n" for e in events), text=True, capture_output=True, check=True,
+        )
+        rows = {r["strategy_id"]:r for r in json.loads(proc.stdout)["strategies"]}
+        self.assertEqual(rows["breakout-60s"]["fill_count"],1)
+        self.assertGreater(rows["breakout-60s"]["fees_paid_usd"],0)
+        self.assertEqual(rows["breakout-baseline"]["total_submitted_orders"],0)
+
     def test_stale_book_cannot_fill(self):
         from daemon import route
         from datetime import timedelta
@@ -185,7 +270,10 @@ class USFeed(unittest.TestCase):
         books = {"TEST": self.book}
         route(books, self.snapshot)
         self.book.remote -= timedelta(seconds=12)
-        events = route(books, self.trade)
+        from collections import defaultdict
+        stats = defaultdict(int)
+        events = route(books, self.trade, stats)
+        self.assertEqual(dict(stats), {"received": 1, "gaps": 1, "without_book": 1})
         self.assertEqual([e["kind"] for e in events], ["market_status"])
         self.assertEqual(events[0]["status"], "halted")
 
@@ -220,6 +308,10 @@ class Persistence(unittest.TestCase):
             new = Archive(path, 2000)
             new.record({"roster": [{"id": "old", "retired_reason": "redundant"}, {"id": "new"}]})
             new.record(report("new", 2100))
+            new.record({"models": {"new": "private-model"}})
+            old.record({"models": {"old": "stale"}})
+            self.assertEqual(json.loads((new.db.parent / "models-v1.json").read_text()), {"new": "private-model"})
+            self.assertNotIn("private-model", path.read_text())
             old.record(report("old", 2300))
             self.assertEqual(json.loads(path.read_text())["started_ms"], 2000)
             self.assertNotIn("private-market", path.read_text())

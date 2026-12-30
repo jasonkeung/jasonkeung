@@ -205,6 +205,7 @@ impl Strategy for CrossExchangeLeadLagStrategy {
 pub struct InventoryAwareMarketMaker {
     id: String,
     market_id: String,
+    touch: bool,
     half_spread_micros: i64,
     inventory_skew_per_contract_micros: f64,
     order_size_contracts: f64,
@@ -214,6 +215,11 @@ pub struct InventoryAwareMarketMaker {
 }
 
 impl InventoryAwareMarketMaker {
+    pub fn join_touch(mut self, enabled: bool) -> Self {
+        self.touch = enabled;
+        self
+    }
+
     pub fn set_paper_width(&mut self, half_width: i64) {
         self.half_spread_micros = half_width.clamp(5000, 30000);
     }
@@ -230,6 +236,7 @@ impl InventoryAwareMarketMaker {
         Self {
             id,
             market_id,
+            touch: false,
             half_spread_micros,
             inventory_skew_per_contract_micros,
             order_size_contracts,
@@ -287,6 +294,12 @@ impl Strategy for InventoryAwareMarketMaker {
             false,
         );
 
+        let (desired_bid, desired_ask) =
+            if self.touch && best_bid.price_micros < best_ask.price_micros {
+                (Some(best_bid.price_micros), Some(best_ask.price_micros))
+            } else {
+                (desired_bid, desired_ask)
+            };
         let mut commands = Vec::new();
         let resting: Vec<_> = ctx.working_orders_for_market(&self.market_id).collect();
         let current_bid = resting.iter().find(|o| o.side == OrderSide::Buy);
@@ -394,6 +407,7 @@ pub struct VolumeBreakoutBaseline {
     order_size_contracts: f64,
     max_slippage_micros: i64,
     profit_target_micros: i64,
+    pub checks: [u64; 3],
     history: VecDeque<TradeSample>,
     entry_qty: i64,
     entry_value: i128,
@@ -418,6 +432,7 @@ impl VolumeBreakoutBaseline {
             order_size_contracts,
             max_slippage_micros,
             profit_target_micros,
+            checks: [0; 3],
             history: VecDeque::new(),
             entry_qty: 0,
             entry_value: 0,
@@ -480,6 +495,15 @@ impl Strategy for VolumeBreakoutBaseline {
             .back()
             .filter(|s| s.ts_ms == bucket)
             .map_or(0.0, |s| s.qty_micros as f64);
+        if matches!(event, MarketEvent::Trade { .. }) && baseline > 0. {
+            self.checks[0] += 1;
+            if breakout {
+                self.checks[1] += 1;
+                if volume >= baseline * self.min_volume_spike_ratio {
+                    self.checks[2] += 1;
+                }
+            }
+        }
         if ctx
             .working_orders_for_market(&self.market_id)
             .next()

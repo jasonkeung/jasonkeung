@@ -209,6 +209,10 @@ def metadata(slug):
     url = "https://gateway.polymarket.us/v1/market/slug/" + quote(slug, safe="")
     with urllib.request.urlopen(url, timeout=10) as response:
         market = json.load(response, parse_float=Decimal)["market"]
+    return contract(market, slug)
+
+
+def contract(market, slug):
     if (
         market["slug"] != slug
         or not market["active"]
@@ -241,9 +245,39 @@ def universe(slugs):
     return books, specs
 
 
+def discover(books, specs):
+    url = "https://gateway.polymarket.us/v1/events?live=true&active=true&closed=false&limit=100"
+    try:
+        with urllib.request.urlopen(url, timeout=8) as response:
+            events = json.load(response, parse_float=Decimal)["events"]
+        candidates = {}
+        for event in events:
+            if event.get("live") is not True:
+                continue
+            for market in event.get("markets") or ():
+                try:
+                    slug = market["slug"]
+                    tick, minimum = contract(market, slug)
+                    bid = micros(market["bestBidQuote"]["value"])
+                    ask = micros(market["bestAskQuote"]["value"])
+                    if 0 < bid < ask < 1_000_000 and slug not in books:
+                        candidates[slug] = (ask - bid, tick, minimum)
+                except (KeyError, ValueError, TypeError, InvalidOperation):
+                    continue
+    except (OSError, ValueError, KeyError, TypeError, AttributeError):
+        print("Live discovery unavailable, retaining configured markets", flush=True)
+        return
+    for slug in sorted(candidates, key=lambda s: candidates[s][0])[:32 - len(books)]:
+        _, tick, minimum = candidates[slug]
+        books[slug] = PolymarketUS(slug, tick)
+        specs.append((slug, tick, minimum))
+
+
 def polymarket_config():
     raw = os.getenv("PM_US_MARKET_SLUGS") or os.environ["PM_US_MARKET_SLUG"]
     books, specs = universe([s.strip() for s in raw.split(",") if s.strip()])
+    if os.getenv("PM_US_DISCOVER", "1") == "1":
+        discover(books, specs)
     seed = base64.b64decode(os.environ["PM_US_SECRET_KEY"], validate=True)
     if len(seed) not in (32, 64):
         raise ValueError("invalid key size")
@@ -259,7 +293,12 @@ async def send(stream, event, recorder=None):
     await stream.drain()
 
 
-def route(books, frame):
+def route(books, frame, stats=None):
+    if stats is None:
+        stats = defaultdict(int)
+    trade = "trade" in frame
+    if trade:
+        stats["received"] += 1
     if "heartbeat" in frame and not frame.get("error"):
         return []
     msg = frame.get("marketData") or frame.get("trade")
@@ -269,14 +308,18 @@ def route(books, frame):
     expired = book.remote is not None and now() - book.remote.timestamp() * 1000 > 10000
     prefix = []
     if expired:
+        stats["gaps"] += 1
         book.reset()
         prefix.append(book.event("market_status", status="halted"))
     was_open = book.remote is not None
     try:
         event = book.parse(frame)
     except (ValueError, KeyError, TypeError, InvalidOperation):
+        stats["invalid_trade" if trade else "invalid_book"] += 1
         book.reset()
         return [book.event("market_status", status="halted")]
+    if trade:
+        stats["routed" if event else "without_book"] += 1
     if not event:
         return prefix
     if event["kind"] == "book_snapshot" and not was_open:
@@ -285,7 +328,7 @@ def route(books, frame):
     return [event]
 
 
-async def pump(stream, books, key, recorder=None):
+async def pump(stream, books, key, recorder=None, stats=None):
     single = isinstance(books, Book)
     if single:
         books = {books.ticker: books}
@@ -301,7 +344,7 @@ async def pump(stream, books, key, recorder=None):
                     await ws.send(json.dumps(subscription))
                 while True:
                     frame = json.loads(await asyncio.wait_for(ws.recv(), 60))
-                    events = [first.parse(frame)] if single else route(books, frame)
+                    events = [first.parse(frame)] if single else route(books, frame, stats)
                     for event in events:
                         if event is None:
                             continue
@@ -397,6 +440,10 @@ class Archive:
             return
         with closing(sqlite3.connect(self.db, timeout=10)) as db, db:
             db.execute("PRAGMA foreign_keys=ON")
+            if "models" in data:
+                if db.execute("SELECT MAX(started) FROM sessions").fetchone()[0] == self.started:
+                    publish(self.db.parent / "models-v1.json", json.dumps(data["models"]).encode())
+                return
             if "roster" in data:
                 self.slugs = {m["market_id"] for m in data.get("markets", ())
                               if isinstance(m, dict) and m.get("exchange") == "polymarket_us"}
@@ -452,10 +499,13 @@ class Archive:
                 publish(self.path, json.dumps(data).encode())
 
 
-async def output(stream, path):
+async def output(stream, path, stats=None):
     archive = Archive(path, now())
     while line := await stream.readline():
-        await asyncio.to_thread(archive.record, json.loads(line))
+        record = json.loads(line)
+        if stats is not None and "strategies" in record:
+            record["feed"] = dict(stats)
+        await asyncio.to_thread(archive.record, record)
     raise RuntimeError("paper engine exited")
 
 
@@ -476,7 +526,7 @@ async def main():
     engine = await asyncio.create_subprocess_exec(
         "/app/trading-engine",
         *args,
-        env={"PAPER_ARCHIVE": "1"},
+        env={"PAPER_ARCHIVE": "1", "PAPER_MODELS": "/data/private/models-v1.json"},
         stdin=asyncio.subprocess.PIPE,
         stdout=asyncio.subprocess.PIPE,
         limit=1024 * 1024,
@@ -486,8 +536,9 @@ async def main():
         if venue == "polymarket_us":
             from experiments import Recorder
             recorder = Recorder(Path("/data/private/experiments"), args[1])
-        tasks.create_task(pump(engine.stdin, book, key, recorder))
-        tasks.create_task(output(engine.stdout, Path("/data/current.json")))
+        stats = defaultdict(int) if recorder else None
+        tasks.create_task(pump(engine.stdin, book, key, recorder, stats))
+        tasks.create_task(output(engine.stdout, Path("/data/current.json"), stats))
 
 
 if __name__ == "__main__":

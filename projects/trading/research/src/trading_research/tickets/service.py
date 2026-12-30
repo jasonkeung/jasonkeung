@@ -157,6 +157,7 @@ def publish(engine, at, failures, usable, directory=Path("/public"), *, db=None)
         rows.append(
             dict(
                 strategy_id="ticket-" + key,
+                diagnostics=engine.diagnostics(key),
                 final_equity_usd=(STARTING_CASH + r["pnl"]) / 100,
                 net_pnl_usd=r["pnl"] / 100,
                 fees_paid_usd=r["fees"] / 100,

@@ -159,6 +159,7 @@ class Engine:
         self.portfolios = [Portfolio(name) for name in STRATEGIES]
         self.starts: dict[str, datetime] = {}
         self.last: dict[str, dict[str, Book]] = {}
+        self.conditions: dict[tuple[str, str], tuple[bool, ...]] = {}
         self.watermark: dict[tuple[str, str], datetime] = {}
         self.halted: set[str] = set()
         self.now: datetime | None = None
@@ -227,6 +228,7 @@ class Engine:
         for tier in list(last):
             if missing(tier):
                 del last[tier]
+                self.conditions.pop((event, tier), None)
         for tier, book in sorted(current.items()):
             previous = last.get(tier)
             if previous == book:
@@ -235,14 +237,34 @@ class Engine:
             self.watermark[event, tier] = book.observed
             if previous and book.observed - previous.observed > self.rules.fresh:
                 previous = None
-            rising = (
-                previous is not None
-                and book.bid * 100 >= previous.bid * (100 + self.rules.bid_rise_pct)
-                and book.ask_qty * 100 <= previous.ask_qty * self.rules.ask_remaining_pct
-                and book.bid_qty >= self.rules.depth_ratio * book.ask_qty
-            )
+            lift = previous is not None and book.bid * 100 >= previous.bid * (100 + self.rules.bid_rise_pct)
+            thin = previous is not None and book.ask_qty * 100 <= previous.ask_qty * self.rules.ask_remaining_pct
+            deep = book.bid_qty >= self.rules.depth_ratio * book.ask_qty
+            rising = lift and thin and deep
+            buy = self.costs.buy(book.ask)
+            covered = buy <= self.rules.max_cost_cents and self.costs.sell(book.bid) * 100 >= buy * self.rules.coverage_pct
+            self.conditions[event, tier] = (previous is not None, lift, thin, deep, covered, frame.confirmed)
             for p in self.portfolios:
                 self.trade(p, frame, book, rising, self.costs, previous)
+
+    def diagnostics(self, name):
+        if name not in ("pressure", "confirmed") or name not in ACTIVE:
+            return {}
+        labels = ["fresh", "window", "paired", "lift", "thin", "deep", "covered"]
+        if name == "confirmed":
+            labels.append("confirmed")
+        counts = dict.fromkeys(labels, 0)
+        for (event, tier), conditions in self.conditions.items():
+            book = self.last[event][tier]
+            if event in self.halted or self.now - book.observed > self.rules.fresh:
+                continue
+            remaining = self.starts[event] - self.now
+            window = self.rules.entry_min_hours * HOUR <= remaining <= self.rules.entry_max_hours * HOUR
+            for label, passed in zip(labels, (True, window, *conditions), strict=False):
+                if not passed:
+                    break
+                counts[label] += 1
+        return counts
 
     def trade(self, p: Portfolio, frame: Frame, book: Book, rising: bool, costs: Costs, previous: Book | None):
         now, event, tier = frame.at, frame.event, book.tier

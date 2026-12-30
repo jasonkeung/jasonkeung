@@ -9,9 +9,10 @@ use std::collections::{HashMap, HashSet};
 use trading_engine::engine::{Strategy, StrategyContext};
 use trading_engine::types::{ExecutionEvent, OrderCommand};
 
-#[derive(Default)]
+#[derive(Default, serde::Serialize, serde::Deserialize)]
 struct Forecaster {
     weights: [f64; 3],
+    #[serde(skip)]
     pending: Option<(i64, i64, [f64; 3])>,
     samples: u64,
 }
@@ -53,6 +54,8 @@ const MAX_ACTIVE: usize = 10;
 enum Kind {
     Maker,
     Breakout,
+    FastBreakout,
+    Touch,
 }
 
 #[derive(serde::Deserialize)]
@@ -89,7 +92,7 @@ fn active_entries(raw: &str) -> io::Result<Vec<Entry>> {
         }
         let horizons = &entry.horizons_ms;
         if horizons.len() > 4
-            || (entry.kind == Kind::Breakout && !horizons.is_empty())
+            || (entry.kind != Kind::Maker && !horizons.is_empty())
             || horizons.iter().any(|h| !(5000..=900000).contains(h))
             || horizons.windows(2).any(|w| w[0] >= w[1])
         {
@@ -121,7 +124,49 @@ impl Signals {
     }
 }
 
+struct Rotation {
+    active: HashSet<String>,
+    counts: HashMap<String, (u64, u64)>,
+    next: Option<i64>,
+}
+
+impl Rotation {
+    fn observe(&mut self, event: &MarketEvent, now: i64) -> Vec<String> {
+        let mut removed = Vec::new();
+        if now >= *self.next.get_or_insert(now + 60_000) {
+            let mut ranked: Vec<_> = self
+                .counts
+                .iter()
+                .map(|(slug, count)| (*count, self.active.contains(slug), slug.clone()))
+                .collect();
+            ranked.sort_unstable_by(|a, b| b.cmp(a));
+            let selected: HashSet<_> = ranked.into_iter().take(16).map(|(_, _, s)| s).collect();
+            removed.extend(self.active.difference(&selected).cloned());
+            removed.sort();
+            self.active = selected;
+            self.next = Some(now + 60_000);
+            for count in self.counts.values_mut() {
+                *count = (0, 0);
+            }
+        }
+        let count = self.counts.get_mut(event.market_id()).unwrap();
+        match event {
+            MarketEvent::Trade { .. } => count.0 += 1,
+            MarketEvent::BookSnapshot { .. } | MarketEvent::BookDelta { .. } => count.1 += 1,
+            _ => {}
+        }
+        removed
+    }
+}
+
 struct Universe {
+    rotation: Rotation,
+    trades: u64,
+    selected_trades: u64,
+    accepted: u64,
+    canceled: u64,
+    rejected: u64,
+    books: u64,
     id: String,
     archive: bool,
     scale_pct: i64,
@@ -138,6 +183,24 @@ impl Universe {
     ) -> StrategySlot {
         let id = entry.id.as_str();
         let mut strategy = Self {
+            rotation: Rotation {
+                active: markets
+                    .iter()
+                    .take(16)
+                    .map(|m| m.market_id.clone())
+                    .collect(),
+                counts: markets
+                    .iter()
+                    .map(|m| (m.market_id.clone(), (0, 0)))
+                    .collect(),
+                next: None,
+            },
+            trades: 0,
+            selected_trades: 0,
+            accepted: 0,
+            canceled: 0,
+            rejected: 0,
+            books: 0,
             id: id.into(),
             archive,
             scale_pct,
@@ -146,14 +209,15 @@ impl Universe {
         };
         for market in markets {
             let ticker = market.market_id.clone();
-            if entry.kind == Kind::Breakout {
+            let fast = entry.kind == Kind::FastBreakout;
+            if fast || entry.kind == Kind::Breakout {
                 strategy.breakouts.insert(
                     ticker.clone(),
                     VolumeBreakoutBaseline::new(
                         id.into(),
                         ticker,
-                        3_600_000,
-                        1.5 * scale_pct as f64 / 100.0,
+                        if fast { 60_000 } else { 3_600_000 },
+                        (if fast { 1.1 } else { 1.5 }) * scale_pct as f64 / 100.0,
                         5.0,
                         20_000,
                         30_000,
@@ -170,8 +234,13 @@ impl Universe {
                             200.0,
                             5.0,
                             30.0,
-                            10_000,
-                        ),
+                            if entry.kind == Kind::Touch {
+                                market.tick_size_micros
+                            } else {
+                                10_000
+                            },
+                        )
+                        .join_touch(entry.kind == Kind::Touch),
                         Signals(
                             entry
                                 .horizons_ms
@@ -198,8 +267,42 @@ impl Strategy for Universe {
         ctx: &StrategyContext<'_>,
     ) -> Vec<OrderCommand> {
         let id = event.market_id();
+        let removed = self.rotation.observe(event, ctx.now_ms);
+        let mut commands = Vec::new();
+        for slug in removed {
+            if self.makers.contains_key(&slug) {
+                for o in ctx.working_orders_for_market(&slug) {
+                    commands.push(OrderCommand::Cancel {
+                        strategy_id: self.id.clone(),
+                        market_id: slug.clone(),
+                        order_id: o.order_id.clone(),
+                        created_ts_ms: ctx.now_ms,
+                    });
+                }
+            }
+        }
+        let selected = self.rotation.active.contains(id);
+        if matches!(event, MarketEvent::Trade { .. }) {
+            self.trades += 1;
+            self.selected_trades += u64::from(selected);
+        }
+        if selected
+            && matches!(
+                event,
+                MarketEvent::BookSnapshot { .. } | MarketEvent::BookDelta { .. }
+            )
+            && ctx.books[id].mid_price_micros().is_some()
+        {
+            self.books += 1;
+        }
+        let position = ctx.position_qty_micros(id);
+        let exposed = position != 0;
         if let Some(strategy) = self.breakouts.get_mut(id) {
-            return strategy.on_market_event(event, ctx);
+            let orders = strategy.on_market_event(event, ctx);
+            if selected || exposed {
+                commands.extend(orders);
+            }
+            return commands;
         }
         let (maker, model) = self.makers.get_mut(id).unwrap();
         if !model.0.is_empty() {
@@ -221,10 +324,34 @@ impl Strategy for Universe {
                 maker.set_paper_width(model.width(ctx.now_ms, mid, x) * self.scale_pct / 100);
             }
         }
-        maker.on_market_event(event, ctx)
+        if selected || exposed {
+            for mut order in maker.on_market_event(event, ctx) {
+                if !selected
+                    && let OrderCommand::Submit {
+                        side, qty_micros, ..
+                    } = &mut order
+                {
+                    if (*side == trading_engine::types::OrderSide::Buy) == (position > 0) {
+                        continue;
+                    }
+                    *qty_micros = (*qty_micros).min(position.abs());
+                    if *qty_micros < ctx.markets[id].min_order_size_micros {
+                        continue;
+                    }
+                }
+                commands.push(order);
+            }
+        }
+        commands
     }
 
     fn on_execution_event(&mut self, event: &ExecutionEvent, ctx: &StrategyContext<'_>) {
+        match event {
+            ExecutionEvent::Accepted { .. } => self.accepted += 1,
+            ExecutionEvent::Canceled { .. } => self.canceled += 1,
+            ExecutionEvent::Rejected { .. } => self.rejected += 1,
+            _ => {}
+        }
         if self.archive {
             let pnl = ctx.portfolio.equity_micros - ctx.portfolio.initial_capital_micros;
             let record = match event {
@@ -258,6 +385,50 @@ impl Strategy for Universe {
             && let Some(strategy) = self.breakouts.get_mut(&fill.market_id)
         {
             strategy.on_execution_event(event, ctx);
+        }
+    }
+
+    fn diagnostics(&self) -> serde_json::Value {
+        let samples: Vec<_> = self
+            .makers
+            .values()
+            .filter_map(|(_, m)| m.0.iter().map(|(_, f)| f.samples).min())
+            .collect();
+        let mut checks = [0u64; 3];
+        for b in self.breakouts.values() {
+            for (sum, n) in checks.iter_mut().zip(b.checks) {
+                *sum += n;
+            }
+        }
+        serde_json::json!({
+            "accepted":self.accepted, "canceled":self.canceled, "rejected":self.rejected,
+            "trades":self.trades, "selected_trades":self.selected_trades, "books":self.books,
+            "active":self.rotation.active.len(), "pool":self.rotation.counts.len(),
+            "baseline":checks[0], "high":checks[1], "signal":checks[2],
+            "ready":samples.iter().filter(|n|**n>=30).count(), "best":samples.iter().max()
+        })
+    }
+
+    fn checkpoint(&self) -> serde_json::Value {
+        serde_json::Value::Object(
+            self.makers
+                .iter()
+                .filter(|(_, (_, m))| !m.0.is_empty())
+                .map(|(id, (_, m))| (id.clone(), serde_json::json!(m.0)))
+                .collect(),
+        )
+    }
+
+    fn restore(&mut self, state: &serde_json::Value) {
+        for (id, (_, signals)) in &mut self.makers {
+            if let Ok(saved) = serde_json::from_value::<Vec<(i64, Forecaster)>>(state[id].clone())
+                && saved.iter().map(|v| v.0).eq(signals.0.iter().map(|v| v.0))
+                && saved.iter().all(|(_, f)| {
+                    f.weights.iter().all(|w| w.abs() <= 5.) && f.samples < 1_000_000_000
+                })
+            {
+                signals.0 = saved;
+            }
         }
     }
 
@@ -369,6 +540,14 @@ fn run_config(
     let mut last = HashMap::new();
     let mut engine = ResearchEngine::new(markets, strategies, replay.unwrap_or_default());
     let mut next = Instant::now();
+    let mut save = next + Duration::from_secs(30);
+    if archive
+        && let Ok(path) = std::env::var("PAPER_MODELS")
+        && let Ok(bytes) = std::fs::read(path)
+        && let Ok(state) = serde_json::from_slice::<serde_json::Value>(&bytes)
+    {
+        engine.restore(&state);
+    }
     for line in io::stdin().lock().lines() {
         let event: MarketEvent = serde_json::from_str(&line?)?;
         if !engine.simulator.markets.contains_key(event.market_id()) || event.exchange() != exchange
@@ -403,6 +582,10 @@ fn run_config(
                 .filter(|&&ts| now - ts <= 10_000)
                 .count()
                 .into();
+            if archive && Instant::now() >= save {
+                println!("{}", serde_json::json!({"models":engine.checkpoints()}));
+                save = Instant::now() + Duration::from_secs(30);
+            }
             println!("{snapshot}");
             next = Instant::now() + Duration::from_secs(5);
         }
@@ -469,6 +652,29 @@ mod tests {
         assert_eq!(model.weights[0], 0.05);
         model.observe(70000, 30000, 200000, x);
         assert_eq!(model.samples, 1);
+    }
+
+    #[test]
+    fn rotation_prioritizes_prints_only_after_the_window_closes() {
+        let mut r = Rotation {
+            active: (0..16).map(|i| i.to_string()).collect(),
+            counts: (0..17).map(|i| (i.to_string(), (0, 100))).collect(),
+            next: Some(60000),
+        };
+        r.counts.insert("16".into(), (0, 0));
+        let event = MarketEvent::Trade {
+            market_id: "16".into(),
+            exchange: Exchange::PolymarketUs,
+            exchange_ts_ms: 1,
+            recv_ts_ms: 1,
+            price_micros: 500000,
+            size_micros: 1000000,
+            aggressor_side: trading_engine::types::OrderSide::Buy,
+        };
+        assert!(r.observe(&event, 59999).is_empty());
+        assert!(!r.active.contains("16"));
+        assert_eq!(r.observe(&event, 60000).len(), 1);
+        assert!(r.active.contains("16"));
     }
 
     #[test]

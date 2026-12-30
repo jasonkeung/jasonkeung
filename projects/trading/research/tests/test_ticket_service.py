@@ -106,6 +106,7 @@ def test_public_metrics_only(tmp_path):
     for row in data["strategies"]:
         assert row["final_equity_usd"] == 1000
         assert set(row) == {
+            "diagnostics",
             "strategy_id",
             "final_equity_usd",
             "net_pnl_usd",

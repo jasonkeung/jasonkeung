@@ -59,6 +59,13 @@ impl<'a> StrategyContext<'a> {
 }
 
 pub trait Strategy {
+    fn diagnostics(&self) -> serde_json::Value {
+        serde_json::Value::Null
+    }
+    fn checkpoint(&self) -> serde_json::Value {
+        serde_json::Value::Null
+    }
+    fn restore(&mut self, _state: &serde_json::Value) {}
     fn training_samples(&self) -> u64 {
         0
     }
@@ -375,6 +382,21 @@ impl ResearchEngine {
         }
     }
 
+    pub fn checkpoints(&self) -> serde_json::Value {
+        serde_json::Value::Object(
+            self.runtimes
+                .iter()
+                .map(|r| (r.strategy.id().to_owned(), r.strategy.checkpoint()))
+                .collect(),
+        )
+    }
+
+    pub fn restore(&mut self, state: &serde_json::Value) {
+        for r in &mut self.runtimes {
+            r.strategy.restore(&state[r.strategy.id()]);
+        }
+    }
+
     pub fn dashboard(&self, source: DashboardSource) -> serde_json::Value {
         let strategies: Vec<_> = self
             .snapshot()
@@ -398,6 +420,32 @@ impl ResearchEngine {
                     "win_rate": r.win_rate,
                     "completed_episodes": r.completed_episodes,
                 });
+                if matches!(source, DashboardSource::Paper) {
+                    let mut d = runtime.strategy.diagnostics();
+                    if d.is_object() {
+                        let orders = self.simulator.resting_orders_for_strategy(&r.strategy_id);
+                        d["resting"] = orders.len().into();
+                        d["front"] = orders
+                            .iter()
+                            .filter(|o| o.queue_ahead_micros == 0)
+                            .count()
+                            .into();
+                        d["ahead"] = serde_json::json!(
+                            orders
+                                .iter()
+                                .map(|o| o.queue_ahead_micros as f64 / 1e6)
+                                .sum::<f64>()
+                        );
+                        d["eligible"] = self
+                            .simulator
+                            .eligible_prints
+                            .get(&r.strategy_id)
+                            .copied()
+                            .unwrap_or_default()
+                            .into();
+                        row["diagnostics"] = d;
+                    }
+                }
                 if matches!(source, DashboardSource::Historical) {
                     row["extra_cost_pnl_usd"] = serde_json::json!(
                         r.net_pnl_usd

@@ -3,6 +3,14 @@ import { ArrowUpRight } from 'lucide-react';
 
 const repo = 'https://github.com/jasonkeung/jasonkeung';
 export const notes = new Map([
+  ['touch-maker', [
+    'Joins the best bid and ask with five contracts per side. A reported trade has to reach our place in the queue.',
+    'Does quoting at the best prices produce more fills than the inventory maker after accounting for adverse price moves?',
+  ]],
+  ['breakout-60s', [
+    'Buys a new high over roughly one minute when six-second volume reaches 1.1 times the prior average. Exits on fading volume or a three-cent gain.',
+    'Can a shorter signal catch enough momentum to cover both sides of the spread and taker fees?',
+  ]],
   ['inventory-mm', [
     'Posts passive quotes around a price weighted by order book depth. It adjusts quotes as inventory builds.',
     'Can the spread cover losses when prices move against us after a fill? This is the benchmark for both adaptive makers.',

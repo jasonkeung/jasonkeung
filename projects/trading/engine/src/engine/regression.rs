@@ -255,11 +255,20 @@ fn halt_cancels_live_and_pending_even_during_terminal_flush() {
     assert_eq!(r.portfolios[0].locked_collateral_micros, 0);
 }
 #[test]
+fn quote_touch_and_trade_through_without_print_cannot_fill() {
+    let mut e = setup();
+    e.submit_with_risk_checks(0, submit("a", 500_000, 1, true), 0);
+    e.step(&snapshot(150, 490_000, 500_000));
+    e.step(&snapshot(200, 440_000, 460_000));
+    assert_eq!(e.finish().reports[0].fill_count, 0);
+}
+#[test]
 fn pre_cross_mark_and_last_valid_mark_survive_bad_books() {
     let probe = Probe::default();
     let mut e = engine(probe.clone());
     e.step(&snapshot(0, 490_000, 510_000));
     e.submit_with_risk_checks(0, submit("a", 500_000, 1, true), 0);
+    e.step(&trade(150, 1));
     e.step(&snapshot(200, 440_000, 460_000));
     assert!(
         matches!(probe.0.borrow().last(),Some(ExecutionEvent::Fill(f)) if f.mid_at_fill_micros==Some(500_000))

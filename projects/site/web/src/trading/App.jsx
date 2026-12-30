@@ -3,7 +3,8 @@ import { Link, useLocation, useSearchParams } from 'react-router-dom';
 import { ArrowLeft, ArrowUp, ChevronDown, ChevronRight } from 'lucide-react';
 import Activity from './Activity';
 import Research, { notes, ticketNames } from './Research';
-import Backtests from './Backtests';
+import Entry from './Entry';
+import Backtests, { ReplayResult } from './Backtests';
 import { Change, dollars, validTime } from './performance';
 import demo from './demo.json';
 import './trading.css';
@@ -12,6 +13,8 @@ const names = new Map([
   ...ticketNames,
   ['adaptive-30s', 'Adaptive maker (30s)'],
   ['adaptive-2m', 'Adaptive maker (2m)'],
+  ['touch-maker', 'Best bid and ask'],
+  ['breakout-60s', 'Fast breakout (60s)'],
   ['inventory-mm', 'Inventory market maker'],
   ['lead-lag-maker', 'Lead–lag maker'],
   ['lead-lag-taker', 'Lead–lag taker'],
@@ -111,6 +114,7 @@ function Detail({ row, ticket, synthetic, backtests }) {
       <a className="py-3" href="#research">Research notes</a>
       {!synthetic && <a className="py-3" href="#backtests">Backtests</a>}
     </div>
+    {!synthetic && <Entry row={row} ticket={ticket} />}
     {!synthetic && <Activity key={row.strategy_id} row={row} ticket={ticket} />}
     <dl className="mt-6 grid grid-cols-2 gap-4 bg-(--wash) p-(--gutter) sm:grid-cols-4">
       {[...metrics, ['Max drawdown', drawdown(row, ticket)]].map(([label, value]) => <div key={label}>
@@ -168,6 +172,10 @@ function Results({ strategies, ticket = false, synthetic = false, backtests }) {
                 <ChevronRight size={16} className="shrink-0" aria-hidden="true" />}
               {name(row)}
             </Link>
+            {!synthetic && <span className="ml-5 mb-1 block text-xs font-normal">
+              <span className="text-(--text-secondary)">Backtest </span>
+              <ReplayResult reports={backtests} id={row.strategy_id} ticket={ticket} />
+            </span>}
             {row.halted && <span className="ml-5 text-(--loss)">Halted</span>}
             <span className="ml-5 mb-2 block text-xs font-normal text-(--text-secondary) sm:hidden">
               <span className="max-[374px]:hidden">{count(row).toLocaleString()} {ticket ? 'held' : 'orders'}, </span>
@@ -229,6 +237,7 @@ function Venue({ ticket }) {
         {ticket && data && <p>{data.usable_books} usable books in the last poll. {data.failures > 0 && `${data.failures} requests failed.`}</p>}
         {Number.isSafeInteger(data?.fresh_markets) && Number.isSafeInteger(data?.market_count) &&
           <p>{data.fresh_markets} of {data.market_count} markets updated within 10 seconds of this snapshot.</p>}
+        {data.feed && <p>US trade messages this session · {data.feed.received ?? 0} received · {data.feed.routed ?? 0} routed · {data.feed.without_book ?? 0} without a fresh book · {data.feed.invalid_trade ?? 0} invalid or delayed. {data.feed.gaps ?? 0} book gaps · {data.feed.invalid_book ?? 0} invalid or delayed books.</p>}
         {validTime(data?.started_ms) && <p>Session started {new Date(data.started_ms).toLocaleString()}.</p>}
       </details>}
     </main>
