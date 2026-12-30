@@ -136,7 +136,7 @@ For multiple US contracts set the runtime-only `PM_US_MARKET_SLUGS` to a comma-s
 
 The best bid and ask pilot joins the displayed queue with five contracts and requotes on a one-tick move. The fast breakout tests a 60-second lookback in six-second buckets with a 1.1× volume threshold. Both use the same execution and risk checks as their controls. Compare activity against fees and post-fill price moves. The touch pilot has no spread parameter to perturb. Treat its spread sensitivity scenarios as duplicates.
 
-Feed details separate received, routed, invalid and missing-book trades. Feed and strategy counters can differ slightly while buffered messages are processed. Eligible prints reach an opposing resting order, even when all quantity goes to the queue ahead. The dashboard compares the latest available base replay per strategy. Check window dates before comparing strategies. US replays run on demand over a researcher-selected interval. The feed details show total storage and the latest continuous recording. Short runs have limited warmup and cannot establish profitability.
+Feed details separate received, routed, invalid and missing-book trades. Feed and strategy counters can differ slightly while buffered messages are processed. Eligible prints reach an opposing resting order, even when all quantity goes to the queue ahead. The dashboard compares the latest available base replay per strategy. Check window dates before comparing strategies. US replays run on demand over a researcher-selected interval. Feed details show recording status separately from total paper storage and the latest saved interval. A saved interval can predate the current live session. Short runs have limited warmup and cannot establish profitability.
 
 `fresh_markets` counts valid books received in the preceding ten seconds. A disconnected socket halts all books. A stale book loses its resting orders before new trades can fill them.
 
@@ -181,18 +181,34 @@ US comparisons run on demand. CrowdVolt comparisons run on their own schedule. N
 
 ### Polymarket US
 
-One recording serves all strategies and scenarios. The live engine keeps running across recording boundaries. Each strategy owns its own lookback and learned state. The live SQLite database contains decisions and results and cannot reconstruct the order book.
+Raw US feed recording is **off by default**. The live paper engine still processes all subscribed books and trades, learns online, checkpoints models, saves simulated executions and performance, and reports feed diagnostics. SQLite cannot reconstruct order books. Previously saved recordings and reports remain available. No US capture or replay is scheduled.
 
-The daemon records normalized trades, books and status changes once, off the live path. Private gzip files seal after about two minutes or 16 MiB compressed. Each contains the market specs followed by events. Filenames index the session, sequence range and receive timestamps. A missing input discards the incomplete file. A gap or restart divides the archive into separate ranges. Only closed files can be queried.
+#### Public data first
 
-The recorder targets 10 GB (10,000,000,000 bytes) across the experiments directory, paper SQLite files, model checkpoints and current dashboard JSON. It budgets for the next chunk and 16 MiB of headroom before capture, then evicts oldest recordings first, including legacy NDJSON. Previous report JSONs remain usable. It retains up to 180 reports and checks for a 2 GiB free disk reserve. Paper trading continues if capture pauses. This is a recording budget, not a filesystem quota. The ledger can grow independently and is never deleted to recover space. Archive duration depends on traffic.
-
-For general screening, request [public US display prices](https://docs.polymarket.us/api-reference/price-history/get-price-history) by slug. For example, use `https://gateway.polymarket.us/v1/price-history?symbol=SLUG&fixedInterval=INTERVAL_1H&fidelity=1`. The two sides can reflect a spread. They do not measure trades or depth. [International price history](https://docs.polymarket.com/api-reference/markets/get-a-tokens-price-history) and [international trade data](https://docs.polymarket.com/market-data/public-analytics) belong to a separate venue. Use the US archive for US queue experiments. It only records the configured and discovered subscriptions, up to 32 markets.
+For general screening, request [public US display prices](https://docs.polymarket.us/api-reference/price-history/get-price-history) by slug. For example, use `https://gateway.polymarket.us/v1/price-history?symbol=SLUG&fixedInterval=INTERVAL_1H&fidelity=1`. The two sides can reflect a spread. They do not measure trades or depth. [International price history](https://docs.polymarket.com/api-reference/markets/get-a-tokens-price-history) and [international trade data](https://docs.polymarket.com/market-data/public-analytics) are read-only signals from a separate venue. Match outcome definitions, deadlines and information availability before comparing markets.
 
 For historical US trade and volume screens, start with the exchange's own CSVs. Check the manifest for file sizes and dates, then fetch only the relevant business days locally. Keep the originals and derived tables outside Git. Availability in a manifest does not establish completeness or redistribution rights.
 
 - [Time & Sales](https://www.polymarketexchange.com/time-and-sales.html) · [file manifest](https://www.polymarketexchange.com/files/time-and-sales/manifest.json). The December 29, 2026 CSV has transaction time with UTC offset, symbol, last price and last quantity. Preserve subsecond precision and fractional sizes. The tape omits aggressor side and book depth. [Block trades](https://polymarketexchange.com/block-trades.html) can appear even though they execute away from the order book.
 - [Daily Market Report](https://www.polymarketexchange.com/daily-market-report.html) · [file manifest](https://www.polymarketexchange.com/files/daily-market-report/manifest.json). Use daily volumes, price ranges, open interest and settlement for coverage and outcomes. Only use information available before each decision. Never select intraday trades using that day's closing statistics.
+
+Test only the selected markets and dates in isolated temporary scratch space. After downloading, run offline without secrets or network. Journal the sources, observation window, gaps, test design, results after fees, limitations and decision for each strategy. The [execution tape](https://docs.polymarket.us/faqs/execution-tape) cannot establish queue position or maker fills. Screen the signal first, then validate simulated maker execution prospectively against live US books and opposing prints under conservative queues and latency. Scheduled researchers have no private archive or VPS access.
+
+#### Optional recording for a specific experiment
+
+An authorized operator can request a short window inside the running US paper container. For example, to request 15 minutes without restarting the paper session, run
+
+```sh
+python /app/experiments.py capture 15
+```
+
+Choose 1–60 whole minutes. The command returns a requested deadline in epoch milliseconds. The daemon checks for requests on dashboard updates, so the first few seconds may be absent. Requests expire even if the feed is idle. Overlapping requests do not extend a running capture. An interrupted recording needs a new request. Check `archive.capture` in the dashboard JSON for `starting`, `recording`, `off`, `storage_limit`, `error` or `unavailable`. Check `ranges` for actual coverage.
+
+One private writer records normalized books, trades and status changes for the existing subscription pool (up to 32 markets). It closes gzip files after about two minutes, 16 MiB compressed or the deadline. Files contain market specs followed by events. A missing input discards the incomplete chunk. Gaps and restarts separate ranges. Only closed files support replay.
+
+Capture stops before starting a chunk if the next 16 MiB plus 16 MiB headroom would exceed the 10 GB recording budget (10,000,000,000 bytes), or disk space is too low to maintain a 2 GiB reserve. The budget counts the experiments directory, paper SQLite files, model checkpoints and current dashboard JSON. No existing recordings or reports are evicted. Monitor disk usage separately as the ledger and manually saved reports can grow independently.
+
+#### On-demand replay
 
 For local research, copy selected closed `*.events.gz` files to a private directory outside Git using authorized storage access. Run from `projects/trading` on Linux or macOS with Python 3.12. Choose times within one listed range using UTC or epoch milliseconds. Start is inclusive and end exclusive.
 
@@ -207,7 +223,7 @@ python3 paper/experiments.py --archive "$archive" replay "$start" "$end" --engin
 
 The events command streams NDJSON without starting the engine. Check its exit status before accepting an export. Replay starts one engine per scenario with a 15-minute timeout, preserving state across file boundaries. All scenarios must consume identical events. A gap, empty selection, corrupt file or missing coverage fails the replay. Use the same input hash and bounds when comparing two builds. Results are private JSON on stdout by default.
 
-Inside the paper container, use `python /app/experiments.py` with the same subcommands. The defaults select the private mounted archive and installed engine. Only add `--save-report` to a replay intended for the dashboard. The report stays in the archive and its sanitized summary appears on the next dashboard refresh. Historical reports remain available after the recorder rotates the underlying data. Scheduled cloud reviewers have no VPS or private archive access.
+Inside the paper container, use `python /app/experiments.py` with the same subcommands. The defaults select the private mounted archive and installed engine. Only add `--save-report` to a replay intended for the dashboard. The report stays in the archive and its sanitized summary appears on the next dashboard refresh. Recording and replay are independent. Closing a file never starts a backtest.
 
 The same roster is replayed at 120 ms submission and cancellation latency under conservative, probabilistic and optimistic queues. The slow scenario uses 500 ms and conservative queues. Keep optimistic results as sensitivity checks only. Each replay starts without prior training, working orders or inventory. Short intervals may not provide enough warmup. Display-only price histories cannot stand in for these inputs.
 

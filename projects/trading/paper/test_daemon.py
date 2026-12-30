@@ -247,6 +247,53 @@ class USFeed(unittest.TestCase):
         fills = [r["fill"] for r in records if r.get("fill", {}).get("strategy_id") == "touch-maker"]
         self.assertEqual([(f["fill_ts_ms"], f["qty_micros"]) for f in fills], [(1600, 2_000_000)])
 
+    def test_default_daemon_keeps_live_feed_and_paper_state_without_recording(self):
+        import asyncio
+        import sqlite3
+        import tempfile
+        from contextlib import closing
+        from unittest.mock import patch
+        from daemon import main, route, send
+
+        binary = os.getenv("ENGINE", str(Path(__file__).resolve().parents[1] / "engine/target/release/trading-engine"))
+        config = ({"TEST": self.book}, None, ["paper-universe", '[["TEST",1000,1000000]]'])
+
+        async def sample(stream, books, key, recorder, stats):
+            events = route(books, self.snapshot, stats)
+            for qty in ("30", "2.5"):
+                self.trade["trade"]["quantity"]["value"] = qty
+                events.extend(route(books, self.trade, stats))
+            for i, event in enumerate(events):
+                event["exchange_ts_ms"] = event["recv_ts_ms"] = 1000 + i * 200
+                await send(stream, event, recorder)
+            stream.close()
+
+        with (
+            tempfile.TemporaryDirectory() as directory,
+            patch.dict(os.environ, PAPER_VENUE="polymarket_us"),
+            patch("daemon.polymarket_config", return_value=config),
+            patch("daemon.pump", sample),
+        ):
+            data = Path(directory)
+            private = data / "private"
+            private.mkdir()
+            saved = {"adaptive-30s": {"TEST": [[30000, {"weights": [0.05, 0, 0], "samples": 42}]]}}
+            (private / "models-v1.json").write_text(json.dumps(saved))
+            with self.assertRaises(ExceptionGroup) as stopped:
+                asyncio.run(main(data, binary))
+            self.assertEqual([str(e) for e in stopped.exception.exceptions], ["paper engine exited"])
+            current = json.loads((data / "current.json").read_text())
+            self.assertEqual(current["feed"], {"received": 2, "routed": 2})
+            self.assertEqual(current["archive"]["capture"], "off")
+            self.assertEqual(current["archive"]["spans"], 0)
+            self.assertEqual(current["backtests"], [])
+            self.assertFalse((private / "experiments").exists())
+            rows = {r["strategy_id"]: r for r in current["strategies"]}
+            self.assertEqual(rows["adaptive-30s"]["training_samples"], 42)
+            with closing(sqlite3.connect(private / "paper.sqlite3")) as db:
+                self.assertEqual(db.execute("SELECT COUNT(*) FROM performance").fetchone()[0], len(rows))
+                self.assertEqual(db.execute("SELECT ts FROM fills WHERE strategy='touch-maker'").fetchall(), [(1600,)])
+
     def test_fast_breakout_can_trade_before_hourly_control(self):
         from daemon import route
 
@@ -333,11 +380,87 @@ class HistoricalCapture(unittest.TestCase):
         from experiments import Recorder
 
         recorder = Recorder.__new__(Recorder)
+        recorder.deadline = 0
         recorder.root = Path(root)
         recorder.specs = '[["TEST",1000,10000]]'
         recorder.lines = queue.Queue()
         recorder.session = session
         return recorder
+
+    def test_expired_request_leaves_old_recordings_and_reports_readable(self):
+        import tempfile
+        from unittest.mock import patch
+        from daemon import Archive
+        from experiments import Capture, request_capture
+
+        with tempfile.TemporaryDirectory() as directory:
+            data = Path(directory)
+            root = data / "private/experiments"
+            archive = Archive(data / "current.json", 10, Capture(root, "[]"))
+            archive.record({"roster": []})
+            until = request_capture(root, 1)
+            saved = dict(start_ms=1, scenarios={"base": dict(as_of_ms=2, strategies=[])})
+            (root / "1.json").write_text(json.dumps(saved))
+            (root / "1-1-2-1-2.events.gz").write_bytes(gzip.compress(b"[]\n"))
+            (root / "legacy.ndjson").write_bytes(b"old")
+            (root / "capture-1.partial").write_bytes(b"interrupted")
+            expected = {p.name: p.read_bytes() for p in root.iterdir() if p.suffix != ".request"}
+            with patch("experiments.time.time_ns", return_value=until * 1_000_000):
+                archive.record(dict(as_of_ms=until, strategies=[dict(strategy_id="s", net_pnl_usd=0)], feed={}))
+            current = json.loads(archive.path.read_text())
+            self.assertEqual(current["archive"]["capture"], "off")
+            self.assertEqual(current["archive"]["spans"], 1)
+            self.assertEqual(current["backtests"][0]["end_ms"], 2)
+            self.assertEqual({p.name: p.read_bytes() for p in root.iterdir()}, expected)
+
+    def test_timed_capture_seals_short_window_and_reverts_to_read_only(self):
+        import sys
+        import tempfile
+        import threading
+        from unittest.mock import patch
+        from daemon import Archive
+        from experiments import Capture, blocks, interval, request_capture
+
+        with tempfile.TemporaryDirectory() as directory:
+            data = Path(directory)
+            root = data / "private/experiments"
+            capture = Capture(root, "[]")
+            archive = Archive(data / "current.json", 1, capture)
+            archive.record({"roster": []})
+            for invalid in (0, -1, 61):
+                with self.assertRaises(ValueError):
+                    request_capture(root, invalid)
+            cli = [sys.executable, str(Path(__file__).with_name("experiments.py")), "--archive", str(root)]
+            until = json.loads(subprocess.check_output([*cli, "capture", "1"]))["requested_until_ms"]
+            ready = threading.Event()
+            release = threading.Event()
+
+            def room(_):
+                ready.set()
+                return release.wait(5)
+
+            with patch("experiments.has_room", room), patch("experiments.time") as clock:
+                clock.time_ns.return_value = (until - 1000) * 1_000_000
+                clock.monotonic.return_value = 10
+                capture.poll()
+                recorder = capture.recorder
+                self.assertTrue(ready.wait(5))
+                capture.offer(until - 1, b"before\n")
+                capture.offer(until, b"after\n")
+                clock.monotonic.return_value = 11
+                release.set()
+                recorder.thread.join(5)
+                self.assertFalse(recorder.thread.is_alive())
+
+            archive.record(dict(as_of_ms=until, strategies=[dict(strategy_id="s", net_pnl_usd=0)], feed={}))
+            status = json.loads(archive.path.read_text())["archive"]
+            self.assertEqual(status["capture"], "off")
+            self.assertEqual(status["latest"]["end_exclusive_ms"], until)
+            chunks, specs = interval(root, until - 1, until)
+            self.assertEqual(b"".join(blocks(chunks, until - 1, until, specs)), b"before\n")
+            self.assertFalse(list(root.glob("*.partial")))
+            self.assertFalse(list(root.glob("*.json")))
+            self.assertEqual(Capture(root, "[]").poll(), "off")
 
     def test_capture_gaps_and_restarts_cannot_be_stitched(self):
         import tempfile
@@ -400,11 +523,11 @@ class HistoricalCapture(unittest.TestCase):
             with self.assertRaises(ValueError):
                 replay_range(Path(root), 2, CHUNK_MS, binary)
 
-    def test_budget_counts_ledger_and_reports_and_evicts_oldest_recordings(self):
+    def test_storage_limit_stops_capture_without_evicting_any_history(self):
         import tempfile
         from types import SimpleNamespace
         from unittest.mock import patch
-        from experiments import make_room, RESERVE_BYTES, CHUNK_BYTES, HEADROOM
+        from experiments import Capture, request_capture, has_room, RESERVE_BYTES, CHUNK_BYTES, HEADROOM
 
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory) / "private" / "experiments"
@@ -419,12 +542,14 @@ class HistoricalCapture(unittest.TestCase):
             old.write_bytes(b"a" * 100)
             new.write_bytes(b"b" * 100)
             with patch("experiments.shutil.disk_usage", return_value=SimpleNamespace(free=RESERVE_BYTES)):
-                self.assertFalse(make_room(root))
-            with patch("experiments.BUDGET", CHUNK_BYTES + HEADROOM + 202):
-                self.assertTrue(make_room(root))
-            self.assertFalse(legacy.exists())
-            self.assertFalse(old.exists())
-            self.assertTrue(new.exists() and ledger.exists() and report.exists())
+                self.assertFalse(has_room(root))
+            with patch("experiments.BUDGET", CHUNK_BYTES + HEADROOM + 401):
+                capture = Capture(root, "[]")
+                request_capture(root, 5)
+                capture.poll()
+                capture.recorder.thread.join(5)
+                self.assertEqual(capture.poll(), "storage_limit")
+            self.assertTrue(all(path.exists() for path in (legacy, old, new, ledger, report)))
 
     def test_summary_excludes_private_fields_and_damaged_reports(self):
         import tempfile
