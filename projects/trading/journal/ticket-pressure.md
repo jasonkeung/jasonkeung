@@ -7,3 +7,32 @@ Hypothesis: Rising bids alongside thinning supply may precede higher resale pric
 Experiment/test outcome: No fills. Check how often consecutive fresh quotes satisfy the entry rule and whether bids remain available after transfer.
 
 The ticket review found 32 usable books and no fills. The rolling replay covered 57 events. No change to the roster. Reviewed revision 8c0bc98.
+
+## 2026-12-30T07:57:17Z — Fresh paper review (main b632146db721ecc70be3e5363c1b257d94fc6b12)
+
+Strategy: ticket-pressure. Entry signal is the pinned pure predicate's rising-pressure boolean; the specific failure mode is that withdrawals or stale books can look like demand and the predicate has no independent confirmation.
+
+Session: 2026-12-30T07:57:17Z. Ticket feed as-of: 2026-12-30T07:50:03.908Z. Current paper feed as-of: 2026-12-30T07:57:44.735Z. Pinned reviewer/strategy revision: main b632146db721ecc70be3e5363c1b257d94fc6b12.
+
+Cumulative metrics and deltas: 35 usable ticket books, 0 failures, 1 paired frame, 0 lift frames, 0 fills, 0 realized or marked net P&L, and 0 inventory. Prior journal reported 32 usable books and 57 events; the current ticket feed reports 59 events, so the observed changes are +3 usable books and +2 events, with no change in fills or P&L. These are paper-feed observations only, not private fills.
+
+Backtest window reviewed: 2026-12-29T20:00:57.968Z–2026-12-30T00:06:40.862Z, 59 events and 1,700 frames. Base, zero-residual-fee, slower-transfer, earlier-entry, later-entry, higher-cost, param-minus and param-plus scenarios all show zero ticket-pressure activity and zero P&L. Audit flags include sparse_closes, nonpositive, param_minus_inconclusive, param_plus_inconclusive, higher_cost_inconclusive and slower_transfer_inconclusive. The window is exploratory, not an independent holdout; no overlapping windows were summed.
+
+Five-question review:
+1. Edge supplier: unknown. A possible supplier is event-driven sellers withdrawing or repricing listings, but the feed does not establish why that behavior would persist or the capacity available at the same ticket tier.
+2. ±10% signal perturbation: inconclusive because both perturbation scenarios have zero activity; no robustness claim is possible.
+3. Worse execution and cost: inconclusive because slower-transfer and higher-cost scenarios also have zero activity; conservative fills and expiry have not been stress-tested with a nonempty sample.
+4. Leakage/selection risk: event matching, public-news timing, stale-book carry-forward and discovery-versus-event-date selection could leak future information or select winners. I did not infer any fills from quote changes.
+5. Falsifier: reject the hypothesis if the next 100 fresh, independently timestamped eligible event observations by 2027-01-15 contain no confirmed pressure-to-sale sequence, or if a predeclared conservative-cost replay remains nonpositive after at least 20 completed episodes. Unknown: whether the current feed can supply that sample.
+
+NYC research: the direct Tickr discovery page was readable and showed upcoming NYC events through the next seven days, including Jan 1–3 events at Public Records, Knockdown Center, Signal, Refuge, Elsewhere and other venues. Public Records' official calendar still showed NYD Ritual with a “Get tickets” path; RA listed Polo & Pan at Knockdown Center with “Buy tickets”; the current NWS NYC page described a light rain/snow mix on Dec 30 followed by mostly sunny weather into New Year's Day. These are discovery/availability and weather observations, not proof of resale edge or sellout. Sources: https://api.jasonkeung.com/tickets/events_by_city?city=New%20York&limit=100&offset=0 ; https://publicrecords.nyc/ ; https://ra.co/events/2581714 ; https://beta.weather.gov/forecast/county/36061/
+
+Data license/limitations: public dashboard feeds, public Tickr discovery, public venue/ticket pages and public NWS material only; no private positions, fills, credentials, raw exports or paid research tools. Tickr discovery does not provide discovery timestamps in the reviewed payload, and the web research pages did not provide qualifying exact publication times for news bibliography entries.
+
+Experiment/test outcome: No paper fills and no measurable lift. Synthetic decision sequences with stale or delayed observations remain uninformative because the pinned predicate has not produced an eligible frame. Keep the strategy as a paper control; do not activate a variant or claim an edge.
+
+Pending questions: how many fresh same-tier pairs pass each condition; whether a pressure frame survives transfer and expiry; whether news confirmation arrives before prices move; and whether the venue/fee terms are executable at the same quantity.
+
+Next actions: collect the first nonempty pressure sequence, record withdrawals separately from sales, then run one frozen chronological comparison against the confirmation control with conservative costs and an unseen event cohort.
+
+Decision: retain ticket-pressure in ACTIVE unchanged. No strategy PR, no method PR, no merge. PR/merge status: none. Journal base blob SHA: 58ef1f09c00291dcf47a2a555950af2c7646adcb.
