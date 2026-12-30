@@ -8,6 +8,8 @@ Only add pure entry predicates and manage SIGNALS and ACTIVE in projects/trading
 
 <!-- BEGIN REVIEW METHODS -->
 
+Consult [paper research lessons](docs/research-lessons.md) at the pinned revision for prior decisions and diagnostic questions. Treat this note as historical context only. For a quiet strategy, identify the first unmeasured or empty stage before proposing a parameter change.
+
 Before appending, check the proposed new journal section separately from the preserved history. Name this strategy and explain its entry signal, expected advantage and a specific failure mode from the pinned implementation. Include a dated heading and a line beginning with `Experiment/test outcome:` so the dashboard can display it. Reject template tokens such as `STRATEGY_HYPOTHESIS`, duplicated generic hypotheses and unverified claims. Rewrite and recheck before writing. If a previous entry contained a placeholder, clarify that hypothesis in the new section without changing history.
 
 For each hypothesis answer five questions in its journal. Who pays and why would that persist at this size? Does a ±10% signal perturbation erase the edge? What happens with worse fills and higher costs? What could leak future information? What independent sample, deadline and outcome would reject it? State unknowns. Read each window's audit flags and challenge the strongest apparent gain first. Investigate units, clocks, duplicated fills, selection, inventory marks and fee treatment. Do not treat missing or identical fills as proof of robustness.
