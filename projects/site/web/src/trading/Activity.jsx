@@ -86,7 +86,7 @@ function History({ row, events, ticket }) {
     event.preventDefault();
     setPicked(points[Math.max(0, Math.min(points.length - 1, to))].at);
   }
-  return <figure className="bg-(--surface-card) p-4 sm:p-5">
+  return <figure className="bg-(--surface-card) p-(--gutter)">
     <div className="flex items-start justify-between gap-2">
       <div>
         <h3 className="text-xl font-bold">Paper return</h3>
@@ -107,8 +107,11 @@ function History({ row, events, ticket }) {
         role="img" aria-label={`Net P&L from ${money.format(values[0])} to ${money.format(values.at(-1))}`}>
         <clipPath id={clip + '-gain'}><rect width="1000" height={y(0) - 1} /></clipPath>
         <clipPath id={clip + '-loss'}><rect width="1000" y={y(0) + 1} height="180" /></clipPath>
+        {['gain', 'loss'].map(side => <polygon key={side}
+          points={`${x(start)},${y(0)} ${line} ${x(end)},${y(0)}`} fill={`var(--${side})`}
+          fillOpacity="0.12" clipPath={`url(#${clip}-${side})`} />)}
         <path d={`M0 ${y(0)} H1000`} stroke="var(--text-secondary)" strokeDasharray="5 5" />
-        <path d={`M${x(current.at)} 0 V180`} stroke="var(--border-default)" />
+        <path d={`M${x(current.at)} 0 V180`} stroke="var(--venue)" strokeOpacity="0.5" />
         <g fill="none" strokeWidth="2">
           <polyline points={line} stroke="currentColor" vectorEffect="non-scaling-stroke" />
           {['gain', 'loss'].map(side => <polyline key={side} points={line} stroke={`var(--${side})`}
@@ -116,7 +119,7 @@ function History({ row, events, ticket }) {
         </g>
       </svg>
       {[...trades.filter(p => p !== current), current].map(p =>
-        <span key={p.at} aria-hidden="true" className={'absolute -translate-x-1/2 -translate-y-1/2 bg-(--text-primary) ' +
+        <span key={p.at} aria-hidden="true" className={'absolute -translate-x-1/2 -translate-y-1/2 bg-(--venue) ' +
           (p !== current ? 'size-2' : p.trades.length ? 'size-3 ring-2 ring-(--surface-card)' : 'h-3 w-0.5')}
           style={{ left: x(p.at) / 10 + '%', top: y(p.pnl) / 1.8 + '%' }} />)}
     </div>
@@ -166,7 +169,7 @@ export default function Activity({ row, ticket }) {
     {!events.length ? <p>{!row.activity ? 'Activity history unavailable.' : fills ? 'No recent fills.' :
       row.strategy_id === 'ticket-cash' ? 'The cash control places no orders.' : 'No orders recorded yet.'}</p> :
       <ol aria-label="Recent activity">{events.slice(0, limit).map((item, index) => <li key={item.at + '-' + index}
-        className="grid grid-cols-[1fr_auto] items-center gap-x-3 border-t border-(--border-default) py-3 sm:grid-cols-[12rem_1fr_auto]">
+        className="grid bg-(--surface-card) px-(--gutter) grid-cols-[1fr_auto] items-center gap-x-3 border-t border-(--border-subtle) py-3 sm:grid-cols-[12rem_1fr_auto]">
         <time dateTime={new Date(item.at).toISOString()} className="text-xs text-(--text-secondary) sm:text-sm">{time.format(item.at)}</time>
         <div className="col-start-1 sm:col-start-2 sm:row-start-1">
           <Trade item={item} ticket={ticket} />

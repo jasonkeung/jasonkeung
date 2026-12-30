@@ -1,0 +1,121 @@
+.trading {
+  --venue: var(--info-text);
+  --gain: var(--accent-text);
+  --loss: var(--danger-text);
+  --selection: color-mix(in srgb, var(--venue) 13%, var(--surface-card));
+  --wash: color-mix(in srgb, var(--venue) 5%, var(--surface-card));
+  --gutter: clamp(12px, 2.5vw, 28px);
+}
+
+.trading[data-venue="tickets"] {
+  --venue: var(--accent-clay-deep);
+}
+
+.trading[data-theme="dark"][data-venue="tickets"] {
+  --venue: #ffba97;
+}
+
+.trading[data-theme="jaycee"] {
+  --gain: #236442;
+}
+
+.trading .venue-link {
+  white-space: nowrap;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-height: 44px;
+  padding-inline: clamp(12px, 2vw, 24px);
+  color: var(--text-secondary);
+  font-weight: 700;
+}
+
+.trading .venue-link:hover {
+  background: var(--selection);
+}
+
+.trading .venue-link[aria-current] {
+  background: var(--venue);
+  color: var(--surface-card);
+}
+
+.trading .ledger {
+  background: var(--surface-card);
+  font-variant-numeric: tabular-nums;
+}
+
+.trading .ledger :is(th, td) {
+  padding-inline: clamp(4px, 1.2vw, 16px);
+}
+
+.trading .ledger tr > :first-child {
+  padding-inline-start: var(--gutter);
+}
+
+.trading .ledger tr > :last-child {
+  padding-inline-end: var(--gutter);
+}
+
+.trading .ledger thead {
+  background: var(--surface-strong);
+  color: var(--text-on-strong);
+  font-size: 0.875rem;
+}
+
+.trading .ledger thead th {
+  padding-block: 12px;
+}
+
+.trading .ledger tbody tr + tr {
+  border-top: 1px solid var(--border-subtle);
+}
+
+.trading .ledger tbody tr:hover {
+  background: var(--wash);
+}
+
+.trading .ledger tbody tr:has([aria-current]) {
+  background: var(--selection);
+}
+
+.trading .ledger [aria-current] {
+  color: var(--venue);
+}
+
+.trading .ledger a {
+  min-height: 44px;
+}
+
+.trading .ledger .count {
+  text-align: center;
+}
+
+@media (width < 40rem) {
+  .trading .ledger tr > :nth-child(3) {
+    padding-inline-end: var(--gutter);
+  }
+  .trading .venue-link {
+    font-size: 0.875rem;
+    flex: 1;
+  }
+}
+
+.trading .replays {
+  background: var(--surface-card);
+}
+
+.trading :is(#backtests, #research) a {
+  color: var(--venue);
+}
+
+@media (width >= 40rem) {
+  .trading .replays :is(th, td) {
+    padding: 12px;
+  }
+  .trading .replays tr > :first-child {
+    padding-inline-start: var(--gutter);
+  }
+  .trading .replays tr > :last-child {
+    padding-inline-end: var(--gutter);
+  }
+}
