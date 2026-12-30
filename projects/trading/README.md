@@ -181,6 +181,8 @@ Both services run diagnostic comparisons in addition to paper trading. They neve
 
 ### Polymarket US
 
+One recording serves all strategies and scenarios. The live engine keeps running across recording boundaries. Each strategy owns its own lookback and learned state. The live SQLite database contains decisions and results and cannot reconstruct the order book.
+
 The daemon queues normalized Rust input lines after sending them to the live engine. This includes books, trades and market status changes using the same receive clock as paper execution. The recorder streams gzip at level 4 and seals each window at the first of two hours of data, 768 MiB compressed or 8 GiB uncompressed. Size checks operate at event boundaries and can overshoot by a buffered block. A restart starts a new window. An overflow or oversized message breaks continuity and discards the affected segment. No incomplete file is replayed. A slow research worker can skip a segment. The recorder checks for 2 GiB free plus space for a full compressed window before starting. It rechecks every 16 MiB of compressed output. Low space pauses capture independently of trading, with a retry every minute.
 
 The private directory `/data/private/experiments` retains six complete recordings (about 4.5 GiB maximum after rotation) with matching market specs, plus up to 180 JSON reports with SHA-256 of the original uncompressed inputs. Allow room for the current capture and abandoned partials, removed after 24 hours. Each scenario streams decompressed events to a separate Rust process with a 15-minute timeout. A rolling deployment can overlap the last session and leave partial files. Use the same binary revision to reproduce a scenario inside the container with a chosen recording:
