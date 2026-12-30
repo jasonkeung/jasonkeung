@@ -66,6 +66,8 @@ it('shows venue-specific public notes, changes and aggregate ticket accounting',
   open(vi.fn().mockResolvedValue({ ok: true, json: async () => snapshot }));
   fireEvent.click(screen.getByRole('link', { name: 'CrowdVolt' }));
   fireEvent.click(await screen.findByRole('link', { name: 'Supply pressure' }));
+  expect(screen.queryByRole('link', { name: /Hold cash|Event timing/ })).toBeNull();
+  expect(screen.getByRole('link', { name: 'ticket-depth-v2' })).toBeVisible();
   expect(screen.getByText(/Does shrinking supply/)).toBeVisible();
   expect(screen.getByText('Modeled fees')).toBeVisible();
   expect(screen.getByText('Change log')).toBeVisible();
@@ -98,13 +100,14 @@ Incomplete review.` : '' });
 it('shows per-action net P&L, filters fills and resets on strategy change', async () => {
   const at = Date.now();
   const first = { ...paper.strategies[0], history: [[at - 30000, 0], [at, 1.25]], activity: [
-    { at, action: 'buy', role: 'maker', quantity: 3, price: 0.45, fee: 0.01, pnl: -0.02 },
+    { at, action: 'buy', role: 'maker', quantity: 3, price: 0.45, fee: 0.0964, pnl: -0.0216 },
     { at: at - 1000, action: 'accepted', pnl: 0 },
   ] };
   open(vi.fn().mockResolvedValue({ ok: true, json: async () => ({
     ...paper, strategies: [first, { ...paper.strategies[1], activity: [] }],
   }) }));
   const list = within(await screen.findByRole('list', { name: 'Recent activity' }));
+  expect(list.getByText(/Fee \$0\.10/)).toBeVisible();
   expect(list.getByText('Bought')).toBeVisible();
   expect(screen.getByText('-$0.02')).toBeVisible();
   expect(screen.getByRole('img', { name: /Net P&L from/ })).toBeVisible();
@@ -154,12 +157,12 @@ it('keeps historical scenarios and audit flags scoped to the selected strategy',
 it('separates ticket limits from purchases and expiries sharing a closing mark', async () => {
   const at = Date.now();
   const id = 'ticket-pressure';
-  const strategies = ['cash', 'clock', 'pressure', 'confirmed'].map(key => ({
+  const strategies = ['pressure', 'confirmed'].map(key => ({
     strategy_id: 'ticket-' + key, final_equity_usd: 1000, net_pnl_usd: 0, return_on_capital_pct: 0,
     fees_paid_usd: 0, max_drawdown_usd: 0, fill_count: 0, bought: 0, sold: 0, expired: 0, inventory: 0, realized_usd: 0,
   }));
   const ticket = { at: at - 1000, instrument: 'Evening concert', quantity: 1, price_usd: 35, pnl: -10 };
-  strategies[2] = { ...strategies[2], history: [[at - 3000, 0], [at, 0]], activity: [
+  strategies[0] = { ...strategies[0], history: [[at - 3000, 0], [at, 0]], activity: [
     { ...ticket, action: 'buy' },
     { at: ticket.at, action: 'expire', instrument: 'Matinee', pnl: -10, trade_pnl: -5 },
     { ...ticket, at: at - 2000, action: 'submit_buy', price_usd: 36 },

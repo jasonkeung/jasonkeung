@@ -122,7 +122,7 @@ function Detail({ row, ticket, synthetic, backtests }) {
         <dd className="text-xl font-bold wrap-anywhere">{value}</dd>
       </div>)}
     </dl>
-    {row.strategy_id !== 'ticket-cash' && closes < 30 &&
+    {closes < 30 &&
       <p className="mt-4"><strong className="text-(--warning-text)">Insufficient evidence.</strong> Only {closes} {ticket ? 'sales or expiries' : 'completed round trips'} recorded.</p>}
     {row.strategy_id.startsWith('adaptive-') && Number.isSafeInteger(row.training_samples) &&
       <p className="mt-2 text-(--text-secondary)">{row.training_samples.toLocaleString()} training samples across markets. Each market needs 30 samples before quotes adapt.</p>}
@@ -137,8 +137,9 @@ function drawdown(row, ticket) {
 
 function Results({ strategies, ticket = false, synthetic = false, backtests }) {
   const [params] = useSearchParams();
-  const rows = [...strategies].sort((a, b) => b.net_pnl_usd - a.net_pnl_usd);
-  const [initial] = useState(() => rows.find(row => !['ticket-cash', 'ticket-clock'].includes(row.strategy_id))?.strategy_id);
+  const rows = strategies.filter(row => !ticket || !['ticket-cash', 'ticket-clock'].includes(row.strategy_id))
+    .sort((a, b) => b.net_pnl_usd - a.net_pnl_usd);
+  const [initial] = useState(() => rows[0]?.strategy_id);
   if (!rows.length) return <p>No paper strategies reported.</p>;
   const selected = rows.find(row => row.strategy_id === params.get('strategy')) ??
     rows.find(row => row.strategy_id === initial) ?? rows[0];
@@ -238,6 +239,11 @@ function Venue({ ticket }) {
         {Number.isSafeInteger(data?.fresh_markets) && Number.isSafeInteger(data?.market_count) &&
           <p>{data.fresh_markets} of {data.market_count} markets updated within 10 seconds of this snapshot.</p>}
         {data.feed && <p>US trade messages this session · {data.feed.received ?? 0} received · {data.feed.routed ?? 0} routed · {data.feed.without_book ?? 0} without a fresh book · {data.feed.invalid_trade ?? 0} invalid or delayed. {data.feed.gaps ?? 0} book gaps · {data.feed.invalid_book ?? 0} invalid or delayed books.</p>}
+        {Number.isSafeInteger(data.archive?.bytes) && Number.isSafeInteger(data.archive?.budget_bytes) &&
+          <p>Polymarket storage · {Math.ceil(data.archive.bytes / 1e6)} of {data.archive.budget_bytes / 1e6} MB.
+            {validTime(data.archive.latest?.start_ms) && validTime(data.archive.latest?.end_exclusive_ms)
+              ? ` Latest continuous recording covers ${Math.floor((data.archive.latest.end_exclusive_ms - data.archive.latest.start_ms) / 60000)} minutes through ${new Date(data.archive.latest.end_exclusive_ms - 1).toLocaleString()}.`
+              : ' Waiting for the first recording.'}</p>}
         {validTime(data?.started_ms) && <p>Session started {new Date(data.started_ms).toLocaleString()}.</p>}
       </details>}
     </main>

@@ -41,16 +41,6 @@ export const notes = new Map([
     'Does a faster entry justify paying the spread and taker fees compared with the passive version?',
     'Added an immediate-execution cross-exchange replay example.', 111,
   ]],
-  ['ticket-cash', [
-    'Keeps the entire simulated balance in cash. It never submits an order.',
-    'Do the active portfolios beat holding cash after fees, delayed payouts and unsold tickets?',
-    'Established a no-trade control with the same starting capital.', 118,
-  ]],
-  ['ticket-clock', [
-    'Retired from new entries. The offline benchmark buys three to four days before the event when a bid is near the ask. Existing positions can still exit.',
-    'Is timing alone enough to capture late demand? Compare with cash and the more selective supply strategy.',
-    'Introduced a timing baseline with a transfer delay and an expiry loss.', 118,
-  ]],
   ['ticket-pressure', [
     'Looks for a rising bid, fewer tickets at the cheapest ask and more buyers than sellers at the best prices.',
     'Does shrinking supply predict higher resale bids? Compare net proceeds and expiries with the timing baseline. A vanished listing alone never counts as a sale.',
@@ -64,8 +54,6 @@ export const notes = new Map([
 ]);
 
 export const ticketNames = new Map([
-  ['ticket-cash', 'Hold cash'],
-  ['ticket-clock', 'Event timing (retired)'],
   ['ticket-pressure', 'Supply pressure'],
   ['ticket-confirmed', 'News-confirmed pressure'],
 ]);
@@ -127,7 +115,7 @@ export default function Research({ row, demo }) {
       <h3 className="text-xl font-bold">Research notes</h3>
       {test && <><h4 className="mt-4 font-bold">What we’re testing</h4><p className="mt-1">{test}</p></>}
       {!demo && /^[a-z0-9_-]+$/.test(id) && <Journal key={id} id={id} />}
-      {ticket && id !== 'ticket-cash' && <div className="mt-4">
+      {ticket && <div className="mt-4">
         <h4 className="font-bold">Paper observations</h4>
         <p className="mt-1">{row.bought === 0
           ? 'No purchases yet. We need filled entries and resale opportunities to evaluate this idea.'

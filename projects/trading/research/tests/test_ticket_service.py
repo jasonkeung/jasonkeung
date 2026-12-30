@@ -102,7 +102,8 @@ def test_public_metrics_only(tmp_path):
     service.publish(engine, "2030-01-01T00:00:00Z", 0, 3, tmp_path)
     data = json.loads((tmp_path / "tickets.json").read_text())
     assert set(data) == {"active_ids", "source", "as_of_ms", "strategies", "usable_books", "failures"}
-    assert len(data["strategies"]) == 4
+    assert {row["strategy_id"] for row in data["strategies"]} == {"ticket-pressure", "ticket-confirmed"}
+    assert not {"ticket-cash", "ticket-clock"}.intersection(data["active_ids"])
     for row in data["strategies"]:
         assert row["final_equity_usd"] == 1000
         assert set(row) == {

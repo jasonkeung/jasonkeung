@@ -54,10 +54,10 @@ function Window({ report, id, ticket }) {
         </tr>;
       })}</tbody>
     </table>
-    {id !== 'ticket-cash' && <p className="mt-3 text-sm">
+    <p className="mt-3 text-sm">
       <strong className="text-(--warning-text)">{Array.isArray(audit) && audit.includes('sparse_closes') ? 'Insufficient evidence. ' : 'Audit. '}</strong>
       {!Array.isArray(audit) ? 'Unavailable' : audit.filter(flag => typeof flag === 'string').map(explain).join('. ') || 'No flags reported'}
-    </p>}
+    </p>
   </article>;
 }
 
@@ -85,7 +85,9 @@ export default function Backtests({ reports, id, ticket }) {
   return <section id="backtests" className="mt-8 scroll-mt-4 border-t border-(--border-default) pt-6">
     <h3 className="text-xl font-bold">Historical backtests</h3>
     {!windows.length ? <p>No historical results available for this strategy.</p> : <>
-      <p>These replays are separate from paper returns. Windows can overlap.</p>
+      <p>Replay results are separate from live paper returns. {ticket
+        ? 'Every 12 hours we replay up to 14 days of ticket history. These windows overlap.'
+        : 'About every 30 minutes we replay up to two hours of recent trades and order books. Replays start fresh and can overlap. Live strategies keep running.'}</p>
       <Window report={windows[0]} id={id} ticket={ticket} />
       {windows.length > 1 && <details>
         <summary className="cursor-pointer py-4 font-bold">Earlier windows ({windows.length - 1})</summary>

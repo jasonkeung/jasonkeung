@@ -136,7 +136,7 @@ For multiple US contracts set the runtime-only `PM_US_MARKET_SLUGS` to a comma-s
 
 The best bid and ask pilot joins the displayed queue with five contracts and requotes on a one-tick move. The fast breakout tests a 60-second lookback in six-second buckets with a 1.1× volume threshold. Both use the same execution and risk checks as their controls. Compare activity against fees and post-fill price moves. The touch pilot has no spread parameter to perturb. Treat its spread sensitivity scenarios as duplicates.
 
-Feed details separate received, routed, invalid and missing-book trades. Feed and strategy counters can differ slightly while buffered messages are processed. Eligible prints reach an opposing resting order, even when all quantity goes to the queue ahead. The dashboard compares the latest available base replay per strategy. Check window dates before comparing strategies. US capture seals a first diagnostic window after ten minutes, then every two hours, or sooner at the size cap. Short runs have limited warmup and cannot establish profitability.
+Feed details separate received, routed, invalid and missing-book trades. Feed and strategy counters can differ slightly while buffered messages are processed. Eligible prints reach an opposing resting order, even when all quantity goes to the queue ahead. The dashboard compares the latest available base replay per strategy. Check window dates before comparing strategies. US replays use up to two hours from the rolling archive. The feed details show total storage and the latest continuous recording. Short runs have limited warmup and cannot establish profitability.
 
 `fresh_markets` counts valid books received in the preceding ten seconds. A disconnected socket halts all books. A stale book loses its resting orders before new trades can fill them.
 
@@ -181,15 +181,24 @@ Both services run diagnostic comparisons in addition to paper trading. They neve
 
 ### Polymarket US
 
-The daemon queues normalized Rust input lines after sending them to the live engine. This includes books, trades and market status changes using the same receive clock as paper execution. The recorder closes a segment after ten minutes for the first window and two hours thereafter, or about 64 MiB, whichever comes first. An overflow or oversized message breaks continuity and discards the affected segment. No incomplete file is replayed. A slow research worker can skip a segment. Disk pressure stops capture independently of trading.
+One recording serves all strategies and scenarios. The live engine keeps running across recording boundaries. Each strategy owns its own lookback and learned state. The live SQLite database contains decisions and results and cannot reconstruct the order book.
 
-The private directory `/data/private/experiments` retains six complete recordings with matching market specs, plus up to 180 JSON reports with input SHA-256. A rolling deployment can overlap the last session and leave partial files. Use the same binary revision to reproduce a scenario inside the container with a chosen recording:
+The daemon records normalized trades, books and status changes once, off the live path. Private gzip files seal after about two minutes or 16 MiB compressed. Each contains the market specs followed by events. Filenames index the session, sequence range and receive timestamps. A missing input discards the incomplete file. A gap or restart divides the archive into separate ranges. Only closed files can be queried.
+
+The recorder targets 1 GB (1,000,000,000 bytes) across the experiments directory, paper SQLite files, model checkpoints and current dashboard JSON. It budgets for the next chunk and 16 MiB of headroom before capture, then evicts oldest recordings first, including legacy NDJSON. Previous report JSONs remain usable. It retains up to 180 reports and checks for a 2 GiB free disk reserve. Paper trading continues if capture pauses. This is a recording budget, not a filesystem quota. The ledger can grow independently and is never deleted to recover space. Archive duration depends on traffic.
+
+In the paper container, list the retained intervals and replay any subrange using UTC times or epoch milliseconds. Start is inclusive and end exclusive. Use timestamps from the first command in place of the examples.
 
 ```sh
-/app/trading-engine replay-universe "$(cat "$stem.specs")" base < "$stem.ndjson"
+python /app/experiments.py ranges
+python /app/experiments.py replay 2026-12-30T02:00:00Z 2026-12-30T03:15:00Z
 ```
 
-The same roster is replayed at 120 ms submission and cancellation latency under conservative, probabilistic and optimistic queues. The slow scenario uses 500 ms and conservative queues. Keep optimistic results as sensitivity checks only. Each segment starts without prior training, working orders or inventory. Short segments may not provide enough warmup. Display-only price histories cannot stand in for these inputs.
+The command streams only the matching events through the installed engine once per scenario and writes private JSON to stdout. It rejects missing coverage, mismatched specs, empty selections and corrupt files. The engine starts once per scenario and maintains state across file boundaries. All scenarios must consume identical bytes. Replays can fail if recordings rotate away while being read. The public dashboard exposes only aggregate coverage and sanitized results. Scheduled cloud reviewers have no VPS or raw archive access.
+
+After roughly every 30 minutes of capture, a background worker tests up to the latest two hours in one continuous session. Near capacity it leaves the oldest fifth of the session's chunks available for eviction. Each scenario has a 15-minute timeout. The reports can overlap and may be short after a restart or gap.
+
+The same roster is replayed at 120 ms submission and cancellation latency under conservative, probabilistic and optimistic queues. The slow scenario uses 500 ms and conservative queues. Keep optimistic results as sensitivity checks only. Each replay starts without prior training, working orders or inventory. Short intervals may not provide enough warmup. Display-only price histories cannot stand in for these inputs.
 
 ### CrowdVolt
 
@@ -205,7 +214,7 @@ Use chronological discovery and validation windows with a gap at least as long a
 
 ### Scheduled research inputs
 
-Both public paper feeds expose an additive `backtests` array. Read it directly from the dashboard JSON. Each item contains UTC millisecond window bounds and a map of scenarios keyed by strategy ID within each scenario. Missing windows or IDs mean unavailable evidence. The Polymarket US feed carries up to six completed captures (legacy starts can be null). Ticket results show the latest rolling sweep and convert money to USD. New reports appear on a subsequent dashboard update. Keep raw captures, event identifiers, parameters, weights and private configurations off the public feed.
+Both public paper feeds expose an additive `backtests` array. Read it directly from the dashboard JSON. Each item contains UTC millisecond window bounds and a map of scenarios keyed by strategy ID within each scenario. Missing windows or IDs mean unavailable evidence. The Polymarket US feed carries up to six completed replay reports (legacy starts can be null). Ticket results show the latest rolling sweep and convert money to USD. New reports appear on a subsequent dashboard update. Keep raw captures, event identifiers, parameters, weights and private configurations off the public feed.
 
 The ticket worker reads Tickr directly every ten minutes plus processing time, prioritizing exposed events within a 75-event poll budget. New live frames record eligible entry IDs. During restore, legacy frames permit the original signals only. Offline sweeps test today's active predicates against prior observations and include the retired timing benchmark. A changed predicate requires a fresh ID. Preserve past implementations. The scheduled ticket reviewer follows [its own instructions](TICKET_REVIEWER.md).
 

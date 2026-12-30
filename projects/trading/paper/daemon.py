@@ -494,8 +494,14 @@ class Archive:
                                       WHERE started=? AND strategy=? ORDER BY id DESC LIMIT -1 OFFSET 100)""", key)
                     self.activity(db, row)
                 db.commit()
-                from experiments import summaries
-                data["backtests"] = summaries(self.db.parent / "experiments", {r["strategy_id"] for r in data["strategies"]})
+                from experiments import archive_status, summaries
+                root = self.db.parent / "experiments"
+                try:
+                    if "feed" in data and root.is_dir():
+                        data["archive"] = archive_status(root)
+                    data["backtests"] = summaries(root, {r["strategy_id"] for r in data["strategies"]})
+                except OSError:
+                    data["backtests"] = []
                 publish(self.path, json.dumps(data).encode())
 
 

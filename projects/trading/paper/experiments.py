@@ -1,33 +1,175 @@
-"""Private, bounded capture of the exact normalized inputs consumed by the US engine."""
+"""One private, time-indexed archive of the normalized US feed."""
 
+import argparse
+import fcntl
+import gzip
 import hashlib
 import json
+import os
 import queue
+import re
 import shutil
 import subprocess
 import threading
 import time
+import zlib
+from concurrent.futures import ThreadPoolExecutor
+from dataclasses import dataclass
+from datetime import datetime
+from pathlib import Path
 
 SCENARIOS = ("base", "slow", "probabilistic", "optimistic", "param_minus", "param_plus")
 ENGINE = "/app/trading-engine"
-MAX_BYTES = 64 * 1024 * 1024
+ROOT = Path("/data/private/experiments")
+MIB = 1024 * 1024
+BUDGET = 1_000_000_000
+CHUNK_BYTES = 16 * MIB
+CHUNK_MS = 120_000
+HEADROOM = 16 * MIB
+RESERVE_BYTES = 2048 * MIB
+SCENARIO_TIMEOUT = 900
 WINDOW_MS = 2 * 3600_000
+INTERVAL_MS = 30 * 60_000
+STAMP = re.compile(rb'"recv_ts_ms":\s*(\d+)')
 
 
-def sweep(path, specs, engine=ENGINE):
-    with path.open("rb") as source:
-        digest = hashlib.file_digest(source, "sha256").hexdigest()
-        runs = {}
+@dataclass(frozen=True, order=True)
+class Chunk:
+    session: int
+    first: int
+    last: int
+    start: int
+    end: int
+    path: Path
+
+
+def spans(root):
+    groups = []
+    chunks = []
+    for path in root.glob("*.events.gz"):
+        fields = path.name.removesuffix(".events.gz").split("-")
+        if len(fields) == 5 and all(v.isdecimal() for v in fields):
+            chunks.append(Chunk(*map(int, fields), path))
+    for chunk in sorted(chunks):
+        prev = groups[-1][-1] if groups else None
+        if not prev or prev.session != chunk.session or prev.last + 1 != chunk.first or prev.end > chunk.start:
+            groups.append([])
+        groups[-1].append(chunk)
+    return groups
+
+
+def ranges(root):
+    return [{"start_ms": group[0].start, "end_exclusive_ms": group[-1].end + 1,
+             "chunks": len(group)} for group in spans(root)]
+
+
+def select(root, start, end):
+    if start >= end:
+        raise ValueError("empty interval")
+    matches = [group for group in spans(root) if group[0].start <= start and group[-1].end >= end - 1]
+    if len(matches) != 1:
+        raise ValueError("request must fit one retained, continuous session; check ranges")
+    return [c for c in matches[0] if c.start < end and c.end >= start]
+
+
+def blocks(chunks, start, end, specs):
+    for chunk in chunks:
+        with gzip.open(chunk.path, "rb") as stream:
+            if stream.readline().decode().strip() != specs:
+                raise ValueError("market configuration changed")
+            if start <= chunk.start and chunk.end < end:
+                while data := stream.read(256 * 1024):
+                    yield data
+            else:
+                for line in stream:
+                    stamp = STAMP.search(line)
+                    if not stamp:
+                        raise ValueError("missing event timestamp")
+                    if start <= int(stamp[1]) < end:
+                        yield line
+
+
+def run_scenarios(source, specs, engine):
+    def feed(writer):
+        with writer:
+            digest = hashlib.sha256()
+            first = None
+            for block in source():
+                if first is None:
+                    first = json.loads(block.split(b"\n", 1)[0])["recv_ts_ms"]
+                digest.update(block)
+                writer.write(block)
+            if first is None:
+                raise ValueError("no events in interval")
+            return digest.hexdigest(), first
+
+    runs = {}
+    identity = None
+    with ThreadPoolExecutor(max_workers=1) as pool:
         for scenario in SCENARIOS:
-            source.seek(0)
-            result = subprocess.run(
-                [engine, "replay-universe", specs, scenario], stdin=source,
-                capture_output=True, check=True, timeout=90, env={},
-            )
+            read, write = os.pipe()
+            with os.fdopen(read, "rb") as reader:
+                sender = pool.submit(feed, os.fdopen(write, "wb"))
+                result = subprocess.run([engine, "replay-universe", specs, scenario], stdin=reader,
+                                        capture_output=True, timeout=SCENARIO_TIMEOUT, env={})
+            observed = sender.result()
+            result.check_returncode()
+            if identity is not None and observed != identity:
+                raise ValueError("archive changed during replay")
+            identity = observed
             runs[scenario] = json.loads(result.stdout)
     with open(engine, "rb") as binary:
         build = hashlib.file_digest(binary, "sha256").hexdigest()
-    return dict(sha256=digest, engine_sha256=build, markets=json.loads(specs), scenarios=runs)
+    return dict(sha256=identity[0], start_ms=identity[1], engine_sha256=build,
+                markets=json.loads(specs), scenarios=runs)
+
+
+def sweep(path, specs, engine=ENGINE):
+    def source():
+        with (gzip.open(path, "rb") if path.suffix == ".gz" else path.open("rb")) as stream:
+            while data := stream.read(256 * 1024):
+                yield data
+    return run_scenarios(source, specs, engine)
+
+
+def replay_range(root, start, end, engine=ENGINE):
+    chunks = select(root, start, end)
+    with gzip.open(chunks[0].path, "rt") as stream:
+        specs = stream.readline().strip()
+    return run_scenarios(lambda: blocks(chunks, start, end, specs), specs, engine)
+
+
+def storage(root):
+    files = [*root.iterdir(), *root.parent.glob("paper.sqlite3*"), *root.parent.glob("models*"),
+             root.parent.parent / "current.json"]
+    sizes = {}
+    for path in files:
+        try:
+            sizes[path] = path.stat().st_size
+        except FileNotFoundError:
+            continue
+    return sizes
+
+
+def archive_status(root):
+    sizes = storage(root)
+    available = ranges(root)
+    return dict(bytes=sum(sizes.values()), budget_bytes=BUDGET, spans=len(available),
+                latest=available[-1] if available else None)
+
+
+def make_room(root):
+    sizes = storage(root)
+    need = sum(sizes.values()) + CHUNK_BYTES + HEADROOM - BUDGET
+    legacy = sorted(p for p in sizes if p.suffix == ".ndjson" or p.name.endswith(".ndjson.gz"))
+    for path in [*legacy, *(c.path for group in spans(root) for c in group)]:
+        if need <= 0:
+            break
+        path.unlink(missing_ok=True)
+        need -= sizes.get(path, 0)
+        if path in legacy:
+            path.with_name(path.name.split(".")[0] + ".specs").unlink(missing_ok=True)
+    return need <= 0 and shutil.disk_usage(root).free >= RESERVE_BYTES + CHUNK_BYTES + MIB
 
 
 class Recorder:
@@ -37,6 +179,8 @@ class Recorder:
         self.lines = queue.Queue(maxsize=1024)
         self.sequence = 0
         self.jobs = queue.Queue(maxsize=1)
+        self.session = time.time_ns()
+        self.next_run = None
         self.thread = threading.Thread(target=self.capture, daemon=True)
         self.thread.start()
         threading.Thread(target=self.research, daemon=True).start()
@@ -48,72 +192,75 @@ class Recorder:
         try:
             self.lines.put_nowait((self.sequence, at, line))
         except queue.Full:
-            pass  # The consumer sees a sequence gap and discards the incomplete segment.
+            pass  # Sequence numbers expose missing inputs even between files.
 
     def capture(self):
         try:
             self.root.parent.mkdir(mode=0o700, exist_ok=True)
             self.root.mkdir(mode=0o700, exist_ok=True)
-            while not self.segment(10 * 60_000):
-                pass
-            while True:
-                self.segment()
+            with (self.root / "capture.lock").open("a") as lock:
+                fcntl.flock(lock, fcntl.LOCK_EX)
+                print("Replay storage free MiB", shutil.disk_usage(self.root).free // MIB, flush=True)
+                while True:
+                    for old in self.root.glob("*.partial"):
+                        if old.name.startswith("capture-") or time.time() - old.stat().st_mtime > 86400:
+                            old.unlink(missing_ok=True)
+                    if not make_room(self.root):
+                        print("Capture paused for storage budget", flush=True)
+                        time.sleep(60)
+                        continue
+                    self.segment()
         except OSError:
             print("Historical capture stopped. Check private storage.", flush=True)
 
-    def segment(self, window_ms=WINDOW_MS):
-        if shutil.disk_usage(self.root).free < 2 * MAX_BYTES:
-            raise OSError("insufficient free space")
+    def segment(self):
         seq, start, line = self.lines.get()
-        at = start
-        tmp = self.root / f"{time.time_ns()}.partial"
-        count = 0
-        with tmp.open("xb") as file:
-            while True:
-                file.write(line)
-                count += 1
-                if file.tell() >= MAX_BYTES or (count > 1 and at - start >= window_ms):
-                    break
-                number, at, line = self.lines.get()
-                if number != seq + count:
-                    tmp.unlink()
-                    print("Historical window discarded after capture gap.", flush=True)
-                    return
-        path = tmp.with_suffix(".ndjson")
-        tmp.replace(path)
-        path.with_suffix(".specs").write_text(self.specs)
-        for old in sorted(self.root.glob("*.ndjson"))[:-6]:
-            old.unlink()
-            old.with_suffix(".specs").unlink(missing_ok=True)
-        for old in sorted(self.root.glob("*.partial")):
-            if time.time() - old.stat().st_mtime > 86400:
-                old.unlink(missing_ok=True)
+        number, at = seq, start
+        tmp = self.root / f"capture-{self.session}.partial"
         try:
-            self.jobs.put_nowait(path)
-        except queue.Full:
-            print("Replay backlog. Window retained for offline review.", flush=True)
-
+            with tmp.open("xb") as raw, gzip.GzipFile(fileobj=raw, mode="wb", compresslevel=4) as tape:
+                tape.write(self.specs.encode() + b"\n")
+                while True:
+                    tape.write(line)
+                    if raw.tell() >= CHUNK_BYTES or at - start >= CHUNK_MS:
+                        break
+                    following, at, line = self.lines.get()
+                    if following != number + 1:
+                        print("Discarded incomplete archive chunk", flush=True)
+                        return False
+                    number = following
+            tmp.replace(self.root / f"{self.session}-{seq}-{number}-{start}-{at}.events.gz")
+        finally:
+            tmp.unlink(missing_ok=True)
+        if self.next_run is None:
+            self.next_run = start + INTERVAL_MS
+        if at >= self.next_run:
+            self.next_run = at + INTERVAL_MS
+            try:
+                self.jobs.put_nowait(at + 1)
+            except queue.Full:
+                print("Replay backlog. Recording continues.", flush=True)
         return True
 
     def research(self):
         while True:
-            path = self.jobs.get()
+            end = self.jobs.get()
             try:
-                result = sweep(path, self.specs)
-                with path.open("rb") as tape:
-                    result["start_ms"] = json.loads(tape.readline())["recv_ts_ms"]
-                tmp = path.with_suffix(".tmp")
+                group = next(g for g in spans(self.root) if g[-1].session == self.session
+                             and g[0].start <= end - 1 <= g[-1].end)
+                # Allow capture to rotate the oldest files while six scenarios stream.
+                start = max(group[0].start, end - WINDOW_MS)
+                if sum(storage(self.root).values()) >= BUDGET * 0.85:
+                    start = max(start, group[len(group) // 5].start)
+                result = replay_range(self.root, start, end)
+                tmp = self.root / f"{time.time_ns()}.tmp"
                 tmp.write_text(json.dumps(result, sort_keys=True))
-                tmp.replace(path.with_suffix(".json"))
+                tmp.replace(tmp.with_suffix(".json"))
                 for old in sorted(self.root.glob("*.json"))[:-180]:
                     old.unlink(missing_ok=True)
-                print("Historical diagnostic", json.dumps({
-                    scenario: [(r["strategy_id"], r["completed_episodes"], r["net_pnl_usd"])
-                               for r in output["strategies"]]
-                    for scenario, output in result["scenarios"].items()
-                }), flush=True)
-            except (OSError, ValueError, subprocess.SubprocessError):
-                print("Historical replay failed. Live portfolios unaffected.", flush=True)
+                print("Completed replay", result["start_ms"], end, flush=True)
+            except (OSError, EOFError, StopIteration, zlib.error, ValueError, subprocess.SubprocessError):
+                print("Historical replay unavailable. Live portfolios unaffected.", flush=True)
 
 
 def summaries(root, ids):
@@ -174,3 +321,29 @@ def audit(scenarios, start, end):
                 flags.append(variant + "_reversal")
         result[key] = flags
     return result
+
+
+def timestamp(value):
+    if value.isdecimal():
+        return int(value)
+    dt = datetime.fromisoformat(value)
+    if dt.tzinfo is None:
+        raise argparse.ArgumentTypeError("include a timezone")
+    return int(dt.timestamp() * 1000)
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description="Query the private US archive, excluding the end timestamp.")
+    commands = parser.add_subparsers(dest="action", required=True)
+    commands.add_parser("ranges")
+    replay = commands.add_parser("replay")
+    replay.add_argument("start", type=timestamp)
+    replay.add_argument("end", type=timestamp)
+    args = parser.parse_args()
+    try:
+        if args.action == "ranges":
+            print(json.dumps(ranges(ROOT)))
+        else:
+            print(json.dumps(replay_range(ROOT, args.start, args.end)))
+    except (OSError, EOFError, ValueError, zlib.error, subprocess.SubprocessError) as error:
+        parser.error(f"Cannot replay requested interval ({type(error).__name__}). Check ranges and archive integrity.")

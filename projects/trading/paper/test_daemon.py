@@ -1,3 +1,4 @@
+import gzip
 import json
 import os
 import subprocess
@@ -139,7 +140,12 @@ class USFeed(unittest.TestCase):
             tape = Path(root) / "sample.ndjson"
             tape.write_text("".join(json.dumps(e) + "\n" for e in events))
             replay = sweep(tape, args, binary)
-            self.assertEqual(replay, sweep(tape, args, binary))
+            compressed = tape.with_suffix(".ndjson.gz")
+            compressed.write_bytes(gzip.compress(tape.read_bytes()))
+            self.assertEqual(replay, sweep(compressed, args, binary))
+            compressed.write_bytes(compressed.read_bytes()[:-6])
+            with self.assertRaises(EOFError):
+                sweep(compressed, args, binary)
             self.assertEqual(list(replay["scenarios"]), list(SCENARIOS))
             for report in replay["scenarios"].values():
                 self.assertEqual(report["source"], "historical")
@@ -322,23 +328,92 @@ class Persistence(unittest.TestCase):
 
 
 class HistoricalCapture(unittest.TestCase):
-    def test_incomplete_segments_are_discarded(self):
+    def recorder(self, root, session=1):
         import queue
-        import tempfile
-        from experiments import Recorder, WINDOW_MS
+        from experiments import Recorder
 
+        recorder = Recorder.__new__(Recorder)
+        recorder.root = Path(root)
+        recorder.specs = '[["TEST",1000,10000]]'
+        recorder.jobs = queue.Queue()
+        recorder.lines = queue.Queue()
+        recorder.session = session
+        recorder.next_run = None
+        return recorder
+
+    def test_capture_gaps_and_restarts_cannot_be_stitched(self):
+        import tempfile
+        from experiments import CHUNK_MS, ranges, select
         with tempfile.TemporaryDirectory() as root:
-            recorder = Recorder.__new__(Recorder)
-            recorder.root = Path(root)
-            recorder.specs = "[]"
-            recorder.jobs = queue.Queue()
-            recorder.lines = queue.Queue()
-            for item in [(1, 0), (3, 5), (4, 10), (5, WINDOW_MS + 10)]:
+            recorder = self.recorder(root)
+            for item in [(1, 0), (3, 5), (4, 10), (5, CHUNK_MS + 10),
+                         (7, CHUNK_MS + 20), (8, 2 * CHUNK_MS + 20)]:
                 recorder.lines.put((*item, str(item[0]).encode() + b"\n"))
+            self.assertFalse(recorder.segment())
+            self.assertTrue(recorder.segment())
+            self.assertTrue(recorder.segment())
+            recorder.session += 1
+            recorder.lines.put((9, 3 * CHUNK_MS, b"9\n"))
+            recorder.lines.put((10, 4 * CHUNK_MS, b"10\n"))
             recorder.segment()
-            self.assertTrue(recorder.jobs.empty())
+            self.assertEqual(len(ranges(Path(root))), 3)
+            for bounds in [(10, 2 * CHUNK_MS), (CHUNK_MS + 20, 4 * CHUNK_MS), (0, 100)]:
+                with self.assertRaises(ValueError):
+                    select(Path(root), *bounds)
+            self.assertFalse(list(Path(root).glob("*.partial")))
+
+    def test_range_across_chunks_matches_exact_continuous_replay(self):
+        import tempfile
+        from experiments import CHUNK_MS, sweep, replay_range
+        binary = os.getenv("ENGINE", str(Path(__file__).resolve().parents[1] / "engine/target/release/trading-engine"))
+        with tempfile.TemporaryDirectory() as root:
+            recorder = self.recorder(root)
+            events = []
+            for seq, ts in enumerate([1, CHUNK_MS + 1, CHUNK_MS + 201, 2 * CHUNK_MS + 201], 1):
+                event = dict(exchange="polymarket_us", market_id="TEST", recv_ts_ms=ts, exchange_ts_ms=ts)
+                if seq == 3:
+                    event.update(kind="trade", price_micros=490000, size_micros=5000000, aggressor_side="sell")
+                else:
+                    event.update(kind="book_snapshot", seq=seq, bids=[dict(price_micros=490000,size_micros=1000000)],
+                                 asks=[dict(price_micros=510000,size_micros=1000000)])
+                events.append(json.dumps(event).encode() + b"\n")
+                recorder.lines.put((seq, ts, events[-1]))
             recorder.segment()
-            self.assertEqual(recorder.jobs.get_nowait().read_bytes(), b"4\n5\n")
+            recorder.segment()
+            tape = Path(root) / "expected.ndjson"
+            tape.write_bytes(b"".join(events[1:3]))
+            result = replay_range(Path(root), CHUNK_MS + 1, 2 * CHUNK_MS + 201, binary)
+            self.assertEqual(result, sweep(tape, recorder.specs, binary))
+            makers = {r["strategy_id"]:r for r in result["scenarios"]["base"]["strategies"]}
+            self.assertEqual(makers["touch-maker"]["fill_count"], 1)
+            with self.assertRaises(ValueError):
+                replay_range(Path(root), 2, CHUNK_MS, binary)
+
+    def test_budget_counts_ledger_and_reports_and_evicts_oldest_recordings(self):
+        import tempfile
+        from types import SimpleNamespace
+        from unittest.mock import patch
+        from experiments import make_room, RESERVE_BYTES, CHUNK_BYTES, HEADROOM
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory) / "private" / "experiments"
+            root.mkdir(parents=True)
+            ledger = root.parent / "paper.sqlite3"
+            ledger.write_bytes(b"L" * 100)
+            report = root / "1.json"
+            report.write_bytes(b"{}")
+            legacy = root / "0.ndjson"
+            legacy.write_bytes(b"x" * 100)
+            old, new = [root / f"1-{n}-{n}-{n}-{n}.events.gz" for n in (1, 2)]
+            old.write_bytes(b"a" * 100)
+            new.write_bytes(b"b" * 100)
+            with patch("experiments.shutil.disk_usage", return_value=SimpleNamespace(free=RESERVE_BYTES)):
+                self.assertFalse(make_room(root))
+            with patch("experiments.BUDGET", CHUNK_BYTES + HEADROOM + 202):
+                self.assertTrue(make_room(root))
+            self.assertFalse(legacy.exists())
+            self.assertFalse(old.exists())
+            self.assertTrue(new.exists() and ledger.exists() and report.exists())
 
     def test_summary_excludes_private_fields_and_damaged_reports(self):
         import tempfile
