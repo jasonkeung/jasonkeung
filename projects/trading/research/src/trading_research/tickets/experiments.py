@@ -9,7 +9,7 @@ from dataclasses import asdict, replace
 from datetime import timedelta
 
 from . import store
-from .engine import Costs, Engine, Rules
+from .engine import ORDER_MINUTES, Costs, Engine, Rules
 from .feed import instant
 from .strategies import ACTIVE
 
@@ -32,7 +32,8 @@ def evaluate(frames, costs, rules=Rules()):
     count = confirmed = 0
     events = set()
     for raw in frames:
-        frame = replace(store.unpack(raw), clock_retired=False, active=ACTIVE)  # Keep timing as an offline control.
+        # Test current execution rules on historical inputs. Exact replay preserves recorded deadlines.
+        frame = replace(store.unpack(raw), clock_retired=False, active=ACTIVE, order_minutes=ORDER_MINUTES)
         if any(book.observed > frame.at for book in frame.books):
             raise ValueError("future observation in replay")
         digest.update(raw.encode() + b"\n")

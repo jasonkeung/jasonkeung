@@ -92,7 +92,7 @@ def test_fee_rounding_delayed_round_trip_and_payout():
         frame(0.5, start=START + HOUR),
         frame(0.5, qty=0),
         frame(0.5, bid=10000),
-        frame(1),
+        frame(1 + 1 / 3600),
     ],
 )
 def test_no_phantom_fill(later):
@@ -482,3 +482,30 @@ def test_entry_diagnostics_count_only_fresh_distinct_observations():
     assert engine.diagnostics("confirmed")["confirmed"] == 0
     engine.advance(BASE + HOUR)
     assert engine.diagnostics("pressure")["fresh"] == 0
+
+
+def test_hour_window_quantity_only_fills_and_stale_marks():
+    engine = Engine(FEES)
+    engine.step(frame(qty=2))
+    engine.step(frame(1, qty=1))
+    assert engine.reports()["clock"]["bought"] == 1
+    engine.advance(BASE + 1.75 * HOUR)
+    assert engine.reports()["clock"]["pnl"] == -FEES.buy(10000)
+    sell = frame(25, bid=13000, ask=14000)
+    engine.step(sell)
+    later = frame(26, bid=13000, ask=14000)
+    engine.step(replace(later, books=(replace(later.books[0], bid_qty=1),)))
+    assert engine.reports()["clock"]["sold"] == 1
+
+
+def test_recorded_order_window_survives_restart():
+    from dataclasses import asdict
+
+    for legacy in (True, False):
+        data = asdict(frame())
+        if legacy:
+            del data["order_minutes"]
+        engine = Engine(FEES)
+        engine.step(store.unpack(json.dumps(data, default=datetime.isoformat)))
+        engine.step(frame(0.75))
+        assert engine.reports()["clock"]["bought"] == int(not legacy)

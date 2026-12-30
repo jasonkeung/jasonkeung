@@ -7,6 +7,7 @@ from datetime import datetime, timedelta
 from .strategies import ACTIVE, SIGNALS
 
 HOUR = timedelta(hours=1)
+ORDER_MINUTES = 60
 STARTING_CASH = 100_000
 STRATEGIES = ("cash", "clock", *SIGNALS)
 if (
@@ -96,6 +97,8 @@ class Frame:
     changed: tuple[str, ...] | None = None
     clock_retired: bool = False
     active: tuple[str, ...] = ("pressure", "confirmed")  # Legacy frames predate roster tracking.
+    # Older recordings used the quote freshness limit for pending orders too.
+    order_minutes: int | None = ORDER_MINUTES
 
 
 @dataclass(frozen=True)
@@ -105,6 +108,7 @@ class Order:
     side: str
     limit: int
     reason: str
+    expires_at: datetime
 
 
 @dataclass(frozen=True)
@@ -177,7 +181,7 @@ class Engine:
                     del p.payouts[event]
                     self.journal.append((p.name, event, "", "release", amount, 0, "payout"))
             for event, order in list(p.orders.items()):
-                if now >= self.starts[event] or now - order.at > self.rules.fresh:
+                if now >= self.starts[event] or now > order.expires_at:
                     self.cancel(p, event, "expired" if now >= self.starts[event] else "timeout")
             for event, ticket in list(p.inventory.items()):
                 if now >= self.starts[event]:
@@ -310,6 +314,7 @@ class Engine:
             self.journal.append((p.name, event, tier, order.side, price, fee, order.reason))
             return
 
+        lifetime = self.rules.fresh if frame.order_minutes is None else timedelta(minutes=frame.order_minutes)
         if ticket:
             if ticket.tier != tier or now < ticket.at + self.rules.transfer_hours * HOUR or not sell:
                 return
@@ -321,7 +326,7 @@ class Engine:
                 reason = "stop"
             else:
                 return
-            order = Order(tier, now, "sell", book.bid, reason)
+            order = Order(tier, now, "sell", book.bid, reason, now + lifetime)
         else:
             if (
                 p.name == "cash"
@@ -337,7 +342,7 @@ class Engine:
             reserved = sum(costs.buy(o.limit) for o in p.orders.values() if o.side == "buy")
             if buy > min(self.rules.max_cost_cents, p.cash - reserved) or sell * 100 < buy * self.rules.coverage_pct:
                 return
-            order = Order(tier, now, "buy", book.ask, p.name)
+            order = Order(tier, now, "buy", book.ask, p.name, now + lifetime)
         p.orders[event] = order
         self.journal.append((p.name, event, tier, "submit_" + order.side, order.limit, 0, order.reason))
 
