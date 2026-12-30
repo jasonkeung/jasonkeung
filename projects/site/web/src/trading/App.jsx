@@ -208,6 +208,28 @@ export default function Trading() {
   return <Venue key={String(ticket)} ticket={ticket} />;
 }
 
+const captureLabels = new Map([
+  ['off', 'US feed recording is off.'],
+  ['starting', 'US feed recording is starting.'],
+  ['recording', 'Timed US feed recording is active.'],
+  ['storage_limit', 'US feed recording stopped at the storage limit.'],
+  ['error', 'US feed recording failed.'],
+]);
+
+function ArchiveStatus({ archive }) {
+  const { bytes, budget_bytes: budget, latest } = archive;
+  const start = latest?.start_ms;
+  const end = latest?.end_exclusive_ms;
+  return <p>
+    {captureLabels.get(archive.capture) ?? 'US feed recording status unavailable.'}
+    {validTime(start) && validTime(end) && end > start
+      ? ` Latest saved interval from ${new Date(start).toLocaleString()} through ${new Date(end - 1).toLocaleString()}.`
+      : archive.spans === 0 && ' No saved replay intervals.'}
+    {Number.isSafeInteger(bytes) && Number.isSafeInteger(budget) &&
+      ` Total paper storage is ${Math.ceil(bytes / 1e6)} MB. Recording budget is ${budget / 1e6} MB.`}
+  </p>;
+}
+
 function Venue({ ticket }) {
   const { status, data } = useFeed(ticket);
   const stale = data && Date.now() - data.as_of_ms > (ticket ? 1800000 : 120000);
@@ -239,11 +261,7 @@ function Venue({ ticket }) {
         {Number.isSafeInteger(data?.fresh_markets) && Number.isSafeInteger(data?.market_count) &&
           <p>{data.fresh_markets} of {data.market_count} markets updated within 10 seconds of this snapshot.</p>}
         {data.feed && <p>US trade messages this session · {data.feed.received ?? 0} received · {data.feed.routed ?? 0} routed · {data.feed.without_book ?? 0} without a fresh book · {data.feed.invalid_trade ?? 0} invalid or delayed. {data.feed.gaps ?? 0} book gaps · {data.feed.invalid_book ?? 0} invalid or delayed books.</p>}
-        {Number.isSafeInteger(data.archive?.bytes) && Number.isSafeInteger(data.archive?.budget_bytes) &&
-          <p>Polymarket storage · {Math.ceil(data.archive.bytes / 1e6)} of {data.archive.budget_bytes / 1e6} MB.
-            {validTime(data.archive.latest?.start_ms) && validTime(data.archive.latest?.end_exclusive_ms)
-              ? ` Latest continuous recording covers ${Math.floor((data.archive.latest.end_exclusive_ms - data.archive.latest.start_ms) / 60000)} minutes through ${new Date(data.archive.latest.end_exclusive_ms - 1).toLocaleString()}.`
-              : ' Waiting for the first recording.'}</p>}
+        {!ticket && data.archive && <ArchiveStatus archive={data.archive} />}
         {validTime(data?.started_ms) && <p>Session started {new Date(data.started_ms).toLocaleString()}.</p>}
       </details>}
     </main>

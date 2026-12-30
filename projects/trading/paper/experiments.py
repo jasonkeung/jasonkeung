@@ -1,4 +1,4 @@
-"""One private, time-indexed archive of the normalized US feed."""
+"""On-demand capture and replay of the normalized US feed."""
 
 import argparse
 import fcntl
@@ -26,6 +26,7 @@ MIB = 1024 * 1024
 BUDGET = 10_000_000_000
 CHUNK_BYTES = 16 * MIB
 CHUNK_MS = 120_000
+MAX_CAPTURE_MINUTES = 60
 HEADROOM = 16 * MIB
 RESERVE_BYTES = 2048 * MIB
 SCENARIO_TIMEOUT = 900
@@ -144,8 +145,11 @@ def replay_range(root, start, end, engine=ENGINE):
 
 
 def storage(root):
-    files = [*root.iterdir(), *root.parent.glob("paper.sqlite3*"), *root.parent.glob("models*"),
-             root.parent.parent / "current.json"]
+    files = [*root.parent.glob("paper.sqlite3*"), *root.parent.glob("models*"), root.parent.parent / "current.json"]
+    try:
+        files.extend(root.iterdir())
+    except FileNotFoundError:
+        pass
     sizes = {}
     for path in files:
         try:
@@ -162,31 +166,72 @@ def archive_status(root):
                 latest=available[-1] if available else None)
 
 
-def make_room(root):
-    sizes = storage(root)
-    need = sum(sizes.values()) + CHUNK_BYTES + HEADROOM - BUDGET
-    legacy = sorted(p for p in sizes if p.suffix == ".ndjson" or p.name.endswith(".ndjson.gz"))
-    for path in [*legacy, *(c.path for group in spans(root) for c in group)]:
-        if need <= 0:
-            break
-        path.unlink(missing_ok=True)
-        need -= sizes.get(path, 0)
-        if path in legacy:
-            path.with_name(path.name.split(".")[0] + ".specs").unlink(missing_ok=True)
-    return need <= 0 and shutil.disk_usage(root).free >= RESERVE_BYTES + CHUNK_BYTES + MIB
+def has_room(root):
+    return (sum(storage(root).values()) + CHUNK_BYTES + HEADROOM <= BUDGET
+            and shutil.disk_usage(root).free >= RESERVE_BYTES + CHUNK_BYTES + MIB)
+
+
+def request_capture(root, minutes):
+    if not 1 <= minutes <= MAX_CAPTURE_MINUTES:
+        raise ValueError(f"capture requires 1 to {MAX_CAPTURE_MINUTES} minutes")
+    root.mkdir(mode=0o700, exist_ok=True)
+    until = time.time_ns() // 1_000_000 + minutes * 60_000
+    (root / f"capture-{until}.request").touch(mode=0o600, exist_ok=False)
+    return until
+
+
+class Capture:
+    """Consume one-shot requests on dashboard updates, outside the feed loop."""
+
+    def __init__(self, root, specs):
+        self.root = root
+        self.specs = specs
+        self.recorder = None
+        self.state = "off"
+
+    def poll(self):
+        if self.recorder and not self.recorder.thread.is_alive():
+            self.state = self.recorder.state
+            self.recorder = None
+        for path in self.root.glob("capture-*.request"):
+            match = re.fullmatch(r"capture-([0-9]{13})\.request", path.name)
+            if not match:
+                continue
+            try:
+                path.unlink()
+            except FileNotFoundError:
+                continue
+            until = int(match[1])
+            remaining = until - time.time_ns() // 1_000_000
+            if self.recorder is None and 0 < remaining <= MAX_CAPTURE_MINUTES * 60_000:
+                self.recorder = Recorder(self.root, self.specs, until, remaining)
+        return self.recorder.state if self.recorder else self.state
+
+    def offer(self, at, line):
+        recorder = self.recorder
+        if recorder is not None:
+            recorder.offer(at, line)
 
 
 class Recorder:
-    def __init__(self, directory, specs):
+    def __init__(self, directory, specs, until, remaining):
+        self.until = until
+        self.deadline = time.monotonic() + remaining / 1000
         self.root = directory
         self.specs = specs
         self.lines = queue.Queue(maxsize=1024)
+        self.state = "starting"
         self.sequence = 0
         self.session = time.time_ns()
         self.thread = threading.Thread(target=self.capture, daemon=True)
-        self.thread.start()
+        try:
+            self.thread.start()
+        except RuntimeError:
+            self.state = "error"
 
     def offer(self, at, line):
+        if at >= self.until or time.monotonic() >= self.deadline:
+            return
         self.sequence += 1
         if len(line) > 65536 or not self.thread.is_alive():
             return
@@ -197,25 +242,27 @@ class Recorder:
 
     def capture(self):
         try:
-            self.root.parent.mkdir(mode=0o700, exist_ok=True)
-            self.root.mkdir(mode=0o700, exist_ok=True)
             with (self.root / "capture.lock").open("a") as lock:
-                fcntl.flock(lock, fcntl.LOCK_EX)
-                print("Replay storage free MiB", shutil.disk_usage(self.root).free // MIB, flush=True)
-                while True:
-                    for old in self.root.glob("*.partial"):
-                        if old.name.startswith("capture-") or time.time() - old.stat().st_mtime > 86400:
-                            old.unlink(missing_ok=True)
-                    if not make_room(self.root):
-                        print("Capture paused for storage budget", flush=True)
-                        time.sleep(60)
-                        continue
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                while time.monotonic() < self.deadline:
+                    if not has_room(self.root):
+                        self.state = "storage_limit"
+                        return
+                    self.state = "recording"
                     self.segment()
+        except queue.Empty:
+            pass
         except OSError:
-            print("Historical capture stopped. Check private storage.", flush=True)
+            self.state = "error"
+            print("Historical capture stopped. Check private storage and writer lock.", flush=True)
+            return
+        self.state = "off"
+
+    def next_line(self):
+        return self.lines.get(timeout=max(0, self.deadline - time.monotonic()))
 
     def segment(self):
-        seq, start, line = self.lines.get()
+        seq, start, line = self.next_line()
         number, at = seq, start
         tmp = self.root / f"capture-{self.session}.partial"
         try:
@@ -225,7 +272,10 @@ class Recorder:
                     tape.write(line)
                     if raw.tell() >= CHUNK_BYTES or at - start >= CHUNK_MS:
                         break
-                    following, at, line = self.lines.get()
+                    try:
+                        following, at, line = self.next_line()
+                    except queue.Empty:
+                        break
                     if following != number + 1:
                         print("Discarded incomplete archive chunk", flush=True)
                         return False
@@ -244,9 +294,6 @@ def save_report(root, result):
         tmp.replace(tmp.with_suffix(".json"))
     finally:
         tmp.unlink(missing_ok=True)
-    if root == ROOT:
-        for old in sorted(p for p in root.glob("*.json") if p.stem.isdecimal())[:-180]:
-            old.unlink(missing_ok=True)
 
 
 def summaries(root, ids):
@@ -324,6 +371,8 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description="Query the private US archive, excluding the end timestamp.")
     parser.add_argument("--archive", type=Path, default=ROOT, help="directory containing private .events.gz files")
     commands = parser.add_subparsers(dest="action", required=True)
+    capture = commands.add_parser("capture", help="request a timed recording from the running US paper daemon")
+    capture.add_argument("minutes", type=int)
     commands.add_parser("ranges")
     events = commands.add_parser("events", help="stream normalized NDJSON without starting the engine")
     replay = commands.add_parser("replay", help="run a research experiment on demand")
@@ -333,6 +382,12 @@ if __name__ == "__main__":
     replay.add_argument("--engine", default=ENGINE, help="path to the candidate trading-engine binary")
     replay.add_argument("--save-report", action="store_true", help="save a report for the dashboard in the archive")
     args = parser.parse_args()
+    if args.action == "capture":
+        try:
+            print(json.dumps(dict(requested_until_ms=request_capture(args.archive, args.minutes))))
+        except (OSError, ValueError) as error:
+            parser.error(str(error))
+        sys.exit()
     if not args.archive.is_dir():
         parser.error("archive directory unavailable")
     try:

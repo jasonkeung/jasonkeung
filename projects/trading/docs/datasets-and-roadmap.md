@@ -12,19 +12,15 @@
 | **Joseph3222 (`Joseph3222/polymarket-orderbook`)** | Polymarket Int'l | Raw WS stream (~1.18 TB) + 1-min L2 snapshots (~192 GB), daily Parquet | Feb 22 – Aug 10, 2026 (164 days) | Free (`CC BY 4.0`, mirrors `pmxt`) | **Significant data quality traps:** Jun 12–17 missing; Feb 22–Apr 12 only ~50% of markets; 5–15% hourly drops; **1s timestamp resolution causes 10–15% crossed books in naive replays.** Use via DuckDB remote streaming with crossed-book guards, not for sub-second HFT. |
 | **TrevorJS (`TrevorJS/kalshi-trades`)** | Kalshi | Cleaned trade history (Parquet) | Historical through Jan 2026 | Free (`CC BY 4.0`) | Useful secondary trade archive; no L2 books. |
 | **Kalshi Native Historical API (`/historical/*`)** | Kalshi | Settled markets, trades, candlesticks | Full history past `/historical/cutoff` | Free (public/API) | Good for metadata & resolution verification; no historical L2 book deltas. |
-| **Self-Recorded Synchronized Live Feed (Our VPS)** | Kalshi + Polymarket US + Polymarket Int'l | Full tick L2 + trades with synchronized local NTP `recvTsMs` + `exchangeTsMs` | Starting immediately | **$0 incremental** on `jason-vps` | **Gold standard for cross-exchange lead-lag.** Third-party archives rarely share clock synchronization across all 3 venues simultaneously. Recording 50–150 matched markets in Zstd Parquet uses ~50–200 MB/day. |
+| **Optional private US recording** | Polymarket US | Normalized books, trades and status events from subscribed markets | Closed intervals only | Existing storage budget | Operator-requested execution studies. Scheduled reviewers use public sources. |
 
 ---
 
-## 2. Storage & Compute Plan ($0 Incremental Budget)
+## 2. Storage and compute
 
-Never download 1.4 TB onto an 8 GB RAM / modest-disk OVH VPS:
-1. **Remote Parquet Partition Pruning with DuckDB (`httpfs`):** Query Hugging Face / R2 Parquet files remotely, filtering by `market_slug` / `date` so only the needed row groups (~10–50 MB per experiment) download over HTTP range requests.
-2. **Curated Research Universe:** Select **20–50 matched liquid + mid-tier markets** across 4 categories (economics/Fed, weather, politics, sports) rather than ingesting all 250k markets.
-3. **Local Workstation for Heavy Backtests, `jason-vps` for Live Recording + Paper Engine:**
-   - `jason-vps` (via Coolify): Runs the lightweight TypeScript live recorder & 20-strategy paper engine (<1 GB RAM, Zstd-compressed hourly Parquet rotation, 14-day rolling retention locally + optional archive to existing Cloudflare R2 bucket if desired).
-   - Local machine: Runs DuckDB queries, Python/Jupyter statistical notebooks, and multi-day historical replay sweeps.
-4. **SQLite Experiment Registry:** Store every strategy config, parameter hash, dataset slice, trial count (for Deflated Sharpe!), and summary metric in a local SQLite database (`data/experiments.sqlite`).
+Start with the [public US data guide](../README.md#polymarket-us). Screen selected symbols and dates with display prices, Time & Sales and daily reports. International data provides read-only signals. Use isolated temporary scratch for downloads and offline experiments. Keep the sources, coverage limits, trial counts and evidence in strategy journals.
+
+The VPS runs live paper trading, saves results and model checkpoints, and serves the dashboard. US recording is off by default. Authorized operators can request a short recording for a specific queue study. Historical replay runs on demand. Forward-test maker fills against live books and prints.
 
 ---
 
@@ -40,10 +36,9 @@ Never download 1.4 TB onto an 8 GB RAM / modest-disk OVH VPS:
   - Python DuckDB Parquet-to-NDJSON bridge (querying Parquet directly without DB import), SQLite experiment registry, Gate A/B statistical evaluator, and keyless read-only public REST snapshotter.
   - Full Rust (`cargo test` + `clippy`) & Python (`pytest` + `ruff`) suite wired into monorepo CI.
 
-### Phase 1 — Live WebSocket `MarketEventSource` & Synchronized Recorder (Weeks 1–2)
-- Validate DuckDB Parquet bridge against real `pmdata.dev` (Polymarket US + Int'l, first ~100 of 600 free downloads), `KalshiEye/kalshi-order-book-sample`, and `Synpath` Kalshi tick L2 history.
-- Add `tokio-tungstenite` WebSocket `MarketEventSource` to the Rust binary and deploy a **read-only live recorder** on `jason-vps` (via Coolify) capturing synchronized `exchange_ts_ms` + `recv_ts_ms` across Kalshi, Polymarket US (dedicated $0-balance API key), and Polymarket International for 30–100 manually verified matched market pairs.
-- **Exit Gate:** Deterministic Rust replay reproduces 100% of a real `KalshiEye` / `PMData` day with zero accounting drift and verified cross-venue clock offset (<50ms NTP drift).
+### Phase 1 — Signal and execution data checks
+- Compare public prices with trade activity and daily aggregates on selected days. Verify contract identity and source clocks.
+- For a queue study, check the exact coverage of any authorized US capture. Validate replay against the same normalized events and document missing inputs before interpreting simulated fills.
 
 ### Phase 2 — Cross-Exchange Lead-Lag Empirical Study (Weeks 3–4)
 - Measure empirical price discovery in Python/DuckDB before writing complex execution code:

@@ -392,7 +392,8 @@ def public_instrument(event, slugs):
 
 
 class Archive:
-    def __init__(self, path, started):
+    def __init__(self, path, started, capture=None):
+        self.capture = capture
         self.path = path
         self.started = started
         self.slugs = set()
@@ -496,17 +497,20 @@ class Archive:
                 db.commit()
                 from experiments import archive_status, summaries
                 root = self.db.parent / "experiments"
+                if self.capture is not None:
+                    try:
+                        data["archive"] = {"capture": self.capture.poll(), **archive_status(root)}
+                    except OSError:
+                        data["archive"] = {"capture": "unavailable"}
                 try:
-                    if "feed" in data and root.is_dir():
-                        data["archive"] = archive_status(root)
                     data["backtests"] = summaries(root, {r["strategy_id"] for r in data["strategies"]})
                 except OSError:
                     data["backtests"] = []
                 publish(self.path, json.dumps(data).encode())
 
 
-async def output(stream, path, stats=None):
-    archive = Archive(path, now())
+async def output(stream, path, stats=None, capture=None):
+    archive = Archive(path, now(), capture)
     while line := await stream.readline():
         record = json.loads(line)
         if stats is not None and "strategies" in record:
@@ -526,25 +530,25 @@ def kalshi_config():
     return Book(ticker), key, ["paper-kalshi", ticker]
 
 
-async def main():
+async def main(data=Path("/data"), binary="/app/trading-engine"):
     venue = os.getenv("PAPER_VENUE", "polymarket_us")
     book, key, args = {"kalshi": kalshi_config, "polymarket_us": polymarket_config}[venue]()
     engine = await asyncio.create_subprocess_exec(
-        "/app/trading-engine",
+        binary,
         *args,
-        env={"PAPER_ARCHIVE": "1", "PAPER_MODELS": "/data/private/models-v1.json"},
+        env={"PAPER_ARCHIVE": "1", "PAPER_MODELS": str(data / "private/models-v1.json")},
         stdin=asyncio.subprocess.PIPE,
         stdout=asyncio.subprocess.PIPE,
         limit=1024 * 1024,
     )
     async with asyncio.TaskGroup() as tasks:
-        recorder = None
+        capture = stats = None
         if venue == "polymarket_us":
-            from experiments import Recorder
-            recorder = Recorder(Path("/data/private/experiments"), args[1])
-        stats = defaultdict(int) if recorder else None
-        tasks.create_task(pump(engine.stdin, book, key, recorder, stats))
-        tasks.create_task(output(engine.stdout, Path("/data/current.json"), stats))
+            from experiments import Capture
+            stats = defaultdict(int)
+            capture = Capture(data / "private/experiments", args[1])
+        tasks.create_task(pump(engine.stdin, book, key, capture, stats))
+        tasks.create_task(output(engine.stdout, data / "current.json", stats, capture))
 
 
 if __name__ == "__main__":

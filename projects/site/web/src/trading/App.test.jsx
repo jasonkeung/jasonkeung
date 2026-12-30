@@ -138,6 +138,26 @@ it('inspects actual fills by time and leaves limit orders off the return curve',
   expect(chart.getByText('0%')).toBeVisible();
 });
 
+it.each([
+  ['off', 'US feed recording is off.', false],
+  ['off', 'US feed recording is off.', true],
+  ['recording', 'Timed US feed recording is active.', false],
+  ['storage_limit', 'US feed recording stopped at the storage limit.', true],
+  [undefined, 'US feed recording status unavailable.', true],
+])('distinguishes capture status %s from saved intervals (%s, retained %s)', async (capture, label, retained) => {
+  const latest = retained ? { start_ms: 1000, end_exclusive_ms: 2000 } : null;
+  const archive = { capture, latest, spans: retained ? 1 : 0, bytes: 1500000, budget_bytes: 10e9 };
+  const feed = { received: 10, routed: 7 };
+  open(vi.fn().mockResolvedValue({ ok: true, json: async () => ({ ...paper, feed, archive }) }));
+  fireEvent.click(await screen.findByText('Feed details'));
+  expect(screen.getByText(/10 received/)).toBeVisible();
+  const status = screen.getByText(/Total paper storage/);
+  expect(status).toBeVisible();
+  expect(status).toHaveTextContent(label);
+  expect(status).toHaveTextContent(retained ? 'Latest saved interval' : 'No saved replay intervals');
+  expect(status).toHaveTextContent('2 MB. Recording budget is 10000 MB.');
+});
+
 it('keeps historical scenarios and audit flags scoped to the selected strategy', async () => {
   const [first, second] = paper.strategies;
   const backtests = [null, { start_ms: null, end_ms: Date.now(), scenarios: {
