@@ -148,3 +148,25 @@ Hypothesis: Use a two-minute movement forecast to filter short-lived noise when 
 Experiment/test outcome: No fills to assess. Compare with the 30-second maker after both models warm up.
 
 The preceding review left a template token in the hypothesis. This note corrects it. Use started_ms for future session comparisons. No strategy change. Reviewed revision 8c0bc98.
+
+## 2026-12-30T20:35:10Z — reviewer run at main b0f43a88177fbcf11578fabc644aef0d0276304c
+
+Strategy-specific hypothesis: use a two-minute movement forecast to filter noise before setting quote width. The expected advantage is fewer toxic fills. The failure mode is lagging abrupt repricing and carrying stale quotes.
+
+Current result: 25 completed episodes, 129 fills, 21,140 submitted orders, 1,229 training samples, net P&L -$10.0492, fees $0, max drawdown 1.1291%. Diagnostics show ready=10, eligible=462, resting=27, ahead=231,238.05, front=4 and canceled=20,998.
+
+Five checks. (1) Liquidity demand would pay the spread, but persistence and capacity are unknown. (2) ±10% perturbations are unresolved because the windows are short, sparse and include cost sensitivity and parameter reversals. (3) It trails inventory-mm and does not demonstrate survival under worse fills, higher costs, slower latency or expiry. (4) Leakage risks include label timing, stale forecasts, close outcomes, selection, duplicate fills and inventory marks. (5) Reject after a failed unseen holdout, failed perturbation, or failure to reach the independent-event and episode minimum by deadline.
+
+Experiment/test outcome: Retain as exploratory with no code change. It trails both inventory-mm and adaptive-30s in this session. Next test compares 2-minute and 30-second forecasts on identical disjoint events with an embargo and queue-aware markouts.
+Session boundary: started_ms=1798653547667 (2026-12-30T17:59:07Z); as_of_ms=1798662910598; source=paper; fresh_markets=8/32. This is a new session, so cumulative totals are not compared with the prior session. Paper capital is $1,000 per strategy. The feed reports completed_episodes, not a separate completed-round-trip field.
+
+Backtests reviewed: six overlapping paper windows from 2026-12-30T02:23:09Z through 03:32:59Z, with base, slow, probabilistic, optimistic, param_minus and param_plus scenarios. Their audit flags include short_or_unknown_window, sparse_closes, nonpositive, cost_sensitive, slow_reversal, parameter reversals and inspect_profit. They are exploratory and are not combined. Tickets benchmark reviewed separately from 2026-12-29T20:00:57Z through 2026-12-30T12:00:58Z with 37 usable books, 0 confirmed frames and inconclusive stress checks. No ticket files were edited.
+
+Public listing discovery returned 30 unique open, active, non-closed, non-archived IDs across offsets 0, 10 and 20, ordered by creation time. Sampled creation metadata runs from 2026-12-30T20:35:23Z to 20:31:53Z. Interesting candidates were newly created EPL goal thresholds and college-basketball spread thresholds. Creation time is metadata, not trading start. Coverage is partial to the first 30 results.
+
+Research lead: a public queue-position write-up argues that queue share and adverse selection can dominate apparent maker quality, while an academic market-making study frames quoting as a tradeoff between queue clearing and adverse selection. These are external leads, not evidence for this system. See https://leolabs.me/blog/pm-maker-queue-position/en/ and https://dash.harvard.edu/entities/publication/8600d0df-2b18-41ac-b75c-5fc15c2495fa.
+
+Validation plan: freeze revision b0f43a88177fbcf11578fabc644aef0d0276304c, inputs, comparator and rejection rule. Use chronological train, validation and one unseen holdout split by underlying event, with an embargo covering the position lifecycle. Use queue-aware conservative fills, higher-cost and slower-latency scenarios. Reject if the unseen holdout is nonpositive after costs, either one-at-a-time ±10% signal perturbation is inconclusive or negative, or the predeclared independent-event and completed-episode minimum is not reached by the deadline. Historical windows were already visible and cannot be blinded, so all conclusions remain exploratory.
+
+Data limitations: public aggregate feeds do not expose separate round trips, sales, expiries or unresolved-inventory fields for every strategy. Correlated contracts, warmup, short windows, missing queue depth in external sources and audit flags prevent an edge claim.
+Pending question: whether the longer horizon reduces adverse selection after the same execution model. Decision: no PR, no merge. PR/SHA: none.
