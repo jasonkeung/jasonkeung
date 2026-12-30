@@ -335,10 +335,8 @@ class HistoricalCapture(unittest.TestCase):
         recorder = Recorder.__new__(Recorder)
         recorder.root = Path(root)
         recorder.specs = '[["TEST",1000,10000]]'
-        recorder.jobs = queue.Queue()
         recorder.lines = queue.Queue()
         recorder.session = session
-        recorder.next_run = None
         return recorder
 
     def test_capture_gaps_and_restarts_cannot_be_stitched(self):
@@ -384,6 +382,19 @@ class HistoricalCapture(unittest.TestCase):
             tape.write_bytes(b"".join(events[1:3]))
             result = replay_range(Path(root), CHUNK_MS + 1, 2 * CHUNK_MS + 201, binary)
             self.assertEqual(result, sweep(tape, recorder.specs, binary))
+            import sys
+            from experiments import summaries
+
+            cli = [sys.executable, str(Path(__file__).with_name("experiments.py")), "--archive", root]
+            bounds = [str(CHUNK_MS + 1), str(2 * CHUNK_MS + 201)]
+            self.assertEqual(subprocess.check_output([*cli, "events", *bounds]), tape.read_bytes())
+            command = [*cli, "replay", *bounds, "--engine", binary]
+            self.assertEqual(json.loads(subprocess.check_output(command)), result)
+            self.assertEqual(summaries(Path(root), {"touch-maker"}), [])
+            subprocess.check_output([*command, "--save-report"])
+            saved, = summaries(Path(root), {"touch-maker"})
+            self.assertEqual(saved["start_ms"], CHUNK_MS + 1)
+            self.assertGreater(saved["saved_ms"], saved["end_ms"])
             makers = {r["strategy_id"]:r for r in result["scenarios"]["base"]["strategies"]}
             self.assertEqual(makers["touch-maker"]["fill_count"], 1)
             with self.assertRaises(ValueError):

@@ -146,6 +146,8 @@ it('keeps historical scenarios and audit flags scoped to the selected strategy',
   }, audit: { [first.strategy_id]: ['sparse_closes', 'slow_reversal'] } }];
   open(vi.fn().mockResolvedValue({ ok: true, json: async () => ({ ...paper, strategies: [first, second], backtests }) }));
   expect(await screen.findByText(/Unknown start/)).toBeVisible();
+  expect(screen.getByText(/US backtests run on demand/)).toBeVisible();
+  expect(screen.getByText('No saved run')).toBeVisible();
   expect(screen.getAllByText('+$20.00')).toHaveLength(2);
   expect(screen.getByText('-$10.00')).toBeVisible();
   expect(screen.getByText(/Higher latency erases profit/)).toBeVisible();
@@ -200,4 +202,15 @@ it('distinguishes a blocked maker queue from a completed zero-fill replay', asyn
   expect(screen.getByText(/Waiting for a trade at or through/)).toBeVisible();
   expect(within(screen.getByRole('rowheader', { name: /Adaptive maker/ })).getByText('$0.00')).toBeVisible();
   expect(screen.queryByText('Pending')).toBeNull();
+});
+
+it('shows the last saved experiment even when it uses older market data', async () => {
+  const first = paper.strategies[0];
+  const report = (end_ms, net_pnl_usd) => ({
+    end_ms, scenarios: { base: { [first.strategy_id]: { net_pnl_usd } } },
+  });
+  const backtests = [report(3000, 77), { ...report(1000, 42), saved_ms: 4000 }];
+  open(vi.fn().mockResolvedValue({ ok: true, json: async () => ({ ...paper, strategies: [first], backtests }) }));
+  expect(await screen.findByText(/Saved .* UTC/)).toBeVisible();
+  expect(within(screen.getByRole('rowheader', { name: /Lead–lag maker/ })).getByText('+$42.00')).toBeVisible();
 });

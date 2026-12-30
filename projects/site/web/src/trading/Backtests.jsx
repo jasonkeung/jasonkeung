@@ -27,6 +27,7 @@ function Window({ report, id, ticket }) {
   const rows = [...scenarios].filter(([key]) => Object.hasOwn(report.scenarios, key));
   return <article className="mt-4">
     <h4 className="font-bold">{validTime(report.start_ms) ? date.format(report.start_ms) : 'Unknown start'} to {date.format(report.end_ms)} UTC</h4>
+    {!ticket && validTime(report.saved_ms) && <p className="text-sm text-(--text-secondary)">Saved {date.format(report.saved_ms)} UTC</p>}
     {ticket && <p className="text-sm text-(--text-secondary)">
       {Number.isSafeInteger(report.events) && `${report.events} events. `}
       {Number.isSafeInteger(report.frames) && `${report.frames} observations. `}
@@ -65,13 +66,13 @@ function results(reports, id, ticket) {
   return (Array.isArray(reports) ? reports : []).filter(report =>
     validTime(report?.end_ms) && (report.start_ms == null || (validTime(report.start_ms) && report.start_ms <= report.end_ms)) &&
     [...scenarios.keys()].some(key => Number.isFinite(report.scenarios?.[key]?.[id]?.[ticket ? 'pnl_usd' : 'net_pnl_usd'])))
-    .sort((a, b) => b.end_ms - a.end_ms);
+    .sort((a, b) => (validTime(b.saved_ms) ? b.saved_ms : b.end_ms) - (validTime(a.saved_ms) ? a.saved_ms : a.end_ms));
 }
 
 export function ReplayResult({ reports, id, ticket }) {
   const field = ticket ? 'pnl_usd' : 'net_pnl_usd';
   const latest = results(reports, id, ticket).find(report => Number.isFinite(report.scenarios.base?.[id]?.[field]));
-  if (!latest) return <span className="text-(--text-secondary)">Pending</span>;
+  if (!latest) return <span className="text-(--text-secondary)">{ticket ? 'Pending' : 'No saved run'}</span>;
   const row = latest.scenarios.base[id];
   const count = ticket ? row.bought : row.fill_count;
   return <span title={'Base case ending ' + date.format(latest.end_ms) + ' UTC'}>
@@ -87,10 +88,10 @@ export default function Backtests({ reports, id, ticket }) {
     {!windows.length ? <p>No historical results available for this strategy.</p> : <>
       <p>Replay results are separate from live paper returns. {ticket
         ? 'Every 12 hours we replay up to 14 days of ticket history. These windows overlap.'
-        : 'About every 30 minutes we replay up to two hours of recent trades and order books. Replays start fresh and can overlap. Live strategies keep running.'}</p>
+        : 'US backtests run on demand using recorded trades and order books. Check the dates below. Saved results can predate the current strategy.'}</p>
       <Window report={windows[0]} id={id} ticket={ticket} />
       {windows.length > 1 && <details>
-        <summary className="cursor-pointer py-4 font-bold">Earlier windows ({windows.length - 1})</summary>
+        <summary className="cursor-pointer py-4 font-bold">Earlier runs ({windows.length - 1})</summary>
         {windows.slice(1).map((report, i) => <Window key={i} report={report} id={id} ticket={ticket} />)}
       </details>}
     </>}
