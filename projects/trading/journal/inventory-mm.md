@@ -191,3 +191,24 @@ Validation plan: freeze revision 7935fb9cdd0d75f8807ae36b2132b5a4695bf1cc, input
 
 Data limitations: separate round trips, sales, expiries and unresolved inventory are not exposed consistently. Correlated contracts, warmup, stale backtest windows and audit flags prevent an edge claim.
 Pending question: whether adaptive-30s improves markout after identical queue and cost treatment. Decision: no PR, no merge. PR/SHA: none.
+## 2026-12-31T20:39:54Z — reviewer run at main 7935fb9cdd0d75f8807ae36b2132b5a4695bf1cc
+
+Strategy-specific hypothesis: inventory-adjusted passive quotes may earn spread when uninformed traders need immediacy. The failure mode is informed flow filling the quote while inventory is difficult to unwind.
+
+Current result: 169 completed episodes, 1,617 fills, 64,425 submitted orders, net P&L -$42.620517, fees $0, max drawdown 4.5789%. Delta since the prior observation: -$14.909200 and +31 episodes. Diagnostics show ready=0, eligible=4,305, resting=24, ahead=230,305.72, front=7 and canceled=63,029.
+
+Five checks. (1) Liquidity demand would pay the spread, but persistence and capacity are unknown. (2) Current-session ±10% evidence is unavailable, and older parameter windows include reversals. (3) The current loss gives no support for worse fills, higher costs, slower execution or expiry. (4) Leakage risks include future close labels, inventory marks, duplicate fills, selection and correlated contracts. (5) Reject after a failed unseen holdout, failed perturbation, or failure to reach the independent-event and episode minimum by deadline.
+
+Experiment/test outcome: Retain as the fixed maker comparator with no code change. It remains less negative than adaptive-2m but is not profitable. Next test isolates queue clearing, inventory round trips and post-fill markout.
+Session/as-of: started_ms=1798693179957 (2026-12-31T04:59:39Z); as_of_ms=1798749594581; source=paper; fresh_markets=8/32. This is the same session as the prior observation, so valid cumulative deltas are included below. Each strategy has $1,000 simulated capital. The feed reports completed_episodes and does not expose a separate completed-round-trip field.
+
+Backtests reviewed: six overlapping windows from 2026-12-30T02:23:09Z through 03:32:59Z with base, slow, probabilistic, optimistic, param_minus and param_plus scenarios. They predate the current session and retain short_or_unknown_window, sparse_closes, nonpositive, cost_sensitive, slow_reversal, parameter-reversal and inspect_profit flags. Ticket timing was reviewed separately from 2026-12-29T20:00:57Z through 2026-12-31T12:05:12Z. The ticket feed now reports 0 usable books, with an open_inventory flag in ticket-clock. This is a coverage failure, not evidence of zero opportunity. No ticket files were edited.
+
+Listings: offsets 0, 10 and 20 returned 30 unique open, active, non-closed and non-archived IDs in descending creation order. Sampled creation metadata ran from 2026-12-31T20:40:06Z to 20:31:37Z. Examples included an EBBEC market and NBA Boston-Utah totals. Creation time is metadata, not trading start. Coverage is partial to the first 30 results.
+
+Research evidence: official market-making guidance emphasizes two-sided quotes, inventory skew, canceling stale quotes, GTD expiry around catalysts and real-time updates. Recent academic work finds adverse selection and one-sided order flow can predict maker losses. These sources are context only. Sources: https://docs.polymarket.com/trading/market-making and https://law.stanford.edu/publications/adverse-selection-in-prediction-markets-evidence-from-kalshi/.
+
+Validation plan: freeze revision 7935fb9cdd0d75f8807ae36b2132b5a4695bf1cc, inputs, comparator and rejection rule. Use a new complete 24-hour paper session for validation, split by underlying event into chronological train, validation and one unseen holdout cohort with a position-lifecycle embargo. Apply queue-aware conservative fills, higher costs, slower latency and expiry handling. Reject if the unseen cohort is nonpositive after costs, either one-at-a-time ±10% signal perturbation is negative or inconclusive, or the independent-event and completed-episode minimum is missed by the deadline. Previously viewed rolling windows cannot be blinded and remain exploratory.
+
+Data limitations: separate round trips, sales, expiries and unresolved inventory are not exposed consistently. Correlated contracts, warmup, stale backtest windows, missing ticket coverage and audit flags prevent an edge claim.
+Pending question: whether adaptive quote width adds value after identical queue and cost treatment. Decision: no PR, no merge. PR/SHA: none.
