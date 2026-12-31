@@ -170,3 +170,24 @@ Validation plan: freeze revision b0f43a88177fbcf11578fabc644aef0d0276304c, input
 
 Data limitations: public aggregate feeds do not expose separate round trips, sales, expiries or unresolved-inventory fields for every strategy. Correlated contracts, warmup, short windows, missing queue depth in external sources and audit flags prevent an edge claim.
 Pending question: whether its extra training data improves markout after costs. Decision: no PR, no merge. PR/SHA: none.
+## 2026-12-31T08:35:37Z — reviewer run at main 7935fb9cdd0d75f8807ae36b2132b5a4695bf1cc
+
+Strategy-specific hypothesis: use a 30-second movement forecast to adjust passive quote width. The expected advantage is lower adverse selection during short bursts. The failure mode is warmup or forecast noise causing narrow quotes into informed flow.
+
+Current result: 86 completed episodes, 615 fills, 23,483 submitted orders, 5,615 training samples, net P&L +$10.759341, fees $0, max drawdown 2.0807%. Diagnostics show ready=25, eligible=1,601, resting=29, ahead=118,986.83, front=8 and canceled=22,916.
+
+Five checks. (1) Uninformed liquidity demand would pay the spread, but persistence and capacity are unknown. (2) The current session has no independent ±10% perturbation result. Older windows are nonpositive, cost-sensitive or contain parameter reversals. (3) The positive session total has not survived a current unseen holdout with conservative fills, higher costs, slower latency and expiry. (4) Leakage risks include training-label maturity, warmup, close outcomes, selection, duplicate fills, inventory marks and correlated contracts. (5) Reject after the unseen holdout is nonpositive, perturbations fail, or the independent-event and episode minimum is missed by the deadline.
+
+Experiment/test outcome: Retain as exploratory with no activation or parameter change. This is the strongest live result in the session, but it is not evidence of alpha yet. Next test freezes the model after warmup and compares against inventory-mm on disjoint events.
+Session/as-of: started_ms=1798693179957 (2026-12-31T04:59:39Z); as_of_ms=1798706137490; source=paper; fresh_markets=7/32. This is a new session and cumulative totals are not compared with the prior session. Each strategy has $1,000 simulated capital. The feed reports completed_episodes and does not expose a separate completed-round-trip field.
+
+Backtests reviewed: six overlapping paper windows from 2026-12-30T02:23:09Z through 03:32:59Z, with base, slow, probabilistic, optimistic, param_minus and param_plus scenarios. These windows predate the current session and carry short_or_unknown_window, sparse_closes, nonpositive, cost_sensitive, slow_reversal, parameter-reversal and inspect_profit flags. They remain exploratory and were not combined with current-session results. Ticket benchmark reviewed from 2026-12-29T20:00:57Z through 2026-12-31T00:06:25Z with 32 usable books, 0 confirmed frames and inconclusive stress audits. No ticket files were edited.
+
+Listings: offsets 0, 10 and 20 returned 30 unique open, active, non-closed and non-archived IDs in descending creation order. Sampled creation metadata ran from 2026-12-31T08:34:29Z to 08:21:13Z. Examples included a Japan baseball market, an NHL goals threshold and NBA player-stat thresholds. Creation time is metadata, not trading start. Coverage is partial to the first 30 results.
+
+Research evidence: Polymarket’s public market-making guidance emphasizes inventory skew, canceling stale quotes, expiring quotes before catalysts and real-time updates. A Stanford working paper finds one-sided order flow can predict maker losses in prediction markets. These are external context, not system evidence. Sources: https://docs.polymarket.com/trading/market-making and https://law.stanford.edu/publications/adverse-selection-in-prediction-markets-evidence-from-kalshi/.
+
+Validation plan: freeze revision 7935fb9cdd0d75f8807ae36b2132b5a4695bf1cc, inputs, comparator and rejection rule. Use the next complete 24-hour paper session for validation, split by underlying event into chronological train, validation and one unseen holdout cohort with a position-lifecycle embargo. Apply queue-aware conservative fills, higher costs, slower latency and expiry handling. Reject if the unseen cohort is nonpositive after costs, either one-at-a-time ±10% signal perturbation is negative or inconclusive, or the independent-event and completed-episode minimum is missed by the deadline. Previously viewed rolling windows cannot be blinded and remain exploratory.
+
+Data limitations: separate round trips, sales, expiries and unresolved inventory are not exposed consistently. Correlated contracts, warmup, stale backtest windows and audit flags prevent an edge claim.
+Pending question: whether the positive result persists after queue-aware markouts and a fresh perturbation test. Decision: no PR, no merge. PR/SHA: none.
