@@ -506,6 +506,10 @@ class Archive:
                     data["backtests"] = summaries(root, {r["strategy_id"] for r in data["strategies"]})
                 except OSError:
                     data["backtests"] = []
+                try:
+                    data["weather"] = json.loads((self.db.parent / "weather.json").read_text())
+                except (OSError, ValueError):
+                    pass
                 publish(self.path, json.dumps(data).encode())
 
 
@@ -545,6 +549,9 @@ async def main(data=Path("/data"), binary="/app/trading-engine"):
         capture = stats = None
         if venue == "polymarket_us":
             from experiments import Capture
+            if os.getenv("PAPER_WEATHER", "1") == "1":
+                from weather import supervise
+                tasks.create_task(supervise(data / "private", binary))
             stats = defaultdict(int)
             capture = Capture(data / "private/experiments", args[1])
         tasks.create_task(pump(engine.stdin, book, key, capture, stats))

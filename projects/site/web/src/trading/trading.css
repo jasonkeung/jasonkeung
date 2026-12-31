@@ -7,6 +7,10 @@
   --gutter: clamp(12px, 2.5vw, 28px);
 }
 
+.trading[data-venue="weather"] {
+  --venue: var(--accent-text);
+}
+
 .trading[data-venue="tickets"] {
   --venue: var(--accent-clay-deep);
 }
@@ -97,6 +101,11 @@
   .trading .venue-link {
     font-size: 0.875rem;
     flex: 1;
+    min-width: 0;
+    padding: 4px;
+    text-align: center;
+    white-space: normal;
+    overflow-wrap: anywhere;
   }
 }
 

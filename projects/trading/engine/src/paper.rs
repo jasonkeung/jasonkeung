@@ -47,7 +47,7 @@ impl Forecaster {
 }
 
 const ROSTER: &str = include_str!("roster.json");
-const MAX_ACTIVE: usize = 10;
+const MAX_ACTIVE: usize = 10 - crate::weather::NAMES.len();
 
 #[derive(serde::Deserialize, Clone, Copy, PartialEq)]
 #[serde(rename_all = "snake_case")]
@@ -101,7 +101,9 @@ fn active_entries(raw: &str) -> io::Result<Vec<Entry>> {
         active.push(entry);
     }
     if !(1..=MAX_ACTIVE).contains(&active.len()) {
-        return Err(io::Error::other("expected 1 to 10 active paper strategies"));
+        return Err(io::Error::other(format!(
+            "expected 1 to {MAX_ACTIVE} strategies alongside the weather pilots"
+        )));
     }
     Ok(active)
 }
@@ -607,7 +609,7 @@ mod tests {
     #[test]
     fn roster_enforces_capacity_retirement_and_unique_ids() {
         assert!(active_entries(ROSTER).is_ok());
-        let mut rows: Vec<_> = (0..11)
+        let mut rows: Vec<_> = (0..=MAX_ACTIVE)
             .map(|i| serde_json::json!({"id":format!("test-{i}"),"kind":"maker"}))
             .collect();
         assert!(active_entries(&serde_json::to_string(&rows).unwrap()).is_err());
@@ -616,7 +618,7 @@ mod tests {
             active_entries(&serde_json::to_string(&rows).unwrap())
                 .unwrap()
                 .len(),
-            10
+            MAX_ACTIVE
         );
         rows[1]["id"] = "test-0".into();
         assert!(active_entries(&serde_json::to_string(&rows).unwrap()).is_err());

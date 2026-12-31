@@ -6,6 +6,10 @@ Built with a **Rust execution & replay core (`engine/`)** and a **Python researc
 
 > **Paper trading & research only.** This repository contains **zero live order-submission code**. Polymarket US has **no retail sandbox** and **no documented read-only API keys**—every authenticated Polymarket US key can place real-money orders. Keep real-money execution physically separated from research infrastructure until a strategy clears all out-of-sample and forward paper-trading gates.
 
+## Weather research
+
+[Kalshi daily highs](docs/weather-paper.md) covers the four paper strategies, historical evidence, fill rules and feed limitations.
+
 ## Ticket resale research
 
 The [NYC ticket paper runner](docs/ticket-paper.md) uses the Python research environment and a separate whole-ticket simulator. It can discover events, capture read-only Tickr quotes, journal simulated portfolios and replay local archives. Try the offline synthetic example with `uv run --locked --project projects/trading/research trading-research tickets demo`. Live capture defaults to observation only.
@@ -157,7 +161,7 @@ docker run --rm -v "$PWD/paper/test_daemon.py:/app/test_daemon.py:ro" -e ENGINE=
 
 ### Strategy lifecycle and research memory
 
-The Polymarket US runner compiles [roster.json](engine/src/roster.json) into the image. Keep one to ten active entries including controls. Keep a unique lowercase ID for each version, including retired versions. Set a nonempty `retired_reason` to retire an entry on the next deployment. Never remove its history. Add a replacement in the same PR if appropriate. Invalid rosters fail engine tests and startup. A deployment starts new portfolios. Live adaptive weights and sample counts are saved about every 30 seconds of book activity to `/data/private/models-v1.json` and restored for matching strategy, market and horizon lists. Pending labels never survive a restart. Replays always start cold. Change the ID when changing features or label definitions. Historical results remain separate by session.
+The Polymarket US runner compiles [roster.json](engine/src/roster.json) into the image. Keep one to six active entries including controls. Four of the ten prediction market slots are reserved for the weather pilots. Keep a unique lowercase ID for each version, including retired versions. Set a nonempty `retired_reason` to retire an entry on the next deployment. Never remove its history. Add a replacement in the same PR if appropriate. Invalid rosters fail engine tests and startup. A deployment starts new portfolios. Live adaptive weights and sample counts are saved about every 30 seconds of book activity to `/data/private/models-v1.json` and restored for matching strategy, market and horizon lists. Pending labels never survive a restart. Replays always start cold. Change the ID when changing features or label definitions. Historical results remain separate by session.
 
 A maker without horizons uses the fixed spread control. One to four distinct increasing `horizons_ms` between 5000 and 900000 train separate forecasts. Multiple horizons combine their target half-widths with equal weights after **every** model has 30 samples for that market. The reported sample count sums the least-trained component's count per market. A composite consumes one slot and one portfolio. For example, this is an optional candidate:
 
