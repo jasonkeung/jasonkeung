@@ -1,4 +1,5 @@
 mod paper;
+mod weather;
 use std::env;
 use std::fs::File;
 use std::io::{self, BufReader};
@@ -205,6 +206,7 @@ fn main() {
     match args.get(1).map(String::as_str).unwrap_or("replay-demo") {
         "replay-demo" => run_replay_demo(false),
         "dashboard-demo" => run_replay_demo(true),
+        "weather-step" => weather::run().expect("invalid weather step"),
         "replay-ndjson" => {
             let path = args.get(2).map(String::as_str).unwrap_or("-");
             run_replay_ndjson(path);

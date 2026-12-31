@@ -12,10 +12,10 @@ afterEach(() => {
 
 const paper = { ...demo, source: 'paper', as_of_ms: Date.now() };
 
-function open(feed) {
+function open(feed, path = '/trading') {
   vi.stubGlobal('fetch', (url, options) => url.startsWith('https://raw.githubusercontent.com/')
     ? Promise.resolve({ ok: false }) : feed(url, options));
-  render(<MemoryRouter><Trading /></MemoryRouter>);
+  render(<MemoryRouter initialEntries={[path]}><Trading /></MemoryRouter>);
 }
 
 it('labels synthetic results and opens strategy details', async () => {
@@ -233,4 +233,102 @@ it('shows the last saved experiment even when it uses older market data', async 
   open(vi.fn().mockResolvedValue({ ok: true, json: async () => ({ ...paper, strategies: [first], backtests }) }));
   expect(await screen.findByText(/Saved .* UTC/)).toBeVisible();
   expect(within(screen.getByRole('rowheader', { name: /Lead–lag maker/ })).getByText('+$42.00')).toBeVisible();
+});
+
+function weatherSnapshot(at) {
+  const active_ids = ['weather-elimination', 'weather-lag', 'weather-revision', 'weather-nowcast'];
+  return {
+    source: 'kalshi-weather-paper', as_of_ms: at, usable_books: 3, failures: 0, active_ids, backtests: [], stations: [],
+    strategies: active_ids.map(strategy_id => ({
+      strategy_id, final_equity_usd: 1000, net_pnl_usd: 0, return_on_capital_pct: 0, fees_paid_usd: 0,
+      max_drawdown_usd: 0, fill_count: 0, bought: 0, sold: 0, expired: 0, inventory: 0, realized_usd: 0,
+      diagnostics: { books: 3, eligible: 2, signals: 0, pending: 0, positions: 0 }, history: [], activity: [],
+    })),
+  };
+}
+
+it('keeps weather accounts separate and includes settlements on the curve but outside fills', async () => {
+  const at = Date.now();
+  const weather = weatherSnapshot(at);
+  const contract = { instrument: 'KXHIGHNY', quantity: 1 };
+  Object.assign(weather.strategies[0], {
+    bought: 1, expired: 1, fill_count: 1, fees_paid_usd: 0.02, net_pnl_usd: 0.37, final_equity_usd: 1000.37,
+    realized_usd: 0.37, return_on_capital_pct: 0.037, history: [[at - 3000, 0], [at, 0.37]],
+    activity: [
+      { ...contract, at: at - 1000, action: 'settle', reason: 'no', price_usd: 1, pnl: 0.37, trade_pnl: 0.37 },
+      { ...contract, at: at - 2000, action: 'buy', reason: 'confirmed', price_usd: 0.61, fee: 0.02, pnl: -0.02 },
+    ],
+  });
+  const feed = vi.fn().mockResolvedValue({ ok: true, json: async () => ({ ...paper, weather }) });
+  open(feed, '/trading?venue=weather&strategy=weather-lag');
+  expect(await screen.findByText(/target bid or after 15 minutes/)).toBeVisible();
+  expect(feed).toHaveBeenCalledWith('/trading/current.json', expect.anything());
+  expect(screen.getByRole('link', { name: 'Weather (Kalshi)' })).toHaveAttribute('aria-current', 'page');
+  expect(screen.getByText('No orders recorded yet.')).toBeVisible();
+  expect(screen.getByText(/cannot establish subsecond arbitrage/)).toBeVisible();
+  expect(screen.queryByText(/Backtest|Full research journal|Tickr|US backtests/)).toBeNull();
+  fireEvent.click(screen.getByRole('link', { name: 'Elimination' }));
+  expect(screen.getByText(/at least 2°F/)).toBeVisible();
+  expect(screen.getByText('Eligible').parentElement).toHaveTextContent('Eligible2');
+  expect(screen.getByText('$1,000.37')).toBeVisible();
+  expect(screen.getByText('Settled', { selector: 'dt' }).parentElement).toHaveTextContent('Settled1');
+  const chart = within(screen.getByRole('figure'));
+  const activity = within(screen.getByRole('list', { name: 'Recent activity' }));
+  expect(activity.getByText('Settled')).toBeVisible();
+  expect(activity.getByText('1 NO contract at 61¢')).toBeVisible();
+  expect(activity.getByText(/Quote confirmed/)).toBeVisible();
+  expect(activity.getByText('Outcome NO')).toBeVisible();
+  fireEvent.click(screen.getByRole('button', { name: 'Fills only' }));
+  expect(activity.queryByText('Settled')).toBeNull();
+  fireEvent.click(chart.getByRole('button', { name: 'Previous trade' }));
+  expect(chart.getByText('Settled')).toBeVisible();
+  expect(chart.getByText(/Trade P&L/)).toHaveTextContent('+$0.37');
+  fireEvent.click(screen.getByRole('link', { name: 'Polymarket US' }));
+  expect(await screen.findByRole('link', { name: 'Lead–lag maker' })).toBeVisible();
+  expect(screen.queryByText(/Station data/)).toBeNull();
+});
+
+it('reports delayed weather, missing forecasts and separate station and quote ages', async () => {
+  const at = Date.now();
+  const weather = weatherSnapshot(at - 180000);
+  weather.failures = 1;
+  weather.stations = [
+    { series: 'KXHIGHNY', station: 'KNYC', day: '2026-12-31', source: 'METAR', temp_f: 0, forecast_f: null,
+      observed_ms: at - 76 * 60000, updated_ms: at - 180000, books: 3 },
+    { series: 'KXHIGHCHI', station: 'KMDW', day: '2026-12-31', source: null, temp_f: null, forecast_f: -4,
+      observed_ms: null, updated_ms: null, books: null },
+  ];
+  open(vi.fn().mockResolvedValue({ ok: true, json: async () => ({ ...paper, weather }) }), '/trading?venue=weather');
+  fireEvent.click(await screen.findByText('Station data'));
+  expect(screen.getByRole('status')).toHaveTextContent(/Delayed feed.*1 failed request/);
+  expect(screen.getByText(/0 of 2 recent readings. 3 usable books/)).toBeVisible();
+  expect(screen.getAllByText('Stale')).toHaveLength(2);
+  expect(screen.getByText('METAR')).toBeVisible();
+  expect(screen.getByText('0°F')).toBeVisible();
+  expect(screen.getByText('-4°F')).toBeVisible();
+  expect(screen.getAllByText('Unavailable')).toHaveLength(3);
+});
+
+it('never substitutes other venues or demo data for missing or invalid weather reports', async () => {
+  vi.useFakeTimers();
+  const weather = weatherSnapshot(Date.now());
+  const feed = vi.fn();
+  for (const snapshot of [paper, { ...paper, weather: { ...weather, source: 'crowdvolt-paper' } },
+    { ...paper, weather }, paper, { ...paper, weather: { ...weather, usable_books: 0 } }]) {
+    feed.mockResolvedValueOnce({ ok: true, json: async () => snapshot });
+  }
+  await act(async () => open(feed, '/trading?venue=weather'));
+  expect(screen.getByRole('status')).toHaveTextContent('Waiting for the first Kalshi weather snapshot.');
+  expect(screen.queryByRole('table')).toBeNull();
+  await act(() => vi.advanceTimersByTimeAsync(30000));
+  expect(screen.getByRole('status')).toHaveTextContent('Paper feed unavailable');
+  expect(screen.queryByRole('table')).toBeNull();
+  await act(() => vi.advanceTimersByTimeAsync(30000));
+  expect(screen.getByRole('status')).toHaveTextContent('Paper results as of');
+  await act(() => vi.advanceTimersByTimeAsync(30000));
+  expect(screen.getByRole('status')).toHaveTextContent('Last known results');
+  expect(screen.getByText(/3 usable books/)).toBeVisible();
+  await act(() => vi.advanceTimersByTimeAsync(30000));
+  expect(screen.getByText(/0 usable books/)).toBeVisible();
+  expect(screen.getByRole('status')).toHaveTextContent('Paper results as of');
 });

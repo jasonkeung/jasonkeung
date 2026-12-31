@@ -7,3 +7,4 @@
 engine/target
 paper/.venv
 !paper/experiments.py
+!paper/weather*.py

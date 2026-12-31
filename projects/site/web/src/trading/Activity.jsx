@@ -9,7 +9,7 @@ const labels = new Map(Object.entries({
   accepted: 'Order accepted', canceled: 'Order canceled', replaced: 'Quote updated',
   rejected: 'Order rejected', replace_rejected: 'Update rejected',
   submit_buy: 'Buy submitted', submit_sell: 'Sale submitted', cancel_buy: 'Buy canceled',
-  cancel_sell: 'Sale canceled', buy: 'Bought', sell: 'Sold', expire: 'Expired unsold', release: 'Payout released',
+  cancel_sell: 'Sale canceled', buy: 'Bought', sell: 'Sold', expire: 'Expired unsold', release: 'Payout released', settle: 'Settled',
 }));
 const reasons = new Map(Object.entries({
   clock: 'Entry window', pressure: 'Supply pressure', confirmed: 'News confirmed',
@@ -18,10 +18,17 @@ const reasons = new Map(Object.entries({
   entry_withdrawn: 'Entry conditions changed', schedule_change: 'Schedule changed',
   expired: 'Event started', unsold: 'Full cost written off', payout: 'Cash available',
 }));
+const weatherReasons = new Map(Object.entries({
+  confirmed: 'Quote confirmed', unconfirmed: 'Quote unconfirmed', target_or_timeout: 'Target bid or time limit',
+  yes: 'Outcome YES', no: 'Outcome NO', void: 'Voided', elimination: 'Elimination', lag: 'Price lag',
+  revision: 'Forecast revision', nowcast: 'Nowcast',
+}));
 const isFill = item => item.action === 'buy' || item.action === 'sell';
-const isTrade = item => isFill(item) || item.action === 'expire';
+const isTrade = item => isFill(item) || item.action === 'expire' || item.action === 'settle';
 
-function Trade({ item, ticket }) {
+function Trade({ item, venue }) {
+  const ticket = venue === 'crowdvolt';
+  const unit = ticket ? 'ticket' : venue === 'weather' ? 'NO contract' : 'contract';
   const price = item.price_usd ?? item.price;
   const quantity = item.quantity;
   const limit = ['accepted', 'replaced', 'submit_buy', 'submit_sell', 'cancel_buy', 'cancel_sell'].includes(item.action);
@@ -30,14 +37,14 @@ function Trade({ item, ticket }) {
     <strong>{labels.get(item.action)}{side && ' ' + side}</strong>
     {typeof item.instrument === 'string' && <span className="ml-2">{' '}{item.instrument}</span>}
     <div className="text-sm text-(--text-secondary)">
-      {Number.isFinite(quantity) && <>{quantity} {ticket ? 'ticket' : 'contract'}{quantity !== 1 && 's'}</>}
+      {Number.isFinite(quantity) && <>{quantity} {unit}{quantity !== 1 && 's'}</>}
       {Number.isFinite(price) && <> {limit ? 'limit ' : ''}at {ticket ? dollars.format(price) : +(price * 100).toFixed(4) + '¢'}</>}
     </div>
-    {Number.isFinite(item.trade_pnl) && <div className="text-sm">Ticket P&amp;L <Change value={item.trade_pnl} /></div>}
+    {Number.isFinite(item.trade_pnl) && <div className="text-sm">{ticket ? 'Ticket' : 'Trade'} P&amp;L <Change value={item.trade_pnl} /></div>}
   </div>;
 }
 
-function History({ row, events, ticket }) {
+function History({ row, events, venue }) {
   const clip = useId();
   const [picked, setPicked] = useState(null);
   const samples = new Map();
@@ -130,8 +137,8 @@ function History({ row, events, ticket }) {
     </figcaption>
     {!!trades.length && <div className="mt-4 flex flex-wrap items-center justify-between gap-2">
       <div aria-live="polite" className="min-w-0 flex-1 basis-64">
-        {current.trades.length ? current.trades.map((item, i) => <Trade key={i} item={item} ticket={ticket} />)
-          : 'Select a square to inspect a trade or expiry.'}
+        {current.trades.length ? current.trades.map((item, i) => <Trade key={i} item={item} venue={venue} />)
+          : venue === 'weather' ? 'Select a square to inspect a trade or settlement.' : 'Select a square to inspect a trade or expiry.'}
       </div>
       <div className="flex flex-wrap gap-2">
         <Button size="sm" variant="outline" disabled={!previous} onClick={() => setPicked(previous.at)}>Previous trade</Button>
@@ -141,23 +148,25 @@ function History({ row, events, ticket }) {
   </figure>;
 }
 
-function explanation(item) {
+function explanation(item, venue) {
+  const descriptions = venue === 'weather' ? weatherReasons : reasons;
   const details = [];
   if (typeof item.role === 'string') details.push(item.role);
-  if (typeof item.reason === 'string') details.push(reasons.get(item.reason) ?? item.reason.replaceAll('_', ' '));
+  if (typeof item.reason === 'string') details.push(descriptions.get(item.reason) ?? item.reason.replaceAll('_', ' '));
   if (Number.isFinite(item.fee) && item.fee) details.push(`${item.fee < 0 ? 'Rebate' : 'Fee'} ${dollars.format(Math.abs(item.fee))}`);
   return details.join(', ');
 }
 
-export default function Activity({ row, ticket }) {
+export default function Activity({ row, venue }) {
   const [fills, setFills] = useState(false);
   const [limit, setLimit] = useState(6);
   const activity = Array.isArray(row.activity) ? row.activity.filter(item => labels.has(item?.action) && validTime(item.at)) : [];
   const events = fills ? activity.filter(isFill) : activity;
   return <section>
-    <History row={row} events={activity} ticket={ticket} />
+    <History row={row} events={activity} venue={venue} />
     <p className="mt-2 text-sm text-(--text-secondary)">
-      {ticket ? 'NYC ticket resale via Tickr. Open tickets use the latest usable bid. The stress test adds 5% plus $0.25 per side. Quoted fees are unverified.'
+      {venue === 'weather' ? 'Open contracts use the bid after modeled fees, or zero without a usable bid. Squares mark trades and settlements.'
+        : venue === 'crowdvolt' ? 'NYC ticket resale via Tickr. Open tickets use the latest usable bid. The stress test adds 5% plus $0.25 per side. Quoted fees are unverified.'
         : 'Session P&L includes open positions and fees. The line connects 15-minute samples and available trade marks.'}
       {' '}Actions in one update share its closing P&amp;L.
     </p>
@@ -170,9 +179,9 @@ export default function Activity({ row, ticket }) {
       <ol aria-label="Recent activity">{events.slice(0, limit).map((item, index) => <li key={item.at + '-' + index}
         className="grid bg-(--surface-card) px-(--gutter) grid-cols-[1fr_auto] items-center gap-x-3 border-t border-(--border-subtle) py-3 sm:grid-cols-[12rem_1fr_auto]">
         <time dateTime={new Date(item.at).toISOString()} className="text-xs text-(--text-secondary) sm:text-sm">{time.format(item.at)}</time>
-        <div className="col-start-1 sm:col-start-2 sm:row-start-1">
-          <Trade item={item} ticket={ticket} />
-          <div className="text-sm text-(--text-secondary)">{explanation(item)}</div>
+        <div className="col-start-1 min-w-0 wrap-anywhere sm:col-start-2 sm:row-start-1">
+          <Trade item={item} venue={venue} />
+          <div className="text-sm text-(--text-secondary)">{explanation(item, venue)}</div>
         </div>
         <div className="col-start-2 row-span-2 row-start-1 text-right sm:col-start-3 sm:row-span-1">
           <span className="block text-xs text-(--text-secondary)">Net P&amp;L</span>
