@@ -110,3 +110,18 @@ Build the research directory with its Dockerfile. Mount a dedicated named volume
 The optional ticket-news branch holds only an independent public news bibliography in projects/trading/news.json. No Tickr exports, event identifiers, research scores, positions or private settings belong there. Each item has artist, venue, date (NYC local start date), tag (sellout, artist-sellout, extra-release or disruption), published (ISO with offset), and source (public HTTPS citation). The service reads only this fixed JSON endpoint after a poll. It never follows citations. Unique artist, exact venue and date matches from the last 24 hours can affect the next poll. Missing or ambiguous evidence cannot confirm a buy. Replays use recorded flags. Treat a source correction as new evidence and never backdate it.
 
 For the public dashboard, mount a separate named volume at `/public` on the ticket service and `/var/lib/ticket-paper` on the web service. The `tickets.json` feed includes portfolio totals, modeled costs, feed health, replay summaries and recent simulated activity with public event titles, side, quantity and unit price. Keep private event keys and raw order books out of it. Never mount `/data` on the web service. CrowdVolt is the resale venue. Tickr collects the quotes. Future venues need separate price-basis validation and distinct run identifiers.
+
+## Reproducible offline ticket research
+
+Use a private working directory outside any checkout and a local Python environment with this research package installed. Run these on demand when investigating a hypothesis. No database credentials or network calls are needed.
+
+```sh
+umask 077
+python -m trading_research.tickets.dataset "$PRIVATE_DIR/quotes.jsonl" "$PRIVATE_DIR"/archives/*.json.gz
+python -m trading_research.tickets.forecast "$PRIVATE_DIR/quotes.jsonl" --split-at "$BOUNDARY" > "$PRIVATE_DIR/forecast.json"
+python -m trading_research.tickets.maker "$PRIVATE_DIR/quotes.jsonl" --start-from "$BOUNDARY" > "$PRIVATE_DIR/maker.json"
+```
+
+Set BOUNDARY to a preregistered ISO time with offset. The exporter accepts completed Tickr event archives, sorts all observations across shows and writes only the research fields. Individual raw book polls take precedence at matching times. For deduplicated historical records it emits the capture and last confirmed instant, never intermediate polls. Last confirmations are selected retrospectively by how long a quote persisted. Compare results with capture-only data and reserve prospective dates before claiming generalization. A failure marker clears previously known tiers. The models never interpret it as a sale. A partial archive, empty book and an unknown polling gap have different meanings. Compare coverage, independent shows and expiries before comparing P&L.
+
+See [forecast evaluation](ticket-forecast.md) for conditional targets and [passive fills](ticket-maker.md) for the execution scenarios. These research modules are offline. Live paper portfolios still use delayed, price-limited taker simulation. A favorable queue assumption alone cannot justify promotion.
