@@ -147,7 +147,35 @@ class WeatherFeed(unittest.TestCase):
                         fn(value)
             request.assert_not_called()
 
-    def test_public_get_and_cache_age(self):
+    def test_public_request_budget(self):
+        with (
+            patch.object(feed, "_next_start", 0),
+            patch.object(feed.time, "monotonic", return_value=10),
+            patch.object(feed.time, "sleep") as pause,
+        ):
+            feed._pace()
+            feed._pace()
+            pause.assert_called_once_with(0.25)
+
+    @patch.object(feed, "_pace")
+    def test_transient_error_retries_once_with_fresh_receipt(self, pace):
+        def error(code, delay):
+            return feed.HTTPError("url", code, "", {"Retry-After": delay}, None)
+
+        with (
+            patch.object(feed.time, "sleep") as pause,
+            patch.object(feed, "_request", side_effect=[error(429, "3"), ({"markets": [BAND]}, AT)]),
+        ):
+            self.assertEqual(feed.markets(SERIES)[0]["at"], AT)
+            pause.assert_called_once_with(3)
+            self.assertEqual(pace.call_count, 2)
+        for errors in ([error(403, "1")], [error(429, "60")], [error(503, "1"), error(503, "1")]):
+            with patch.object(feed.time, "sleep"), patch.object(feed, "_request", side_effect=errors):
+                with self.assertRaises(feed.HTTPError):
+                    feed.markets(SERIES)
+
+    @patch.object(feed, "_pace")
+    def test_public_get_and_cache_age(self, _pace):
         with patch.object(feed._HTTP, "open") as request, patch.object(feed.time, "time", return_value=AT):
             response = request.return_value.__enter__.return_value
             response.status = 200
@@ -169,9 +197,7 @@ class WeatherFeed(unittest.TestCase):
         pages = [({"markets": [LESS], "cursor": "next"}, AT), ({"markets": [BAND]}, AT + 1)]
         with patch.object(feed, "_get", side_effect=pages):
             rows = feed.markets(SERIES)
-        self.assertEqual(
-            [(row["ticker"], row["at"]) for row in rows], [(LESS["ticker"], AT), (BAND["ticker"], AT + 1)]
-        )
+        self.assertEqual([(row["ticker"], row["at"]) for row in rows], [(LESS["ticker"], AT), (BAND["ticker"], AT + 1)])
 
     def test_only_confirmed_payouts(self):
         final = dict(
@@ -206,9 +232,7 @@ def live():
         metadata = data["series"]
         assert metadata["ticker"] == series and metadata["frequency"] == "daily"
         assert metadata["fee_type"] == "quadratic" and metadata["fee_multiplier"] == 1
-        assert metadata["settlement_sources"] == [
-            {"name": "The Weather Company", "url": "https://weather.com/kalshi"}
-        ]
+        assert metadata["settlement_sources"] == [{"name": "The Weather Company", "url": "https://weather.com/kalshi"}]
         rows = feed.markets(series)
         assert rows and any(row["bid_qty"] or row["ask_qty"] for row in rows), series
         for row in rows:

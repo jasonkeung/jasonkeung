@@ -13,9 +13,11 @@ https://api.weather.gov/stations/{icao}
 
 import json
 import re
+import threading
 import time
 from datetime import date, datetime
 from decimal import Decimal
+from urllib.error import HTTPError
 from urllib.parse import urlencode
 from urllib.request import HTTPRedirectHandler, build_opener
 from zoneinfo import ZoneInfo
@@ -45,7 +47,36 @@ class _NoRedirect(HTTPRedirectHandler):
 _HTTP = build_opener(_NoRedirect)
 
 
+_pace_lock = threading.Lock()
+_next_start = 0.0
+
+
+def _pace():
+    global _next_start
+    with _pace_lock:
+        delay = _next_start - time.monotonic()
+        if delay > 0:
+            time.sleep(delay)
+        _next_start = time.monotonic() + 0.25
+
+
 def _get(path, **params):
+    _pace()
+    try:
+        return _request(path, **params)
+    except HTTPError as exc:
+        exc.close()
+        if exc.code not in (429, 502, 503, 504):
+            raise
+        delay = (exc.headers or {}).get("Retry-After", "2")
+        if not delay.isdecimal() or len(delay) > 2 or int(delay) > 5:
+            raise
+        time.sleep(max(1, int(delay)))
+    _pace()
+    return _request(path, **params)
+
+
+def _request(path, **params):
     url = _API + path + ("?" + urlencode(params) if params else "")
     with _HTTP.open(url, timeout=8) as response:
         if response.status != 200:
