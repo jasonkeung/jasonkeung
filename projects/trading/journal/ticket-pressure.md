@@ -94,3 +94,31 @@ Pending questions: whether the usable-book drop is temporary coverage loss; how 
 Next actions: re-establish a verifiable dashboard read, collect the first nonempty pressure sequence, record withdrawals separately from sales, then run one frozen chronological comparison against the confirmation control with conservative costs and an unseen event cohort.
 
 Decision: retain ticket-pressure in ACTIVE unchanged. No strategy PR, no method PR, no merge. PR/merge status: none. Main SHA: 7935fb9cdd0d75f8807ae36b2132b5a4695bf1cc.
+
+## 2026-12-31T20:03:52Z — Fresh paper review (main 7935fb9cdd0d75f8807ae36b2132b5a4695bf1cc)
+
+Session: 2026-12-31T20:03:52Z. Ticket feed as-of: 2026-12-31T19:56:52.692Z. Current public feed as-of: 2026-12-31T20:04:19.896Z. Pinned reviewer and strategy revision: main 7935fb9cdd0d75f8807ae36b2132b5a4695bf1cc.
+
+Cumulative ticket metrics and deltas: 0 usable books, 0 failures, 0 paired frames, 0 lift frames, 0 fills, 0 realized or marked net P&L, and 0 inventory for both active ticket strategies. Relative to the prior journal entry, usable books decreased from 32 to 0; this is a coverage/data-quality change, not a trading signal. Current feed was readable with 6 fresh of 32 markets and no ticket-specific backtests. These are public paper-feed observations only, not private fills.
+
+Backtest window reviewed: 2026-12-29T20:00:57.968Z–2026-12-30T12:31:52.507Z, 61 events, 14,152 frames, and 0 confirmed frames. For ticket-pressure and ticket-confirmed, base, zero-residual, slower-transfer, earlier-entry, later-entry, higher-cost, param-minus and param-plus scenarios remain at zero activity and zero P&L. Audit flags include sparse_closes, nonpositive, param_minus_inconclusive, param_plus_inconclusive, higher_cost_inconclusive and slower_transfer_inconclusive. No overlapping windows were summed; this remains exploratory and is not an independent holdout. The ticket feed also contains a separate ticket-clock control with negative P&L and open inventory in some stress scenarios; I treat that as a simulator/audit warning, not evidence for either active strategy.
+
+Five-question review:
+1. Edge supplier: unknown. A possible supplier is event-driven sellers withdrawing or repricing listings, while confirmation could supply a separate timing edge; this run provides no usable book sample, persistence evidence, or capacity estimate.
+2. ±10% signal perturbation: inconclusive because both parameter scenarios have zero activity for the active ticket strategies; no robustness claim is possible.
+3. Worse execution and cost: inconclusive because slower-transfer and higher-cost scenarios have zero activity; conservative fills and expiry cannot be stress-tested. The negative ticket-clock stress results reinforce that simulator economics and residual inventory require audit before crediting gains.
+4. Leakage/selection risk: event matching, public-news timing, stale-book carry-forward, simulator clocks, and discovery-date versus event-date selection could leak future information or select winners. I did not infer fills from quotes, availability, or event listings.
+5. Falsifier: reject the current hypothesis if the next 100 fresh, independently timestamped eligible event observations by 2027-01-15 contain no confirmed pressure-to-sale sequence, or if a frozen conservative-cost replay remains nonpositive after at least 20 completed episodes. For confirmation, reject if no confirmation arrives before the modeled entry window in the next 100 eligible observations. Unknown: whether the public feed can supply that sample.
+
+NYC research: the direct public Tickr discovery index was readable and returned 100 rows, 348 total, with 59 event dates in the next seven days. The window includes Jan 1–3 events at Public Records, Knockdown Center, Signal, Refuge and Elsewhere; discovery time is not supplied, so event date is not treated as discovery. Public Records independently lists NYD: Ritual with a Get tickets path; Resident Advisor lists Polo & Pan at Knockdown Center with Buy tickets. NWS material describes dry, seasonably cool conditions through New Year's Day, so no material weather-access disruption was verified. These are public availability and forecast observations, not proof of resale edge or sellout. Sources: https://api.jasonkeung.com/tickets/events_by_city?city=New%20York&limit=100&offset=0 ; https://publicrecords.nyc/ ; https://ra.co/events/2581714 ; https://beta.weather.gov/forecast/county/36061/
+
+Data license/limitations: public dashboard and CrowdVolt paper feeds, public Tickr discovery, public venue/ticket pages and public NWS material only; no private positions, fills, credentials, raw exports or paid research tools. Tickr discovery has no discovery timestamps. No qualifying public announcement with an exact publication timestamp in the last 24 hours was verified for the bibliography.
+
+Experiment/test outcome: No paper fills and no measurable lift. Usable ticket books fell to zero, so the pressure predicate cannot produce a valid entry and the pressure-versus-confirmation comparison remains untestable. Keep ticket-pressure as paper controls; do not activate a variant or claim an edge.
+
+Pending questions: whether the zero usable books is temporary coverage loss; how many fresh same-tier pairs pass each condition; whether pressure survives transfer and expiry; whether confirmation arrives before price adjustment; and whether venue/fee terms leave executable depth.
+
+Next actions: re-establish nonzero and fresh ticket coverage, collect the first point-in-time pressure and confirmation sequences, audit clocks/units/fees/open inventory, then run one frozen chronological comparison on the same eligible events with conservative costs and an unseen event cohort.
+
+Decision: retain the active strategy unchanged. No strategy PR, no method PR, no merge. PR/merge status: none. Main SHA: 7935fb9cdd0d75f8807ae36b2132b5a4695bf1cc.
+
