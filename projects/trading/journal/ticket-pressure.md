@@ -65,3 +65,32 @@ Pending questions: how many fresh same-tier pairs pass each condition; whether a
 Next actions: collect the first nonempty pressure sequence, record withdrawals separately from sales, then run one frozen chronological comparison against the confirmation control with conservative costs and an unseen event cohort.
 
 Decision: retain ticket-pressure in ACTIVE unchanged. No strategy PR, no method PR, no merge. PR/merge status: none. Main SHA: b0f43a88177fbcf11578fabc644aef0d0276304c.
+
+## 2026-12-31T07:57:06Z — Fresh paper review (main 7935fb9cdd0d75f8807ae36b2132b5a4695bf1cc)
+
+Strategy: ticket-pressure. Entry signal is the pinned pure predicate's rising-pressure boolean; the specific failure mode remains that withdrawals or stale books can look like demand and the predicate has no independent confirmation.
+
+Session: 2026-12-31T07:57:06Z. Ticket feed as-of: 2026-12-31T07:34:17.672Z. Current dashboard feed: direct read attempted twice but timed out before an aggregate payload could be verified. Pinned reviewer/strategy revision: main 7935fb9cdd0d75f8807ae36b2132b5a4695bf1cc.
+
+Cumulative ticket metrics and deltas: 32 usable ticket books, 0 failures, 0 paired frames, 0 lift frames, 0 fills, 0 realized or marked net P&L, and 0 inventory. Relative to the prior journal entry: usable books decreased from 35 to 32 (-3); the event count stayed at 60; fills, P&L and inventory remain unchanged. The usable-book decrease is a data-coverage change, not a trading signal. Current-feed metrics and deltas are unknown because the direct dashboard read timed out. These are public paper-feed observations only, not private fills.
+
+Backtest window reviewed: 2026-12-29T20:00:57.968Z–2026-12-30T12:59:45.114Z, 60 events and 10,242 frames, with 0 confirmed frames. Base, zero-residual, slower-transfer, earlier-entry, later-entry, higher-cost, param-minus and param-plus scenarios for ticket-pressure all remain at zero P&L, zero buys/sells/expiries and zero inventory. Audit flags are sparse_closes, nonpositive, param_minus_inconclusive, param_plus_inconclusive, higher_cost_inconclusive and slower_transfer_inconclusive. No overlapping windows were summed; this remains exploratory rather than an independent holdout.
+
+Five-question review:
+1. Edge supplier: unknown. A possible supplier is event-driven sellers withdrawing or repricing listings, but the feed does not establish persistence, motivation or capacity at the same ticket tier.
+2. ±10% signal perturbation: inconclusive because both parameter scenarios have zero activity; no robustness claim is possible.
+3. Worse execution and cost: inconclusive because slower-transfer and higher-cost scenarios also have zero activity; conservative fills and expiry have not been stress-tested with a nonempty sample.
+4. Leakage/selection risk: event matching, public-news timing, stale-book carry-forward and discovery-versus-event-date selection could leak future information or select winners. I did not infer fills from quote changes.
+5. Falsifier: reject if the next 100 fresh, independently timestamped eligible event observations by 2027-01-15 contain no confirmed pressure-to-sale sequence, or if a predeclared conservative-cost replay remains nonpositive after at least 20 completed episodes. Unknown: whether the current feed can supply that sample.
+
+NYC research: the direct public Tickr discovery index was readable and returned 100 rows, 347 total, with 58 event dates in the next seven days. The window includes Jan 1–3 events at Public Records, Knockdown Center, Signal, Refuge and Elsewhere. Discovery time is not supplied, so event date is not treated as discovery. Public Records' official calendar listed NYD: Ritual on Jan 1 and the Jan 2 Lil Louis program, each with a “Get tickets” path. Resident Advisor independently showed a New York &ME New Year's Eve event at Duggal Greenhouse with “Buy tickets.” These are public availability observations, not proof of resale edge or sellout. Sources: https://api.jasonkeung.com/tickets/events_by_city?city=New%20York&limit=100&offset=0 ; https://publicrecords.nyc/ ; https://ra.co/events/2581211
+
+Data license/limitations: public dashboard and CrowdVolt paper feeds, public Tickr discovery, public venue/ticket pages and public NWS search results only; no private positions, fills, credentials, raw exports or paid research tools. The dashboard feed could not be verified because the browser timed out twice. Tickr discovery does not provide discovery timestamps. No qualifying exact-publication-time announcement was verified for the news bibliography, and weather coverage was insufficient to classify a material access disruption.
+
+Experiment/test outcome: No paper fills and no measurable lift. The pinned predicate has no eligible paired frame, and the dashboard feed is unavailable for this run's aggregate comparison. Keep the strategy as a paper control; do not activate a variant or claim an edge.
+
+Pending questions: whether the usable-book drop is temporary coverage loss; how many fresh same-tier pairs pass each condition; whether a pressure frame survives transfer and expiry; whether news confirmation arrives before prices move; and whether venue/fee terms are executable at the same quantity.
+
+Next actions: re-establish a verifiable dashboard read, collect the first nonempty pressure sequence, record withdrawals separately from sales, then run one frozen chronological comparison against the confirmation control with conservative costs and an unseen event cohort.
+
+Decision: retain ticket-pressure in ACTIVE unchanged. No strategy PR, no method PR, no merge. PR/merge status: none. Main SHA: 7935fb9cdd0d75f8807ae36b2132b5a4695bf1cc.
