@@ -1,3 +1,5 @@
+mod btc;
+mod kalshi;
 mod paper;
 mod weather;
 use std::env;
@@ -207,6 +209,8 @@ fn main() {
         "replay-demo" => run_replay_demo(false),
         "dashboard-demo" => run_replay_demo(true),
         "weather-step" => weather::run().expect("invalid weather step"),
+        "btc-replay" => btc::run().expect("invalid BTC replay"),
+        "btc-passive" => btc::passive::run().expect("invalid BTC passive replay"),
         "replay-ndjson" => {
             let path = args.get(2).map(String::as_str).unwrap_or("-");
             run_replay_ndjson(path);
