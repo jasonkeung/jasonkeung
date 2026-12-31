@@ -11,7 +11,7 @@ from datetime import timedelta
 from urllib.request import urlopen
 from zoneinfo import ZoneInfo
 
-from . import experiments, feed, runner, store
+from . import experiments, feed, primary, runner, store
 from .strategies import ACTIVE
 from .engine import Costs, Engine, STARTING_CASH, STRATEGIES
 
@@ -71,6 +71,12 @@ def ingest(db, items, now):
 
 
 def refresh(db):
+    try:
+        n = primary.collect(db, runner.clock)
+        if n:
+            print("Venue observations:", n)
+    except (*runner.FEED_ERRORS, RecursionError, sqlite3.Error):
+        print("Venue calendar unavailable. Continuing without new prices.", file=sys.stderr)
     try:
         with urlopen(URL, timeout=10) as response:
             raw = response.read(65537)
