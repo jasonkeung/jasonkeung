@@ -191,3 +191,24 @@ Validation plan: freeze revision 7935fb9cdd0d75f8807ae36b2132b5a4695bf1cc, input
 
 Data limitations: separate round trips, sales, expiries and unresolved inventory are not exposed consistently. Correlated contracts, warmup, stale backtest windows and audit flags prevent an edge claim.
 Pending question: whether the longer horizon reduces adverse selection after identical execution treatment. Decision: no PR, no merge. PR/SHA: none.
+## 2026-12-31T20:39:54Z — reviewer run at main 7935fb9cdd0d75f8807ae36b2132b5a4695bf1cc
+
+Strategy-specific hypothesis: use a two-minute movement forecast to filter noise before setting quote width. The expected advantage is fewer toxic fills. The failure mode is lagging abrupt repricing and carrying stale quotes.
+
+Current result: 136 completed episodes, 1,386 fills, 66,239 submitted orders, 2,122 training samples, net P&L -$36.966067, fees $0, max drawdown 3.9016%. Delta since the prior observation: -$18.706850 and +10 episodes. Diagnostics show ready=14, eligible=3,460, resting=26, ahead=217,300.44, front=4 and canceled=65,033.
+
+Five checks. (1) Liquidity demand would pay the spread, but persistence and capacity are unknown. (2) Current-session perturbation evidence is unavailable, and older windows are short, sparse or parameter-reversal flagged. (3) The loss worsened during the same session and does not support robustness to worse fills, higher costs, slower latency or expiry. (4) Leakage risks include label timing, stale forecasts, close outcomes, selection, duplicate fills and inventory marks. (5) Reject after a failed unseen holdout, failed perturbation, or failure to reach the independent-event and episode minimum by deadline.
+
+Experiment/test outcome: Retain as exploratory with no code change. It trails adaptive-30s and inventory-mm and its same-session delta is materially negative. Next test compares both horizons on identical disjoint events with an embargo and queue-aware markouts.
+Session/as-of: started_ms=1798693179957 (2026-12-31T04:59:39Z); as_of_ms=1798749594581; source=paper; fresh_markets=8/32. This is the same session as the prior observation, so valid cumulative deltas are included below. Each strategy has $1,000 simulated capital. The feed reports completed_episodes and does not expose a separate completed-round-trip field.
+
+Backtests reviewed: six overlapping windows from 2026-12-30T02:23:09Z through 03:32:59Z with base, slow, probabilistic, optimistic, param_minus and param_plus scenarios. They predate the current session and retain short_or_unknown_window, sparse_closes, nonpositive, cost_sensitive, slow_reversal, parameter-reversal and inspect_profit flags. Ticket timing was reviewed separately from 2026-12-29T20:00:57Z through 2026-12-31T12:05:12Z. The ticket feed now reports 0 usable books, with an open_inventory flag in ticket-clock. This is a coverage failure, not evidence of zero opportunity. No ticket files were edited.
+
+Listings: offsets 0, 10 and 20 returned 30 unique open, active, non-closed and non-archived IDs in descending creation order. Sampled creation metadata ran from 2026-12-31T20:40:06Z to 20:31:37Z. Examples included an EBBEC market and NBA Boston-Utah totals. Creation time is metadata, not trading start. Coverage is partial to the first 30 results.
+
+Research evidence: official market-making guidance emphasizes two-sided quotes, inventory skew, canceling stale quotes, GTD expiry around catalysts and real-time updates. Recent academic work finds adverse selection and one-sided order flow can predict maker losses. These sources are context only. Sources: https://docs.polymarket.com/trading/market-making and https://law.stanford.edu/publications/adverse-selection-in-prediction-markets-evidence-from-kalshi/.
+
+Validation plan: freeze revision 7935fb9cdd0d75f8807ae36b2132b5a4695bf1cc, inputs, comparator and rejection rule. Use a new complete 24-hour paper session for validation, split by underlying event into chronological train, validation and one unseen holdout cohort with a position-lifecycle embargo. Apply queue-aware conservative fills, higher costs, slower latency and expiry handling. Reject if the unseen cohort is nonpositive after costs, either one-at-a-time ±10% signal perturbation is negative or inconclusive, or the independent-event and completed-episode minimum is missed by the deadline. Previously viewed rolling windows cannot be blinded and remain exploratory.
+
+Data limitations: separate round trips, sales, expiries and unresolved inventory are not exposed consistently. Correlated contracts, warmup, stale backtest windows, missing ticket coverage and audit flags prevent an edge claim.
+Pending question: whether the longer horizon reduces adverse selection after identical execution treatment. Decision: no PR, no merge. PR/SHA: none.
