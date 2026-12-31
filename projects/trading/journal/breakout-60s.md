@@ -48,3 +48,24 @@ Validation plan: freeze revision 7935fb9cdd0d75f8807ae36b2132b5a4695bf1cc, input
 
 Data limitations: separate round trips, sales, expiries and unresolved inventory are not exposed consistently. Correlated contracts, warmup, stale backtest windows and audit flags prevent an edge claim.
 Pending question: whether any continuation remains after actual execution costs. Decision: no PR, no merge. PR/SHA: none.
+## 2026-12-31T20:39:54Z — reviewer run at main 7935fb9cdd0d75f8807ae36b2132b5a4695bf1cc
+
+Strategy-specific hypothesis: a one-minute price and volume breakout may continue far enough to pay taker fees. The failure mode is late entry after the move, leaving insufficient continuation.
+
+Current result: 250 completed episodes, 737 fills, 789 submitted orders, net P&L -$30.3005, fees $27.67, max drawdown 3.0301%. Delta since the prior observation: -$10.6125 and +79 episodes. Diagnostics show signal=441, baseline=32,217 and high=1,234.
+
+Five checks. (1) The possible edge would come from slower or mispriced participants, but persistence and capacity are unknown. (2) Current-session ±10% evidence is unavailable, while older audited windows are nonpositive or inconclusive. (3) The live loss after fees does not support higher costs, slower execution, conservative fills or expiry. (4) Leakage risks include future close labels, selection on the same trade stream, duplicate fills, correlated contracts and fee or unit errors. (5) Reject after a failed unseen holdout, failed perturbation, or failure to reach the independent-event and episode minimum by deadline.
+
+Experiment/test outcome: Retain as exploratory with no code change. The cumulative loss worsened despite more episodes. Next test freezes the signal and compares after-fee continuation against breakout-baseline on disjoint events with explicit latency stress.
+Session/as-of: started_ms=1798693179957 (2026-12-31T04:59:39Z); as_of_ms=1798749594581; source=paper; fresh_markets=8/32. This is the same session as the prior observation, so valid cumulative deltas are included below. Each strategy has $1,000 simulated capital. The feed reports completed_episodes and does not expose a separate completed-round-trip field.
+
+Backtests reviewed: six overlapping windows from 2026-12-30T02:23:09Z through 03:32:59Z with base, slow, probabilistic, optimistic, param_minus and param_plus scenarios. They predate the current session and retain short_or_unknown_window, sparse_closes, nonpositive, cost_sensitive, slow_reversal, parameter-reversal and inspect_profit flags. Ticket timing was reviewed separately from 2026-12-29T20:00:57Z through 2026-12-31T12:05:12Z. The ticket feed now reports 0 usable books, with an open_inventory flag in ticket-clock. This is a coverage failure, not evidence of zero opportunity. No ticket files were edited.
+
+Listings: offsets 0, 10 and 20 returned 30 unique open, active, non-closed and non-archived IDs in descending creation order. Sampled creation metadata ran from 2026-12-31T20:40:06Z to 20:31:37Z. Examples included an EBBEC market and NBA Boston-Utah totals. Creation time is metadata, not trading start. Coverage is partial to the first 30 results.
+
+Research evidence: official market-making guidance emphasizes two-sided quotes, inventory skew, canceling stale quotes, GTD expiry around catalysts and real-time updates. Recent academic work finds adverse selection and one-sided order flow can predict maker losses. These sources are context only. Sources: https://docs.polymarket.com/trading/market-making and https://law.stanford.edu/publications/adverse-selection-in-prediction-markets-evidence-from-kalshi/.
+
+Validation plan: freeze revision 7935fb9cdd0d75f8807ae36b2132b5a4695bf1cc, inputs, comparator and rejection rule. Use a new complete 24-hour paper session for validation, split by underlying event into chronological train, validation and one unseen holdout cohort with a position-lifecycle embargo. Apply queue-aware conservative fills, higher costs, slower latency and expiry handling. Reject if the unseen cohort is nonpositive after costs, either one-at-a-time ±10% signal perturbation is negative or inconclusive, or the independent-event and completed-episode minimum is missed by the deadline. Previously viewed rolling windows cannot be blinded and remain exploratory.
+
+Data limitations: separate round trips, sales, expiries and unresolved inventory are not exposed consistently. Correlated contracts, warmup, stale backtest windows, missing ticket coverage and audit flags prevent an edge claim.
+Pending question: whether any continuation remains after actual execution costs. Decision: no PR, no merge. PR/SHA: none.
