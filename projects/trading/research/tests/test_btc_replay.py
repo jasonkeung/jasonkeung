@@ -97,3 +97,58 @@ def test_spot_signals_ignore_outcome_and_future_spot():
     assert first["frames"][0]["impulse_bps"] == second["frames"][0]["impulse_bps"]
     assert first["frames"][1]["nowcast_bps"] == second["frames"][1]["nowcast_bps"]
     assert first["frames"][2]["nowcast_bps"] != second["frames"][2]["nowcast_bps"]
+
+
+def test_wallet_counts_fees_and_merged_payout_once():
+    from btc.wallet import Market, Round
+
+    r = Round("market", 0)
+    market = Market("market", 0, 0, 300)
+    # Activity is newest first. Two UP, one DOWN and a merged pair leave one winning UP.
+    r.add(dict(condition_id="market", type="MERGE", usdc_size=1), False)
+    for i, t, price in [(1, 30, 0.40), (0, 20, 0.70), (0, 10, 0.30)]:
+        r.add(
+            dict(
+                condition_id="market",
+                type="TRADE",
+                side="BUY",
+                usdc_size=price + 0.01,
+                outcome_index=i,
+                outcome=("Up", "Down")[i],
+                size=1,
+                price=price,
+                timestamp=t,
+            ),
+            True,
+        )
+    assert r.settle("example", market, 299)["status"] == "live"
+    assert r.settle("example", market, 301)["status"] == "mismatch"
+    r.add(dict(condition_id="market", type="REDEEM", usdc_size=1), False)
+    row = r.settle("example", market, 301)
+    assert row["fee"] == pytest.approx(0.03)
+    assert row["cash"] == pytest.approx(0.57)
+    assert row["fifo"] == pytest.approx(0.28)
+    assert row["pair_net"] == pytest.approx(0.08)
+    assert row["pair_net"] + row["residual"] == pytest.approx(row["cash"])
+
+
+def test_wallet_keeps_losing_single_side_without_redemption():
+    from btc.wallet import Market, Round
+
+    r = Round("market", 0)
+    r.add(
+        dict(
+            condition_id="market",
+            type="TRADE",
+            side="BUY",
+            usdc_size=0.06,
+            outcome_index=1,
+            outcome="Down",
+            size=1,
+            price=0.05,
+            timestamp=33,
+        ),
+        True,
+    )
+    row = r.settle("example", Market("market", 0, 0, 300), 301)
+    assert row["status"] == "complete" and row["residual"] == pytest.approx(-0.06)
