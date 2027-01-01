@@ -122,3 +122,32 @@ Next actions: re-establish nonzero and fresh ticket coverage, collect the first 
 
 Decision: retain the active strategy unchanged. No strategy PR, no method PR, no merge. PR/merge status: none. Main SHA: 7935fb9cdd0d75f8807ae36b2132b5a4695bf1cc.
 
+
+## 2027-01-01T08:02:11Z — Fresh paper review (main 60d760939241a6779d21063a0127df65c2034341)
+
+Strategy: ticket-pressure. Rising-pressure remains the pinned predicate; withdrawals or stale books may look like demand without confirmation.
+
+Session: 2027-01-01T08:02:11Z. Ticket feed as-of: 2027-01-01T08:00:34.921Z. Current public feed as-of: 2027-01-01T08:02:34.718Z. Pinned reviewer and strategy revision: main 60d760939241a6779d21063a0127df65c2034341.
+
+Ticket feed: 0 usable books, 0 failures, 0 paired frames, 0 fills, 0 realized or marked net P&L, and 0 inventory; unchanged from the prior entry. Current feed: readable, 3 fresh of 32 markets; its backtests were inspected and no ticket-specific strategy records were present. Public paper observations only, not private fills.
+
+Backtest window reviewed: 2026-12-29T20:00:57.968Z–2026-12-31T00:09:36.311Z, 61 events, 18,092 frames, 0 confirmed frames. Active-strategy scenarios (base, zero-residual, slower-transfer, earlier-entry, later-entry, higher-cost, param-minus, param-plus) show zero activity and zero P&L. Audit flags: sparse_closes, nonpositive, param_minus_inconclusive, param_plus_inconclusive, higher_cost_inconclusive, slower_transfer_inconclusive. A separate ticket-clock control has negative P&L/open inventory in stress results; this is a simulator warning, not strategy evidence. No overlapping windows were summed; exploratory, not holdout.
+
+Five-question review:
+1. Edge supplier: unknown; possible event-driven sellers or timely confirmation, but persistence and capacity are unobserved.
+2. ±10% signal parameter: inconclusive because perturbation scenarios have zero activity.
+3. Higher cost, slower execution, conservative fills and expiry: inconclusive because stress scenarios have zero activity; audit the clock/open-inventory warning before crediting gains.
+4. Leakage/selection: event matching, public-news timing, stale-book carry-forward, receipt latency, simulator clocks, and discovery-date versus event-date selection.
+5. Falsifier: reject after 100 fresh independently timestamped eligible observations by 2027-01-15 with no required sequence, or after 20 completed episodes if frozen conservative-cost replay remains nonpositive; unknown whether the feed can supply this sample.
+
+NYC research: direct Tickr discovery was readable: 342 total events, 53 event dates in the next seven days on the first 100-row page; discovery time is absent, so event date is not discovery. Public Records lists NYD: Ritual Jan 1 with Get tickets; Resident Advisor lists Polo & Pan at Knockdown Center Jan 1 with Buy tickets; NWS lists dry, partly cloudy, seasonably chilly New Year's Day and no alerts for five days. These are availability/forecast observations, not resale-edge or sellout proof. Sources: https://api.jasonkeung.com/tickets/events_by_city?city=New%20York&limit=100&offset=0 ; https://publicrecords.nyc/ ; https://ra.co/events/2581714 ; https://beta.weather.gov/forecast/county/36061/
+
+Data license/limitations: public dashboard/paper feeds, Tickr, venue/ticket pages and NWS only; no private data, credentials, raw exports or paid tools. No qualifying public announcement with exact publication timestamp in the last 24 hours was verified for news.json.
+
+Experiment/test outcome: No paper fills or measurable lift. Zero usable books prevent a valid entry and pressure-versus-confirmation comparison. Keep as paper control; no edge claim.
+
+Pending questions: whether coverage recovers; how many fresh same-tier pairs pass; whether pressure survives transfer/expiry; and whether venue/fee terms leave executable depth.
+
+Next actions: collect the first point-in-time pressure sequence, separate withdrawals from sales, then run one frozen chronological comparison against confirmation with conservative costs and an unseen event cohort.
+
+Decision: retain ticket-pressure in ACTIVE unchanged. No strategy PR, method PR, merge. PR/merge status: none. Main SHA: 60d760939241a6779d21063a0127df65c2034341.
