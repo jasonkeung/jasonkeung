@@ -151,3 +151,32 @@ Pending questions: confirmation coverage and receipt latency; same-tier/event ma
 Next actions: capture the first point-in-time confirmation with publication and receipt timestamps, audit clocks/units/fees/open inventory, then compare against pressure on the same eligible events with conservative costs and an unseen cohort.
 
 Decision: retain ticket-confirmed in ACTIVE unchanged. No strategy PR, method PR, merge. PR/merge status: none. Main SHA: 60d760939241a6779d21063a0127df65c2034341.
+
+## 2027-01-01T19:55:32Z — Fresh paper review (main 60d760939241a6779d21063a0127df65c2034341)
+
+Strategy: ticket-confirmed. Rising pressure plus confirmation remains the pinned predicate; confirmation may arrive after price adjustment or be absent.
+
+Session: 2027-01-01T19:55:32Z. Ticket feed as-of: 2027-01-01T19:51:43.560Z. Current public feed as-of: 2027-01-01T19:55:42.934Z. Pinned reviewer and strategy revision: main 60d760939241a6779d21063a0127df65c2034341.
+
+Ticket feed: 0 usable books, 0 failures, 0 paired/lift frames, 0 fills, 0 realized or marked net P&L, and 0 inventory for both active ticket strategies; unchanged from the prior entry. Current feed: readable with 4 fresh of 32 markets, but its backtests array contains no ticket-specific strategy records. These are public paper observations only, not private fills.
+
+Backtest window reviewed: 2026-12-29T20:00:57.968Z–2027-01-01T12:00:58.187Z, 61 events, 19,942 frames, and 0 confirmed frames. Ticket-pressure and ticket-confirmed base, zero-residual, slower-transfer, earlier-entry, later-entry, higher-cost, param-minus and param-plus scenarios remain at zero activity and zero P&L. Audit flags remain sparse_closes, nonpositive, param-minus/plus-inconclusive, higher-cost-inconclusive and slower-transfer-inconclusive. The separate ticket-clock control remains negative with open inventory in some scenarios; treat this as a simulator/audit warning, not evidence. No overlapping windows were summed; exploratory, not holdout.
+
+Five-question review:
+1. Edge supplier: unknown; possible event-driven sellers or timely confirmation, but persistence and capacity remain unobserved.
+2. ±10% signal parameter: inconclusive because perturbation scenarios have zero activity.
+3. Higher cost, slower execution, conservative fills and expiry: inconclusive because stress scenarios have zero activity; clock/open-inventory anomalies require audit first.
+4. Leakage/selection: event matching, public-news timing, stale-book carry-forward, receipt latency, simulator clocks, and discovery-date versus event-date selection.
+5. Falsifier: reject after 100 fresh independently timestamped eligible observations by 2027-01-15 with no required sequence, or after 20 completed episodes if frozen conservative-cost replay remains nonpositive; unknown whether the feed can supply the sample.
+
+NYC research: direct Tickr discovery remained readable with 342 total events and 53 event dates in the next seven days on the first 100-row page; discovery time is absent, so event date is not discovery. Public Records and Resident Advisor both listed NYD: Ritual on Jan 1 with tickets; Resident Advisor listed Polo & Pan at Knockdown Center with tickets. NWS listed dry, partly cloudy, seasonably chilly New Year's Day conditions. These are availability/forecast observations, not resale-edge or sellout proof. Sources: https://api.jasonkeung.com/tickets/events_by_city?city=New%20York&limit=100&offset=0 ; https://publicrecords.nyc/ ; https://ra.co/events/2588564 ; https://ra.co/events/2581714 ; https://beta.weather.gov/forecast/county/36061/
+
+Data license/limitations: public dashboard/paper feeds, Tickr, venue/ticket pages and NWS only; no private data, credentials, raw exports or paid tools. No qualifying public announcement with exact publication timestamp in the last 24 hours was verified for news.json.
+
+Experiment/test outcome: Zero confirmed frames and zero paper fills. The filter cannot yet be compared fairly with pressure because its measurable stage is empty. Keep as paper control; no edge claim.
+
+Pending questions: confirmation coverage and receipt latency; same-tier/event matching; whether confirmation precedes price adjustment; and whether fees/expiry leave executable depth.
+
+Next actions: capture the first point-in-time confirmation with publication and receipt timestamps, audit clocks/units/fees/open inventory, then compare against pressure on the same eligible events with conservative costs and an unseen cohort.
+
+Decision: retain ticket-confirmed in ACTIVE unchanged. No strategy PR, method PR, merge. PR/merge status: none. Main SHA: 60d760939241a6779d21063a0127df65c2034341.
