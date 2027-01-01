@@ -233,3 +233,28 @@ Validation plan: freeze revision 60d760939241a6779d21063a0127df65c2034341, input
 
 Data limitations: separate round trips, sales, expiries and unresolved inventory are not exposed consistently. Correlated contracts, warmup, only 4 fresh markets, stale backtest windows, missing ticket coverage and audit flags prevent an edge claim.
 Pending question: whether the comparator’s apparent historical gain was an accounting or selection artifact. Decision: no PR, no merge. PR/SHA: none.
+## 2027-01-01 paper review — breakout-baseline
+
+
+Review date: 2027-01-01 UTC
+Pinned main SHA: 60d760939241a6779d21063a0127df65c2034341
+Source/session: current.json, source=paper, started_ms=1798759567097 (2026-12-31T23:26:07.097Z), as_of_ms=1798835861715 (2027-01-01T20:37:41.715Z), fresh_markets=1, market_count=32. This is the same paper session as the prior observation; each strategy starts with $1,000 simulated capital. The feed reports completed_episodes; it does not expose a separate completed-round-trip count.
+
+Backtests reviewed: six current.json windows, all from 2026-12-30 02:23:09Z through 03:32:59Z, with base, slow, probabilistic, optimistic, param_minus and param_plus scenarios. They are stale relative to this session and carry short/sparse/nonpositive, cost-sensitive, slow-reversal and/or inconclusive audit flags; no backtest result is treated as validation. tickets.json was also reviewed: source=crowdvolt-paper, as_of_ms=1798835508452, one window from 2026-12-29 20:00:57.968Z to 2027-01-01 12:00:58.187Z, zero usable_books, and sparse/open-inventory/nonpositive plus stress-test inconclusive flags. This is an offline benchmark only; no ticket paths were edited.
+
+Public listing discovery: offsets 0, 10 and 20 returned 30 unique IDs, no repeated page, nonincreasing creation timestamps, and open/active/non-closed/non-archived statuses. Observed creation metadata ranged 2027-01-01T20:35:49Z–20:37:40Z, including 4103496 (astatc-setkameua-tuzole-melval-2027-01-01-sw4), 4103492 (astatc-nba-bos-uta-2027-01-01-pts-brisen-gte5), and 4103485 (tsc-cbb-wvir-kan-2027-01-02-tt-kan-fg-75pt5). Coverage is partial; creation time is not trading-start time.
+
+Research context: official Polymarket market-making guidance emphasizes inventory-aware quote skew, cancel/replace of stale quotes, GTD expiry, and real-time book/order updates. This supports testing latency, stale-quote and inventory stress; it is not evidence of alpha.
+
+Current metrics: net P&L -$8.5525, fees $5.04, completed episodes 46, fills 111, max drawdown 0.8622%, orders 116, fill rate 92.2414%; diagnostics signal=126, baseline=18,313, high=397. Since the last observation, P&L declined $0.38, with +2 episodes and +6 fills.
+
+Hypothesis and decision: a simple breakout comparator can expose broad directional conditions, but sparse episodes and negative net P&L after fees do not support alpha. Retain as a control only; no change or PR.
+
+Five pre-proposal questions:
+1. Edge supplier/persistence/capacity: transient directional repricing could supply continuation; persistence and capacity are unknown.
+2. ±10% key-parameter perturbation: existing audit marks perturbations inconclusive; no robustness claim.
+3. Costs/latency/fills/expiry: fees and slower execution can erase the small signal; conservative fills and expiry remain required.
+4. Leakage/selection: sparse-close selection, lookahead and post-outcome labeling are unresolved.
+5. Rejection rule: reject if frozen validation/holdout is nonpositive after fees and stress, or if perturbation results remain inconclusive by deadline.
+
+Experiment/test outcome: No code/test change. Next test uses a frozen comparator and disjoint chronological event cohorts with an embargo, then evaluates conservative fills, slower latency, higher costs and expiry. Decision: control only/no activation. PR: none; SHA: 60d760939241a6779d21063a0127df65c2034341.
