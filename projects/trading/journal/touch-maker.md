@@ -99,3 +99,28 @@ Validation plan: freeze revision 60d760939241a6779d21063a0127df65c2034341, input
 
 Data limitations: separate round trips, sales, expiries and unresolved inventory are not exposed consistently. Correlated contracts, warmup, only 4 fresh markets, stale backtest windows, missing ticket coverage and audit flags prevent an edge claim.
 Pending question: whether the positive result persists across a broader fresh-market universe. Decision: no PR, no merge. PR/SHA: none.
+## 2027-01-01 paper review — touch-maker
+
+
+Review date: 2027-01-01 UTC
+Pinned main SHA: 60d760939241a6779d21063a0127df65c2034341
+Source/session: current.json, source=paper, started_ms=1798759567097 (2026-12-31T23:26:07.097Z), as_of_ms=1798835861715 (2027-01-01T20:37:41.715Z), fresh_markets=1, market_count=32. This is the same paper session as the prior observation; each strategy starts with $1,000 simulated capital. The feed reports completed_episodes; it does not expose a separate completed-round-trip count.
+
+Backtests reviewed: six current.json windows, all from 2026-12-30 02:23:09Z through 03:32:59Z, with base, slow, probabilistic, optimistic, param_minus and param_plus scenarios. They are stale relative to this session and carry short/sparse/nonpositive, cost-sensitive, slow-reversal and/or inconclusive audit flags; no backtest result is treated as validation. tickets.json was also reviewed: source=crowdvolt-paper, as_of_ms=1798835508452, one window from 2026-12-29 20:00:57.968Z to 2027-01-01 12:00:58.187Z, zero usable_books, and sparse/open-inventory/nonpositive plus stress-test inconclusive flags. This is an offline benchmark only; no ticket paths were edited.
+
+Public listing discovery: offsets 0, 10 and 20 returned 30 unique IDs, no repeated page, nonincreasing creation timestamps, and open/active/non-closed/non-archived statuses. Observed creation metadata ranged 2027-01-01T20:35:49Z–20:37:40Z, including 4103496 (astatc-setkameua-tuzole-melval-2027-01-01-sw4), 4103492 (astatc-nba-bos-uta-2027-01-01-pts-brisen-gte5), and 4103485 (tsc-cbb-wvir-kan-2027-01-02-tt-kan-fg-75pt5). Coverage is partial; creation time is not trading-start time.
+
+Research context: official Polymarket market-making guidance emphasizes inventory-aware quote skew, cancel/replace of stale quotes, GTD expiry, and real-time book/order updates. This supports testing latency, stale-quote and inventory stress; it is not evidence of alpha.
+
+Current metrics: net P&L +$13.294375, fees $0, completed episodes 166, fills 2,382, max drawdown 2.7074%, orders 54,326, fill rate 3.7054%; diagnostics ready=0, eligible=11,561, resting=20, canceled=52,242, ahead volume=64,865.42, front=0, selected trades=18,603, trades=18,849. Since the last observation, P&L increased $0.10415 and fills increased by 4 with no episode increase.
+
+Hypothesis and decision: passive touch participation may earn spread when queue position is favorable, but the likely opposing force is adverse selection after fast repricing. Retain as exploratory only; no strategy change or PR.
+
+Five pre-proposal questions:
+1. Edge supplier/persistence/capacity: counterparties crossing stale or mispriced quotes may supply the edge; persistence and capacity are unknown, and the queue/market capacity is bounded by available resting liquidity.
+2. ±10% key-parameter perturbation: current feed does not provide an independently valid fresh perturbation result; unknown, so no robustness claim.
+3. Costs/latency/fills/expiry: stale-quote, slower-execution and conservative-fill effects are unresolved; higher costs and delayed cancellation could erase the small positive P&L.
+4. Leakage/selection: overlapping windows, winner selection, inventory marking, and any post-event fill attribution could leak outcomes; this run does not credit those gains.
+5. Rejection rule: reject if the next frozen, disjoint validation plus unseen holdout has nonpositive net P&L after conservative fills/costs, fails either one-at-a-time ±10% perturbation, or has fewer than a predeclared minimum of independent events by the deadline.
+
+Experiment/test outcome: No code/test change. Next test is a fresh at-least-24-hour paper session with frozen revision and inputs, chronological train/validation/holdout cohorts, lifecycle embargo, conservative fills, slower latency, higher costs and quote expiry. Keep all cohorts event-disjoint; do not tune on holdout. Pending questions are fill attribution, adverse selection and sensitivity. Decision remains exploratory/no activation. PR: none; SHA: 60d760939241a6779d21063a0127df65c2034341.
