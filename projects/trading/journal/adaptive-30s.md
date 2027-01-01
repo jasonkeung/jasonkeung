@@ -233,3 +233,28 @@ Validation plan: freeze revision 60d760939241a6779d21063a0127df65c2034341, input
 
 Data limitations: separate round trips, sales, expiries and unresolved inventory are not exposed consistently. Correlated contracts, warmup, only 4 fresh markets, stale backtest windows, missing ticket coverage and audit flags prevent an edge claim.
 Pending question: whether the forecast is adding value after queue-aware markouts. Decision: no PR, no merge. PR/SHA: none.
+## 2027-01-01 paper review — adaptive-30s
+
+
+Review date: 2027-01-01 UTC
+Pinned main SHA: 60d760939241a6779d21063a0127df65c2034341
+Source/session: current.json, source=paper, started_ms=1798759567097 (2026-12-31T23:26:07.097Z), as_of_ms=1798835861715 (2027-01-01T20:37:41.715Z), fresh_markets=1, market_count=32. This is the same paper session as the prior observation; each strategy starts with $1,000 simulated capital. The feed reports completed_episodes; it does not expose a separate completed-round-trip count.
+
+Backtests reviewed: six current.json windows, all from 2026-12-30 02:23:09Z through 03:32:59Z, with base, slow, probabilistic, optimistic, param_minus and param_plus scenarios. They are stale relative to this session and carry short/sparse/nonpositive, cost-sensitive, slow-reversal and/or inconclusive audit flags; no backtest result is treated as validation. tickets.json was also reviewed: source=crowdvolt-paper, as_of_ms=1798835508452, one window from 2026-12-29 20:00:57.968Z to 2027-01-01 12:00:58.187Z, zero usable_books, and sparse/open-inventory/nonpositive plus stress-test inconclusive flags. This is an offline benchmark only; no ticket paths were edited.
+
+Public listing discovery: offsets 0, 10 and 20 returned 30 unique IDs, no repeated page, nonincreasing creation timestamps, and open/active/non-closed/non-archived statuses. Observed creation metadata ranged 2027-01-01T20:35:49Z–20:37:40Z, including 4103496 (astatc-setkameua-tuzole-melval-2027-01-01-sw4), 4103492 (astatc-nba-bos-uta-2027-01-01-pts-brisen-gte5), and 4103485 (tsc-cbb-wvir-kan-2027-01-02-tt-kan-fg-75pt5). Coverage is partial; creation time is not trading-start time.
+
+Research context: official Polymarket market-making guidance emphasizes inventory-aware quote skew, cancel/replace of stale quotes, GTD expiry, and real-time book/order updates. This supports testing latency, stale-quote and inventory stress; it is not evidence of alpha.
+
+Current metrics: training samples 5,837, net P&L -$27.781635, fees $0, completed episodes 75, fills 493, max drawdown 2.8200%, orders 61,070, fill rate 0.6812%; diagnostics ready=27, eligible=1,721, resting=20, canceled=60,539, ahead volume=108,969.18, front=2. Since the last observation, P&L changed by -$0.00015, with +1 episode and +1 fill.
+
+Hypothesis and decision: a 30-second adaptive forecast might improve quote placement, but current evidence is negative with very low fill rate and stale/inconclusive stress evidence. Retain exploratory only; no change or PR.
+
+Five pre-proposal questions:
+1. Edge supplier/persistence/capacity: short-horizon forecast error from other participants could supply edge; persistence and capacity are unknown and likely constrained by latency and queue depth.
+2. ±10% key-parameter perturbation: no valid fresh perturbation result is available; unknown.
+3. Costs/latency/fills/expiry: cost-sensitive and slow-reversal flags remain unresolved; conservative fills and slower execution are required before interpretation.
+4. Leakage/selection: adaptive training/selection and post-outcome windows could leak future information; the feed is not a blinded holdout.
+5. Rejection rule: reject if frozen unseen holdout is nonpositive after costs, latency and expiry, or if ±10% perturbations are not directionally stable by the predeclared deadline.
+
+Experiment/test outcome: No code/test change. Next test freezes revision, inputs and comparator, then uses disjoint chronological cohorts with a lifecycle embargo and conservative stress. Decision: exploratory/no activation. PR: none; SHA: 60d760939241a6779d21063a0127df65c2034341.
