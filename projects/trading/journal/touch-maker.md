@@ -78,3 +78,24 @@ Validation plan: freeze revision 7935fb9cdd0d75f8807ae36b2132b5a4695bf1cc, input
 
 Data limitations: separate round trips, sales, expiries and unresolved inventory are not exposed consistently. Correlated contracts, warmup, stale backtest windows, missing ticket coverage and audit flags prevent an edge claim.
 Pending question: whether queue-aware fill selection can distinguish genuine spread capture from adverse selection. Decision: no PR, no merge. PR/SHA: none.
+## 2027-01-01T08:40:25Z — reviewer run at main 60d760939241a6779d21063a0127df65c2034341
+
+Strategy-specific hypothesis: join touched bid and ask quotes to capture spread from impatient liquidity demand. The expected advantage is passive execution. The failure mode is adverse selection when a fill precedes repricing, especially with queue ahead.
+
+Current result: 166 completed episodes, 2,378 fills, 33,108 submitted orders, net P&L +$13.190225, fees $0, max drawdown 2.7074%. Diagnostics show ready=0, eligible=11,524, resting=24, ahead=122,086 and canceled=31,023.
+
+Five checks. (1) Takers would pay the spread, but persistence and capacity are unknown, and zero ready quotes constrain capacity. (2) Current-session ±10% perturbation evidence is unavailable and historical windows are insufficient. (3) The positive total has not survived a conservative unseen holdout with higher costs, slower execution and expiry. (4) Leakage risks include close-label timing, selection, duplicate fills, inventory marks and correlated contracts. (5) Reject after a failed unseen holdout, failed perturbation, or failure to reach the independent-event and episode minimum by the deadline.
+
+Experiment/test outcome: Retain as exploratory with no code change. This is the strongest current result, but it comes from only 4 fresh markets and no current-session holdout. Next test measures opposing-trade queue clearing and post-fill markout.
+Session/as-of: started_ms=1798759567097 (2026-12-31T23:26:07Z); as_of_ms=1798792825345; source=paper; fresh_markets=4/32. This is a new session relative to the prior review, so cumulative totals are not compared across sessions. Each strategy has $1,000 simulated capital. The feed reports completed_episodes and does not expose a separate completed-round-trip field.
+
+Backtests reviewed: six overlapping windows from 2026-12-30T02:23:09Z through 03:32:59Z with base, slow, probabilistic, optimistic, param_minus and param_plus scenarios. They predate the current session and retain short_or_unknown_window, sparse_closes, nonpositive, cost_sensitive, slow_reversal, parameter-reversal and inspect_profit flags. Ticket timing was reviewed separately through 2027-01-01T00:09:33Z. The ticket feed reports 0 usable books, so its current benchmark cannot support claims. No ticket files were edited.
+
+Listings: offsets 0, 10 and 20 returned 30 unique open, active, non-closed and non-archived IDs in descending creation order. Sampled creation metadata ran from 2027-01-01T08:40:26Z to 08:36:09Z. Examples included NHL Florida–Nashville player-stat thresholds and NBA Orlando–Detroit player-stat thresholds. Creation time is metadata, not trading start. Coverage is partial to the first 30 results.
+
+Research evidence: official market-making guidance emphasizes inventory skew, canceling stale quotes, GTD expiry around catalysts and real-time updates. Academic work identifies adverse selection and thin-book execution as central risks. These sources are context only. Sources: https://docs.polymarket.com/trading/market-making and https://papers.ssrn.com/sol3/Delivery.cfm/6615739.pdf?abstractid=6615739&mirid=1.
+
+Validation plan: freeze revision 60d760939241a6779d21063a0127df65c2034341, inputs, comparator and rejection rule. Use a complete 24-hour paper session for validation, split by underlying event into chronological train, validation and one unseen holdout cohort with a position-lifecycle embargo. Apply queue-aware conservative fills, higher costs, slower latency and expiry handling. Reject if the unseen cohort is nonpositive after costs, either one-at-a-time ±10% signal perturbation is negative or inconclusive, or the independent-event and completed-episode minimum is missed by the deadline. Previously viewed rolling windows cannot be blinded and remain exploratory.
+
+Data limitations: separate round trips, sales, expiries and unresolved inventory are not exposed consistently. Correlated contracts, warmup, only 4 fresh markets, stale backtest windows, missing ticket coverage and audit flags prevent an edge claim.
+Pending question: whether the positive result persists across a broader fresh-market universe. Decision: no PR, no merge. PR/SHA: none.
