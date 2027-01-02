@@ -138,7 +138,7 @@ function History({ row, events, venue }) {
     {!!trades.length && <div className="mt-4 flex flex-wrap items-center justify-between gap-2">
       <div aria-live="polite" className="min-w-0 flex-1 basis-64">
         {current.trades.length ? current.trades.map((item, i) => <Trade key={i} item={item} venue={venue} />)
-          : venue === 'weather' ? 'Select a square to inspect a trade or settlement.' : 'Select a square to inspect a trade or expiry.'}
+          : ['btc', 'weather'].includes(venue) ? 'Select a square to inspect a trade or settlement.' : 'Select a square to inspect a trade or expiry.'}
       </div>
       <div className="flex flex-wrap gap-2">
         <Button size="sm" variant="outline" disabled={!previous} onClick={() => setPicked(previous.at)}>Previous trade</Button>
@@ -149,7 +149,7 @@ function History({ row, events, venue }) {
 }
 
 function explanation(item, venue) {
-  const descriptions = venue === 'weather' ? weatherReasons : reasons;
+  const descriptions = ['btc', 'weather'].includes(venue) ? weatherReasons : reasons;
   const details = [];
   if (typeof item.role === 'string') details.push(item.role);
   if (typeof item.reason === 'string') details.push(descriptions.get(item.reason) ?? item.reason.replaceAll('_', ' '));
@@ -165,7 +165,7 @@ export default function Activity({ row, venue }) {
   return <section>
     <History row={row} events={activity} venue={venue} />
     <p className="mt-2 text-sm text-(--text-secondary)">
-      {venue === 'weather' ? 'Open contracts use the bid after modeled fees, or zero without a usable bid. Squares mark trades and settlements.'
+      {venue === 'btc' ? 'Pairs are marked at $1. Unmatched units use available bids after fees, or zero when no bid is available.' : venue === 'weather' ? 'Open contracts use the bid after modeled fees, or zero without a usable bid. Squares mark trades and settlements.'
         : venue === 'crowdvolt' ? 'NYC ticket resale via Tickr. Open tickets use the latest usable bid. The stress test adds 5% plus $0.25 per side. Quoted fees are unverified.'
         : 'Session P&L includes open positions and fees. The line connects 15-minute samples and available trade marks.'}
       {' '}Actions in one update share its closing P&amp;L.

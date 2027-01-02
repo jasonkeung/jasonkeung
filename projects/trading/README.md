@@ -8,7 +8,7 @@ Built with a **Rust execution & replay core (`engine/`)** and a **Python researc
 
 ## Bitcoin five-minute research
 
-[Reproduce the wallet and Kalshi experiments](research/btc/README.md). These offline policies are separate from the live roster.
+[Reproduce the wallet and Kalshi experiments](research/btc/README.md). Six additional [paper portfolios](https://jasonkeung.com/trading?venue=btc) run alongside the original roster.
 
 ## Weather research
 

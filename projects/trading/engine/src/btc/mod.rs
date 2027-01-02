@@ -48,7 +48,7 @@ struct Round {
     ticker: String,
     start: i64,
     end: i64,
-    yes: bool,
+    yes: Option<bool>,
     frames: Vec<Quote>,
     #[serde(default)]
     spot_models: bool,
@@ -75,7 +75,7 @@ impl Round {
                         .flatten()
                         .all(|v| self.spot_models && (0..=10000).contains(&v))
                     && (q.nowcast_bps.is_none() || q.at >= self.end - 60)
-                    && (q.impulse_bps.is_none() || q.at == self.start + 180)
+                    && (q.impulse_bps.is_none() || (180..190).contains(&(q.at - self.start)))
                     && matches!(
                         (q.bid_qty, q.ask_qty),
                         (None, None) | (Some(0..), Some(0..))
@@ -228,7 +228,40 @@ fn simulate(round: &Round, delay: i64, name: &str) -> Outcome {
             out.submitted += 1;
         }
     }
-    inv.settle(round.yes, out)
+    match round.yes {
+        Some(yes) => inv.settle(yes, out),
+        None => out,
+    }
+}
+
+pub(crate) fn live() -> Result<(), Box<dyn std::error::Error>> {
+    let r: Round = serde_json::from_reader(io::stdin().lock())?;
+    if r.yes.is_some()
+        || !r.validate(0)
+        || r.frames.is_empty()
+        || r.frames
+            .iter()
+            .any(|q| q.bid_qty.is_none() || q.ask_qty.is_none())
+    {
+        return Err("live rounds require depth and no result".into());
+    }
+    let mut reports = serde_json::Map::new();
+    for name in [
+        "paired",
+        "inventory",
+        "reversal",
+        "cheap-control",
+        "nowcast",
+        "impulse",
+    ] {
+        let out = simulate(&r, 3, name);
+        reports.insert(
+            name.into(),
+            serde_json::json!({"submitted":out.submitted,"executions":out.executions}),
+        );
+    }
+    serde_json::to_writer(io::stdout().lock(), &reports)?;
+    Ok(())
 }
 
 pub(crate) fn run() -> Result<(), Box<dyn std::error::Error>> {
@@ -237,7 +270,7 @@ pub(crate) fn run() -> Result<(), Box<dyn std::error::Error>> {
     let mut output = io::BufWriter::new(io::stdout().lock());
     for line in io::stdin().lock().lines() {
         let r: Round = serde_json::from_str(&line?)?;
-        if !r.validate(last_end) || !seen.insert(r.ticker.clone()) {
+        if r.yes.is_none() || !r.validate(last_end) || !seen.insert(r.ticker.clone()) {
             return Err(format!("invalid or overlapping round {}", r.ticker).into());
         }
         last_end = r.end;
@@ -285,7 +318,7 @@ mod tests {
             ticker: "KXBTC5M-test".into(),
             start: 0,
             end: 300,
-            yes: false,
+            yes: Some(false),
             spot_models: false,
             frames,
         }
@@ -304,7 +337,7 @@ mod tests {
             (2, 1, 4, 22, 0)
         );
         assert_eq!(o.executions[0].at, 120);
-        r.yes = true;
+        r.yes = Some(true);
         assert_eq!(paired(&r).net, 22);
     }
 
@@ -317,7 +350,7 @@ mod tests {
             (o.fills, o.paired_net, o.residual_net, o.net),
             (1, 0, -42, -42)
         );
-        r.yes = true;
+        r.yes = Some(true);
         assert_eq!(paired(&r).net, 58);
     }
 

@@ -2,7 +2,7 @@
 
 The [original claim](https://x.com/ninedol/status/2138709949270159802) suggests that cheap bets explain a public wallet's profits. A different hypothesis is that trading both sides during reversals creates enough profitable pairs to cover the loss on unmatched positions. Evaluate the entire inventory at resolution. Neither the wallet's trade count nor its percentage of winning sides measures that edge.
 
-This is an offline research suite. No live roster changes, accounts, credentials or order submissions. International Polymarket is an observational data source. Kalshi KXBTC5M is the US test market. Its [contract](https://assets.kalshi.com/contract_terms/CRYPTO.pdf) uses CF Benchmarks averages. A spot exchange, international market outcome and Kalshi settlement can disagree.
+This suite runs offline. The separate [live paper worker](../../paper/btc.py) now runs the three taker policies, both spot models and the cheap control. Passive replay remains offline. International Polymarket is an observational data source. Kalshi KXBTC5M is the US test market. Its [contract](https://assets.kalshi.com/contract_terms/CRYPTO.pdf) uses CF Benchmarks averages. A spot exchange, international market outcome and Kalshi settlement can disagree.
 
 ## Reproduce the first experiment
 
@@ -33,7 +33,7 @@ Each strategy can acquire four units per side each round. Each unit pays the con
 | Reversal | 18 | 0 | $0.00 | −$0.25 | −$0.25 | $0.07 |
 | Cheap control | 339 | 0 | $0.00 | −$12.02 | −$12.02 | −$4.98 |
 
-The control buys at most one side at 10¢ or below. The reversal policy has only eight fills under the stricter filter. With at most four frames, it cannot complete a pair after waiting for three observations and a confirmation. At 120s none of the policies can finish both legs. Even at 60s a decision at second 240 has no later executable frame. Consequently the last-minute inventory concession cannot help on this grid. Minute samples primarily test the risk of carrying unmatched units. No candidate qualifies for promotion on this evidence.
+The control buys at most one side at 10¢ or below. The reversal policy has only eight fills under the stricter filter. With at most four frames, it cannot complete a pair after waiting for three observations and a confirmation. At 120s none of the policies can finish both legs. Even at 60s a decision at second 240 has no later executable frame. Consequently the last-minute inventory concession cannot help on this grid. Minute samples primarily test the risk of carrying unmatched units. Live pilots measure execution uncertainty. This evidence does not establish profitability.
 
 ## Sample higher frequency quotes locally
 
@@ -79,3 +79,11 @@ On the 264 later rounds the impulse model never cleared the cost threshold. The 
 On December 31, 2026 UTC, the local sampler observed 83 and 71 two-sided snapshots for the Kalshi rounds ending 23:15 and 23:20 respectively. Both subsequently finalized. In the first round, the nowcast bought one YES at 11¢ with 1¢ in fees, then lost 12¢ at settlement. The second round lacked two-sided samples during the final minute. Across both rounds the paired policy lost $1.32 and the inventory variant lost $0.80. These tiny, incomplete samples exercise the execution path only.
 
 A separate partial first-round sample joined 17 millisecond-stamped fractional-size quotes to the 290 public prints from that round. No trade met the passive queue criteria under the default one-second freshness cutoff. The quote spacing exceeded that cutoff. This checks that missing evidence produces no fills, and tells us little about the true fill rate.
+
+## Forward paper experiment
+
+The [BTC dashboard](https://jasonkeung.com/trading?venue=btc) reports six additional $1,000 accounts alongside the existing ten prediction-market pilots. The US worker launches a separate process with a stripped environment and public GET access. Set PAPER_BTC=0 to stop it. No exchange orders or keys are used. SQLite in the private data volume preserves each fill, settlement, five-minute equity and open-round checkpoint across restarts.
+
+Approximately every four seconds, the worker samples Kalshi best prices and displayed sizes. A simulated purchase must still be executable at its limit or better after 3–10 seconds, with a whole displayed contract. The per-round maximum is four units per side. Unmatched units use available exit bids less fees, with a zero mark on missing depth. This can temporarily inflate drawdowns. Binary payouts require the finalized Kalshi result. Missing results keep inventory open. The dashboard shows the latest 50 fills and settlements per account.
+
+Kraken public trades feed the two spot policies. The frozen research fit uses a $4 basis uncertainty and a price impulse coefficient of −0.008376. The live impulse window covers seconds 180–189 to accommodate polling. Exact timestamps, quotes, fees and fills can differ from historical diagnostics. Avoid interpreting the nowcast as a direct BRTI feed. Keep the passive strategy offline until continuous depth and aggressor prints can be synchronized.

@@ -238,12 +238,12 @@ def serve(root, binary):
             time.sleep(max(5, 60 - (time.monotonic() - started)))
 
 
-async def supervise(root, binary):
+async def supervise(root, binary, script=__file__):
     # A worker crash must never take down the authenticated WebSocket process.
     while True:
         try:
             proc = await asyncio.create_subprocess_exec(
-                sys.executable, "-u", __file__, str(root), binary, env={"PYTHONDONTWRITEBYTECODE": "1"}
+                sys.executable, "-u", str(script), str(root), binary, env={"PYTHONDONTWRITEBYTECODE": "1"}
             )
             try:
                 await proc.wait()
