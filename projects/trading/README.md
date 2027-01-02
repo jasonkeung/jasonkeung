@@ -6,6 +6,10 @@ Built with a **Rust execution & replay core (`engine/`)** and a **Python researc
 
 > **Paper trading & research only.** This repository contains **zero live order-submission code**. Polymarket US has **no retail sandbox** and **no documented read-only API keys**—every authenticated Polymarket US key can place real-money orders. Keep real-money execution physically separated from research infrastructure until a strategy clears all out-of-sample and forward paper-trading gates.
 
+## Wallet research
+
+[Forward copy experiment](docs/copy-paper.md) tracks eight public Polymarket wallets with independent hypothetical portfolios.
+
 ## Bitcoin five-minute research
 
 [Reproduce the wallet and Kalshi experiments](research/btc/README.md). Six additional [paper portfolios](https://jasonkeung.com/trading?venue=btc) run alongside the original roster.

@@ -507,6 +507,10 @@ class Archive:
                 except OSError:
                     data["backtests"] = []
                 try:
+                    data["copy"] = json.loads((self.db.parent / "follow.json").read_text())
+                except (OSError, ValueError):
+                    pass
+                try:
                     data["btc"] = json.loads((self.db.parent / "btc.json").read_text())
                 except (OSError, ValueError):
                     pass
@@ -555,6 +559,8 @@ async def main(data=Path("/data"), binary="/app/trading-engine"):
             from experiments import Capture
             from weather import supervise
 
+            if os.getenv("PAPER_COPY", "1") == "1":
+                tasks.create_task(supervise(data / "private", binary, Path(__file__).with_name("follow.py")))
             if os.getenv("PAPER_BTC", "1") == "1":
                 tasks.create_task(supervise(data / "private", binary, Path(__file__).with_name("btc.py")))
             if os.getenv("PAPER_WEATHER", "1") == "1":

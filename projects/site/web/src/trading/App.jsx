@@ -8,6 +8,7 @@ import Backtests, { ReplayResult } from './Backtests';
 import { Change, dollars, validTime } from './performance';
 import { marketLimit, Stations, WeatherEntry, WeatherResearch, weatherStrategies } from './Weather';
 import { bitcoin, BitcoinBook, BitcoinNotes } from './Bitcoin';
+import { CopyNotes, CopySignals } from './Copy';
 import demo from './demo.json';
 import './trading.css';
 
@@ -16,6 +17,7 @@ const venues = new Map([
   ['crowdvolt', 'CrowdVolt'],
   ['weather', 'Weather (Kalshi)'],
   ['btc', 'BTC 5 min'],
+  ['copy', 'Wallets'],
 ]);
 const names = new Map([
   ...[...weatherStrategies].map(([id, strategy]) => [id, strategy.name]),
@@ -31,7 +33,7 @@ const names = new Map([
   ['breakout-baseline', 'Volume breakout'],
 ]);
 const percent = new Intl.NumberFormat('en-US', { style: 'percent', maximumFractionDigits: 2 });
-const name = row => names.get(row.strategy_id) ?? row.strategy_id;
+const name = row => row.leader ?? names.get(row.strategy_id) ?? row.strategy_id;
 const fields = Object.keys(demo.strategies[0]).filter(key => !['strategy_id', 'halted', 'win_rate'].includes(key));
 
 export function validSnapshot(data) {
@@ -69,6 +71,17 @@ function validWeather(data) {
       (s.books == null || (Number.isSafeInteger(s.books) && s.books >= 0)));
 }
 
+function validCopies(data) {
+  return validPortfolio(data, 'international-copy-paper', /^copy-[a-z0-9]+$/, new Map()) &&
+    data.strategies.length > 0 && data.strategies.every(r =>
+      typeof r.leader === 'string' && /^0x[a-f0-9]{40}$/.test(r.address) &&
+      [r.signals, r.skips, r.pending, r.gaps].every(Number.isSafeInteger) &&
+      (r.prior == null || (Array.isArray(r.prior) && r.prior.length === 3 && r.prior.every(Number.isFinite))));
+}
+
+const validators = { copy: validCopies, weather: validWeather, crowdvolt: validTickets,
+  btc: value => validPortfolio(value, 'kalshi-btc-paper', /^btc-[a-z-]+$/, bitcoin), markets: validSnapshot };
+
 function useFeed(venue) {
   const [feed, setFeed] = useState({ status: 'loading' });
   useEffect(() => {
@@ -83,10 +96,10 @@ function useFeed(venue) {
         if (response.status === 204 || response.status === 404) return empty();
         if (!response.ok) throw new Error();
         const snapshot = await response.json();
-        const nested = venue === 'weather' || venue === 'btc';
+        const nested = ['weather', 'btc', 'copy'].includes(venue);
         const data = nested ? snapshot?.[venue] : snapshot;
         if (nested && data == null) return empty();
-        const validate = venue === 'btc' ? value => validPortfolio(value, 'kalshi-btc-paper', /^btc-[a-z-]+$/, bitcoin) : venue === 'weather' ? validWeather : venue === 'crowdvolt' ? validTickets : validSnapshot;
+        const validate = validators[venue];
         if (!validate(data)) throw new Error();
         setFeed({ status: 'ready', data });
       } catch {
@@ -103,9 +116,11 @@ function useFeed(venue) {
 
 function Detail({ row, venue, synthetic, backtests }) {
   const ticket = venue === 'crowdvolt';
+  const copy = venue === 'copy';
   const btc = venue === 'btc';
   const weather = venue === 'weather';
-  const portfolio = ticket || weather || btc;
+  const portfolio = venue !== 'markets';
+  const pilot = portfolio && !ticket;
   const heading = useRef(null);
   const location = useLocation();
   const [params] = useSearchParams();
@@ -117,7 +132,7 @@ function Detail({ row, venue, synthetic, backtests }) {
     ['Equity', dollars.format(row.final_equity_usd)],
     ['Realized P&L', <Change value={row.realized_usd} />],
     ['Modeled fees', dollars.format(row.fees_paid_usd)],
-    ['Bought', row.bought], ['Sold', row.sold], ['Held', row.inventory], [weather || btc ? 'Settled' : 'Expired', row.expired],
+    ['Bought', row.bought], ['Sold', row.sold], ['Held', row.inventory], [pilot ? 'Settled' : 'Expired', row.expired],
   ] : [
     ['Equity', dollars.format(row.final_equity_usd)],
     ['Fees', dollars.format(row.fees_paid_usd)],
@@ -140,9 +155,10 @@ function Detail({ row, venue, synthetic, backtests }) {
     <div className="flex flex-wrap gap-x-5 text-sm font-bold text-(--venue) underline underline-offset-4">
       {!synthetic && <a className="py-3" href="#activity">Activity</a>}
       <a className="py-3" href="#research">Research notes</a>
-      {!synthetic && !weather && !btc && <a className="py-3" href="#backtests">Backtests</a>}
+      {!synthetic && !pilot && <a className="py-3" href="#backtests">Backtests</a>}
     </div>
-    {!btc && (weather ? <WeatherEntry diagnostics={row.diagnostics} /> : !synthetic && <Entry row={row} ticket={ticket} />)}
+    {copy && <CopySignals row={row} />}
+    {!btc && !copy && (weather ? <WeatherEntry diagnostics={row.diagnostics} /> : !synthetic && <Entry row={row} ticket={ticket} />)}
     {!synthetic && <Activity key={row.strategy_id} row={row} venue={venue} />}
     <dl className="mt-6 grid grid-cols-2 gap-4 bg-(--wash) p-(--gutter) sm:grid-cols-4">
       {[...metrics, ['Max drawdown', drawdown(row, portfolio)]].map(([label, value]) => <div key={label}>
@@ -151,11 +167,11 @@ function Detail({ row, venue, synthetic, backtests }) {
       </div>)}
     </dl>
     {closes < 30 &&
-      <p className="mt-4"><strong className="text-(--warning-text)">Insufficient evidence.</strong> Only {closes} {weather || btc ? 'sales or settlements' : ticket ? 'sales or expiries' : 'completed round trips'} recorded.</p>}
+      <p className="mt-4"><strong className="text-(--warning-text)">Insufficient evidence.</strong> Only {closes} {pilot ? 'sales or settlements' : ticket ? 'sales or expiries' : 'completed round trips'} recorded.</p>}
     {row.strategy_id.startsWith('adaptive-') && Number.isSafeInteger(row.training_samples) &&
       <p className="mt-2 text-(--text-secondary)">{row.training_samples.toLocaleString()} training samples across markets. Each market needs 30 samples before quotes adapt.</p>}
-    {btc ? <BitcoinNotes row={row} /> : weather ? <WeatherResearch /> : <Research row={row} demo={synthetic} />}
-    {!synthetic && !weather && !btc && <Backtests reports={backtests} id={row.strategy_id} ticket={ticket} />}
+    {copy ? <CopyNotes row={row} /> : btc ? <BitcoinNotes row={row} /> : weather ? <WeatherResearch /> : <Research row={row} demo={synthetic} />}
+    {!synthetic && !pilot && <Backtests reports={backtests} id={row.strategy_id} ticket={ticket} />}
   </section>;
 }
 
@@ -203,10 +219,11 @@ function Results({ strategies, venue = 'markets', synthetic = false, backtests }
                 <ChevronRight size={16} className="shrink-0" aria-hidden="true" />}
               {name(row)}
             </Link>
-            {!synthetic && venue !== 'weather' && venue !== 'btc' && <span className="ml-5 mb-1 block text-xs font-normal">
+            {!synthetic && (!portfolio || ticket) && <span className="ml-5 mb-1 block text-xs font-normal">
               <span className="text-(--text-secondary)">Backtest </span>
               <ReplayResult reports={backtests} id={row.strategy_id} ticket={ticket} />
             </span>}
+            {venue === 'copy' && <span className="ml-5 mb-1 block text-xs font-normal text-(--text-secondary)">{row.prior ? 'Screened' : 'Case study'} · {row.signals} signals</span>}
             {row.halted && <span className="ml-5 text-(--loss)">Halted</span>}
             <span className="ml-5 mb-2 block text-xs font-normal text-(--text-secondary) sm:hidden">
               <span className="max-[374px]:hidden">{count(row).toLocaleString()} {portfolio ? 'held' : 'orders'}, </span>
@@ -263,6 +280,7 @@ function ArchiveStatus({ archive }) {
 
 function Venue({ venue }) {
   const ticket = venue === 'crowdvolt';
+  const copy = venue === 'copy';
   const btc = venue === 'btc';
   const weather = venue === 'weather';
   const { status, data } = useFeed(venue);
@@ -272,7 +290,7 @@ function Venue({ venue }) {
       <Link to="/" className="inline-flex items-center gap-2 hover:underline"><ArrowLeft size={16} aria-hidden="true" />Jason Keung</Link>
       <header className="mt-4 flex flex-col gap-4 min-[850px]:flex-row min-[850px]:items-center min-[850px]:justify-between">
         <h1 className="font-(family-name:--font-display) text-[clamp(2rem,12vw,3rem)] leading-none font-bold tracking-tight uppercase sm:text-6xl">Paper <span className="text-(--venue)">trading</span></h1>
-        <nav aria-label="Trading venue" className="flex flex-wrap self-start bg-(--surface-card) max-sm:w-full min-[850px]:self-center">
+        <nav aria-label="Trading venue" className="grid grid-cols-3 self-start bg-(--surface-card) sm:flex sm:flex-wrap max-sm:w-full min-[850px]:self-center">
           {[...venues].map(([id, label]) =>
             <Link key={id} to={id === 'markets' ? '/trading' : '/trading?venue=' + id} preventScrollReset aria-current={venue === id ? 'page' : undefined}
               className="venue-link">{label}</Link>)}
@@ -281,20 +299,22 @@ function Venue({ venue }) {
       <div role="status" className="my-3 text-sm text-(--text-secondary)">
         {status === 'loading' && 'Loading paper results…'}
         {ticket && status === 'empty' && 'Waiting for the first CrowdVolt snapshot.'}
+        {copy && status === 'empty' && 'Waiting for wallet tracking data.'}
         {btc && status === 'empty' && 'Waiting for the first BTC snapshot.'}
         {weather && status === 'empty' && 'Waiting for the first Kalshi weather snapshot.'}
         {venue === 'markets' && status === 'empty' && <><strong>Synthetic replay.</strong> No paper feed connected. Each strategy started with $1,000.</>}
         {status === 'error' && <strong className="text-(--loss)">Paper feed unavailable. Retrying automatically. </strong>}
         {stale && <strong className="text-(--loss)">Delayed feed. </strong>}
         {data && <>{stale || status === 'error' ? 'Last known results' : 'Paper results'} as of {new Date(data.as_of_ms).toLocaleString('en-US', { month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit' })}.</>}
-        {(ticket || weather || btc) && data?.failures > 0 && <strong className="text-(--loss)"> {data.failures} failed {data.failures === 1 ? 'request' : 'requests'}.</strong>}
+        {(venue !== 'markets') && data?.failures > 0 && <strong className="text-(--loss)"> {data.failures} failed {data.failures === 1 ? 'request' : 'requests'}.</strong>}
       </div>
+      {copy && data && <p className="mb-5 text-sm">International Polymarket research. Results show each $1,000 simulated follower after fees. Leader returns appear separately in research notes.</p>}
       {btc && data && <BitcoinBook data={data} />}
       {weather && data && <Stations stations={data.stations} usable={data.usable_books} />}
       {weather && !data && status !== 'loading' && <WeatherResearch />}
       {data && <Results strategies={data.strategies} venue={venue} backtests={data.backtests} />}
       {venue === 'markets' && status === 'empty' && <Results strategies={demo.strategies} synthetic />}
-      {!weather && !btc && data && <details className="mt-8 border-t border-(--border-default) text-sm text-(--text-secondary)">
+      {!weather && !btc && !copy && data && <details className="mt-8 border-t border-(--border-default) text-sm text-(--text-secondary)">
         <summary className="cursor-pointer py-4 font-bold">Feed details</summary>
         {ticket && data && <p>{data.usable_books} usable books in the last poll. {data.failures > 0 && `${data.failures} requests failed.`}</p>}
         {Number.isSafeInteger(data?.fresh_markets) && Number.isSafeInteger(data?.market_count) &&

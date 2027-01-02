@@ -16,3 +16,4 @@ research/*
 research/btc/*
 !research/btc/capture.py
 !research/btc/spot.py
+!paper/follow.py
