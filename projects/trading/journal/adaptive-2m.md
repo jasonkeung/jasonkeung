@@ -258,3 +258,27 @@ Five pre-proposal questions:
 5. Rejection rule: reject if frozen validation/holdout is nonpositive after conservative costs, latency and expiry, or if perturbations are unstable/inconclusive by deadline.
 
 Experiment/test outcome: No code/test change. Next test uses disjoint chronological train/validation/holdout event cohorts with lifecycle embargo and a predeclared independent-event minimum. Decision: exploratory/no activation. PR: none; SHA: 60d760939241a6779d21063a0127df65c2034341.
+## 2027-01-02 paper review — adaptive-2m
+
+
+Review date: 2027-01-02 UTC
+Pinned main SHA: 3326589053f0505b9b505304a8f6e7bbd2119a63
+Pinned REVIEWER.md blob SHA: 132af3f6cad7c072a306d56092f977778915453c; reviewer markers were present exactly once each and the file was complete.
+Source/session: current.json, source=paper, started_ms=1798866679757 (2027-01-02T05:11:19.757Z), as_of_ms=1798879236451 (2027-01-02T08:40:36.451Z), fresh_markets=12, market_count=32. The snapshot was within the two-minute freshness requirement. This is a new paper session; each strategy starts with $1,000 simulated capital. The feed reports completed_episodes, not a separate completed-round-trip field.
+
+Backtests reviewed: six current.json windows from 2027-01-02T05:03:09Z through 05:32:59Z, with base, slow, probabilistic, optimistic, param_minus and param_plus scenarios. Audits included short_or_unknown_window, sparse_closes, nonpositive, cost_sensitive, slow_reversal, parameter reversals, inspect_profit and inconclusive flags. These windows are too short and correlated to validate an edge. tickets.json was reviewed separately: source=crowdvolt-paper, as_of_ms=1798878915999, one window from 2027-01-01T23:20:57.968Z through 2027-01-02T23:22:08.076Z, zero usable books, and sparse_closes/open_inventory/nonpositive plus stress-test inconclusive flags. No ticket paths were edited.
+
+Listing discovery limitation: offsets 0, 10 and 20 each returned 10 records, but the combined sample had only 19 unique IDs, timestamps were not nonincreasing across pages, and the endpoint returned status values such as MARKET_STATUS_OPEN rather than the requested literal open value. I therefore treat the listing sample as invalid/partial and make no supported claim about new listings.
+
+Research context: public research identifies adverse selection and one-sided flow as maker-loss risks in prediction markets, and latency as a risk to market-making profitability. This supports stress testing only; it is not evidence of alpha.
+
+Current metrics: training samples 538, net P&L +$9.563351, fees $0, completed episodes 24, fills 371, max drawdown 1.3921%, orders 15,392, fill rate 2.1050%; diagnostics ready=6, eligible=1,424, resting=30, canceled=15,049, ahead=51,082.45, front=7. This is positive but remains a small, correlated sample.
+
+Five questions:
+1. Edge supplier/persistence/capacity: slower forecast errors may supply edge; persistence and capacity are unknown and bounded by event liquidity and stale-quote exposure.
+2. ±10% parameter robustness: historical parameter scenarios include reversals; no valid fresh robustness result is available.
+3. Costs/latency/fills/expiry: slow execution, higher costs, conservative fills and expiry are not yet passed on unseen data.
+4. Leakage/selection: training-window selection, overlapping events, inventory marks and lookahead are possible leakage routes.
+5. Rejection rule: reject if frozen validation/holdout is nonpositive after stress, perturbations reverse or remain inconclusive, or the independent-event minimum is unmet.
+
+Experiment/test outcome: No code or test change. Treat the current gain as exploratory only. Decision: no activation or PR; validate on disjoint chronological cohorts with embargo.
