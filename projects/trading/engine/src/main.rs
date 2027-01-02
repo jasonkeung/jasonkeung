@@ -210,6 +210,7 @@ fn main() {
         "dashboard-demo" => run_replay_demo(true),
         "weather-step" => weather::run().expect("invalid weather step"),
         "btc-replay" => btc::run().expect("invalid BTC replay"),
+        "btc-live" => btc::live().expect("invalid open BTC round"),
         "btc-passive" => btc::passive::run().expect("invalid BTC passive replay"),
         "replay-ndjson" => {
             let path = args.get(2).map(String::as_str).unwrap_or("-");

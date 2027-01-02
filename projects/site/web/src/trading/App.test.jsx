@@ -332,3 +332,18 @@ it('never substitutes other venues or demo data for missing or invalid weather r
   expect(screen.getByText(/0 usable books/)).toBeVisible();
   expect(screen.getByRole('status')).toHaveTextContent('Paper results as of');
 });
+
+it('separates BTC portfolios from the weather and US feeds', async () => {
+  const btc = weatherSnapshot(Date.now());
+  btc.source = 'kalshi-btc-paper';
+  btc.quote = { end: 1798865400, bid: 32, ask: 36, bid_qty: 10, ask_qty: 20 };
+  btc.strategies = ['paired', 'inventory', 'reversal', 'nowcast', 'impulse', 'cheap-control']
+    .map(id => ({ ...btc.strategies[0], strategy_id: 'btc-' + id }));
+  open(vi.fn().mockResolvedValue({ ok: true, json: async () => ({ ...paper, btc }) }), '/trading?venue=btc&strategy=btc-paired');
+  expect(await screen.findByRole('heading', { name: 'Paired accumulation' })).toBeVisible();
+  expect(screen.getByText('68¢')).toBeVisible();
+  expect(screen.getByText('−$26.82')).toBeVisible();
+  fireEvent.click(screen.getByRole('link', { name: 'Spot impulse' }));
+  expect(screen.getByRole('heading', { name: 'Spot impulse' })).toBeVisible();
+  expect(screen.queryByText('Station data')).toBeNull();
+});
