@@ -124,3 +124,27 @@ Five pre-proposal questions:
 5. Rejection rule: reject if the next frozen, disjoint validation plus unseen holdout has nonpositive net P&L after conservative fills/costs, fails either one-at-a-time ±10% perturbation, or has fewer than a predeclared minimum of independent events by the deadline.
 
 Experiment/test outcome: No code/test change. Next test is a fresh at-least-24-hour paper session with frozen revision and inputs, chronological train/validation/holdout cohorts, lifecycle embargo, conservative fills, slower latency, higher costs and quote expiry. Keep all cohorts event-disjoint; do not tune on holdout. Pending questions are fill attribution, adverse selection and sensitivity. Decision remains exploratory/no activation. PR: none; SHA: 60d760939241a6779d21063a0127df65c2034341.
+## 2027-01-02 paper review — touch-maker
+
+
+Review date: 2027-01-02 UTC
+Pinned main SHA: 3326589053f0505b9b505304a8f6e7bbd2119a63
+Pinned REVIEWER.md blob SHA: 132af3f6cad7c072a306d56092f977778915453c; reviewer markers were present exactly once each and the file was complete.
+Source/session: current.json, source=paper, started_ms=1798866679757 (2027-01-02T05:11:19.757Z), as_of_ms=1798879236451 (2027-01-02T08:40:36.451Z), fresh_markets=12, market_count=32. The snapshot was within the two-minute freshness requirement. This is a new paper session; each strategy starts with $1,000 simulated capital. The feed reports completed_episodes, not a separate completed-round-trip field.
+
+Backtests reviewed: six current.json windows from 2027-01-02T05:03:09Z through 05:32:59Z, with base, slow, probabilistic, optimistic, param_minus and param_plus scenarios. Audits included short_or_unknown_window, sparse_closes, nonpositive, cost_sensitive, slow_reversal, parameter reversals, inspect_profit and inconclusive flags. These windows are too short and correlated to validate an edge. tickets.json was reviewed separately: source=crowdvolt-paper, as_of_ms=1798878915999, one window from 2027-01-01T23:20:57.968Z through 2027-01-02T23:22:08.076Z, zero usable books, and sparse_closes/open_inventory/nonpositive plus stress-test inconclusive flags. No ticket paths were edited.
+
+Listing discovery limitation: offsets 0, 10 and 20 each returned 10 records, but the combined sample had only 19 unique IDs, timestamps were not nonincreasing across pages, and the endpoint returned status values such as MARKET_STATUS_OPEN rather than the requested literal open value. I therefore treat the listing sample as invalid/partial and make no supported claim about new listings.
+
+Research context: public research identifies adverse selection and one-sided flow as maker-loss risks in prediction markets, and latency as a risk to market-making profitability. This supports stress testing only; it is not evidence of alpha.
+
+Current metrics: net P&L -$28.6743, fees $0, completed episodes 67, fills 1,528, max drawdown 3.3320%, orders 13,294, fill rate 9.0492%; diagnostics ready=0, eligible=7,862, resting=30, canceled=12,138, ahead=34,223.89, front=0. The new session is negative and has limited episode count.
+
+Five questions:
+1. Edge supplier/persistence/capacity: stale or mispriced counterparties could supply spread, but persistence is unknown and capacity is bounded by queue depth and available liquidity.
+2. ±10% parameter robustness: current fresh feed has no independent perturbation result; unknown.
+3. Costs/latency/fills/expiry: adverse selection, slower cancellation and conservative fills could worsen the negative result; expiry remains untested.
+4. Leakage/selection: short windows, correlated contracts, inventory marks and post-outcome attribution could leak information.
+5. Rejection rule: reject after a frozen validation/holdout if net P&L is nonpositive after costs and latency, perturbations are unstable, or the predeclared independent-event minimum is unmet.
+
+Experiment/test outcome: No code or test change. Next test is a fresh at-least-24-hour session with frozen revision and inputs, disjoint chronological cohorts, lifecycle embargo, conservative fills, higher costs, slower latency, expiry and ±10% perturbations. Decision: exploratory/no activation. PR: none; SHA: 3326589053f0505b9b505304a8f6e7bbd2119a63.
