@@ -347,3 +347,15 @@ it('separates BTC portfolios from the weather and US feeds', async () => {
   expect(screen.getByRole('heading', { name: 'Spot impulse' })).toBeVisible();
   expect(screen.queryByText('Station data')).toBeNull();
 });
+
+it('shows simulated wallet returns separately from leader history', async () => {
+  const copy = weatherSnapshot(Date.now());
+  copy.source = 'international-copy-paper';
+  copy.strategies = [{ ...copy.strategies[0], strategy_id: 'copy-alpha', leader: 'Alpha', address: '0x' + 'a'.repeat(40),
+    prior: [12, 123, 1234], signals: 7, pending: 0, skips: 6, gaps: 0, net_pnl_usd: -0.02, final_equity_usd: 999.98 }];
+  open(vi.fn().mockResolvedValue({ ok: true, json: async () => ({ ...paper, copy }) }), '/trading?venue=copy');
+  expect(await screen.findByRole('heading', { name: 'Alpha' })).toBeVisible();
+  expect(screen.getByText('$999.98')).toBeVisible();
+  expect(screen.getByText('$1,234.00')).toBeVisible();
+  expect(screen.getByRole('link', { name: 'View public wallet' })).toHaveAttribute('href', 'https://polymarket.com/profile/' + copy.strategies[0].address);
+});
